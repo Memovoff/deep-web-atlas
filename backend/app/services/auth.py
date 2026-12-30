@@ -24,6 +24,7 @@ from ..models import (
     WorkspaceMember,
     utcnow,
 )
+from .authz import lock_workspace_for_authorization
 from .passwords import PasswordService
 
 _EMAIL_RE = re.compile(
@@ -196,8 +197,21 @@ async def claim_legacy_workspaces(session: AsyncSession, user: User) -> int:
     has_member = (
         select(WorkspaceMember.workspace_id).where(WorkspaceMember.workspace_id == Workspace.id).exists()
     )
-    unowned_ids = list((await session.scalars(select(Workspace.id).where(~has_member))).all())
+    unowned_ids = sorted((await session.scalars(select(Workspace.id).where(~has_member))).all())
+    adopted = 0
     for workspace_id in unowned_ids:
+        # Keep the shared workspace -> membership lock order and re-check
+        # under the lock: a concurrent membership/demo operation may have
+        # claimed the workspace while this registration waited.
+        await lock_workspace_for_authorization(session, workspace_id)
+        still_exists = await session.scalar(select(Workspace.id).where(Workspace.id == workspace_id))
+        if still_exists is None:
+            continue
+        claimed = await session.scalar(
+            select(WorkspaceMember.workspace_id).where(WorkspaceMember.workspace_id == workspace_id).limit(1)
+        )
+        if claimed is not None:
+            continue
         session.add(
             WorkspaceMember(
                 workspace_id=workspace_id,
@@ -207,9 +221,10 @@ async def claim_legacy_workspaces(session: AsyncSession, user: User) -> int:
                 updated_at=now,
             )
         )
-    if unowned_ids:
+        adopted += 1
+    if adopted:
         await session.flush()
-    return len(unowned_ids)
+    return adopted
 
 
 async def register_user(

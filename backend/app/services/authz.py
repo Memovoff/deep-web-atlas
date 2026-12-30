@@ -51,8 +51,12 @@ async def lock_workspace_for_authorization(
     With ``fresh_transaction`` the caller's preliminary read transaction is
     closed first, so SQLite starts a write transaction instead of trying to
     upgrade an old WAL snapshot. Membership handlers, demo seed/reset, crawler
-    outcome persistence, scheduler claim/update and AI write paths all use this
-    helper with a fresh transaction before re-reading authorization state.
+    prepare/claim/outcome persistence, scheduler claim/update, AI write paths
+    and the API write handlers for notes, collections, crawl state, schedules,
+    graph mutations and review batches use this helper with a fresh transaction
+    before re-reading authorization state. Callers must reload mutable ORM
+    resources after acquiring the lock (with ``populate_existing=True`` when the
+    instance may already be in the session identity map).
     """
     if fresh_transaction and session.in_transaction():
         await session.commit()
@@ -112,9 +116,14 @@ async def explicit_workspace_role(
 async def effective_workspace_role(
     session: AsyncSession, workspace: Workspace, user: User
 ) -> WorkspaceRole | None:
-    if not user.is_active:
+    # Re-read the actor, including is_active: request auth may have loaded the
+    # User before the workspace lock was acquired (expire_on_commit=False keeps
+    # that instance in the identity map). populate_existing makes the check see
+    # the committed state under the current lock transaction.
+    fresh_user = await session.get(User, user.id, populate_existing=True)
+    if fresh_user is None or not fresh_user.is_active:
         return None
-    role = await explicit_workspace_role(session, workspace.id, user.id)
+    role = await explicit_workspace_role(session, workspace.id, fresh_user.id)
     if role is not None:
         return role
     if workspace.is_demo:
@@ -129,7 +138,7 @@ async def resolve_workspace_access(
     *,
     not_found_detail: str = "Исследование не найдено",
 ) -> tuple[Workspace, WorkspaceRole]:
-    workspace = await session.get(Workspace, workspace_id)
+    workspace = await session.get(Workspace, workspace_id, populate_existing=True)
     if workspace is None:
         raise HTTPException(status_code=404, detail=not_found_detail)
     role = await effective_workspace_role(session, workspace, user)
@@ -212,7 +221,7 @@ async def require_resource_workspace(
 ) -> tuple[Workspace, WorkspaceRole]:
     if not workspace_id:
         raise HTTPException(status_code=404, detail=not_found_detail)
-    workspace = await session.get(Workspace, workspace_id)
+    workspace = await session.get(Workspace, workspace_id, populate_existing=True)
     if workspace is None:
         raise HTTPException(status_code=404, detail=not_found_detail)
     role = await effective_workspace_role(session, workspace, user)
@@ -300,12 +309,12 @@ async def authorize_workspace_actor(
     actor_user_id: str,
 ) -> tuple[bool, str]:
     """Check that an actor is active and still has write access to the workspace."""
-    workspace = await session.get(Workspace, workspace_id)
+    workspace = await session.get(Workspace, workspace_id, populate_existing=True)
     if workspace is None:
         return False, "workspace_missing"
     if workspace.is_demo:
         return False, "demo_read_only"
-    user = await session.get(User, actor_user_id)
+    user = await session.get(User, actor_user_id, populate_existing=True)
     if user is None or not user.is_active:
         return False, "initiator_inactive"
     role = await explicit_workspace_role(session, workspace_id, actor_user_id)

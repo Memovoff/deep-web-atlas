@@ -11,6 +11,7 @@ from ..enums import JobStatus, TaskStatus
 from ..models import CrawlEvent, CrawlJob, CrawlReservation, CrawlTask, User, Workspace, utcnow
 from ..schemas import CrawlCreate, CrawlRerunRequest
 from ..services.authz import (
+    lock_workspace_for_authorization,
     require_workspace_read,
     require_workspace_write,
 )
@@ -50,6 +51,24 @@ async def _get_accessible_job(
             session, job.workspace_id, user, not_found_detail=JOB_NOT_FOUND
         )
     return job, workspace
+
+
+async def _lock_accessible_job_for_write(session: SessionDep, job_id: str, user: User) -> CrawlJob:
+    """Lock the owning workspace, then reload and re-authorize the job.
+
+    State-changing job endpoints must not act on a job or role loaded before
+    the shared workspace lock. The preliminary read is only used to find the
+    workspace to lock; the fresh job is verified to still belong to it.
+    """
+    workspace_id = await session.scalar(select(CrawlJob.workspace_id).where(CrawlJob.id == job_id))
+    if workspace_id is None:
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+    job = await session.get(CrawlJob, job_id, populate_existing=True)
+    if job is None or job.workspace_id != workspace_id:
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
+    await require_workspace_write(session, workspace_id, user, not_found_detail=JOB_NOT_FOUND)
+    return job
 
 
 @router.post("/workspaces/{workspace_id}/crawl", status_code=status.HTTP_201_CREATED)
@@ -330,7 +349,7 @@ async def get_job(job_id: str, session: SessionDep, user: CurrentUserDep) -> dic
 async def pause_job(
     job_id: str, session: SessionDep, manager: ManagerDep, user: CurrentUserDep
 ) -> dict[str, Any]:
-    job, _workspace = await _get_accessible_job(session, job_id, user, write=True)
+    job = await _lock_accessible_job_for_write(session, job_id, user)
     if job.status == JobStatus.PAUSED.value:
         from ..services.crawler import serialize_job
 
@@ -355,7 +374,7 @@ async def pause_job(
 async def resume_job(
     job_id: str, session: SessionDep, manager: ManagerDep, user: CurrentUserDep
 ) -> dict[str, Any]:
-    job, _workspace = await _get_accessible_job(session, job_id, user, write=True)
+    job = await _lock_accessible_job_for_write(session, job_id, user)
     if job.status != JobStatus.PAUSED.value:
         raise HTTPException(status_code=409, detail="Продолжить можно только приостановленный обход")
     # Resume clears ownership/lease so either the same inline control or any
@@ -377,7 +396,7 @@ async def resume_job(
 async def cancel_job(
     job_id: str, session: SessionDep, manager: ManagerDep, user: CurrentUserDep
 ) -> dict[str, Any]:
-    job, _workspace = await _get_accessible_job(session, job_id, user, write=True)
+    job = await _lock_accessible_job_for_write(session, job_id, user)
     if job.status not in ACTIVE_STATUSES:
         raise HTTPException(status_code=409, detail="Обход уже завершён")
     now = utcnow()

@@ -59,7 +59,10 @@ def schedule_public(schedule: CrawlSchedule) -> dict[str, Any]:
 
 async def _get_schedule(session: AsyncSession, workspace_id: str) -> CrawlSchedule | None:
     return await session.scalar(
-        select(CrawlSchedule).where(CrawlSchedule.workspace_id == workspace_id).limit(1)
+        select(CrawlSchedule)
+        .where(CrawlSchedule.workspace_id == workspace_id)
+        .limit(1)
+        .execution_options(populate_existing=True)
     )
 
 
@@ -202,6 +205,7 @@ async def upsert_schedule(
 
 @router.delete("/workspaces/{workspace_id}/schedule", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_schedule(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> Response:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     await require_workspace_write(session, workspace_id, user)
     schedule = await _get_schedule(session, workspace_id)
     if schedule is None:
@@ -244,12 +248,13 @@ async def run_schedule_now(
     request_delay_ms = schedule.request_delay_ms
 
     async def _mark_manual_run(tx_session: AsyncSession, new_job: CrawlJob, _task: Any) -> None:
-        latest_schedule = await tx_session.get(CrawlSchedule, schedule_id)
-        if latest_schedule is not None:
-            latest_schedule.last_run_at = now
-            latest_schedule.last_job_id = new_job.id
-            latest_schedule.last_error = None
-            latest_schedule.updated_at = now
+        latest_schedule = await tx_session.get(CrawlSchedule, schedule_id, populate_existing=True)
+        if latest_schedule is None:
+            raise HTTPException(status_code=422, detail="Сначала сохраните расписание")
+        latest_schedule.last_run_at = now
+        latest_schedule.last_job_id = new_job.id
+        latest_schedule.last_error = None
+        latest_schedule.updated_at = now
 
     try:
         job, _task = await create_reserved_crawl_job(

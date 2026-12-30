@@ -193,6 +193,9 @@ async def seed_demo_endpoint(
     session: SessionDep, user: CurrentUserDep, reset: bool = False
 ) -> dict[str, Any]:
     await lock_workspace_for_authorization(session, DEMO_WORKSPACE_ID, fresh_transaction=True)
+    fresh_user = await session.get(User, user.id, populate_existing=True)
+    if fresh_user is None or not fresh_user.is_active:
+        raise HTTPException(status_code=401, detail="Требуется вход")
     existing = await session.get(Workspace, DEMO_WORKSPACE_ID)
     existing_role: WorkspaceRole | None = None
     if existing is not None:
@@ -348,12 +351,19 @@ async def create_note(
 
 
 async def _get_accessible_note_for_write(session: AsyncSession, note_id: str, user: User) -> Note:
-    note = await session.get(Note, note_id)
-    if note is None:
+    # The pre-lock lookup only identifies the workspace to lock. Reload the
+    # note and re-check membership/activity/write access under the workspace
+    # lock before returning it to a mutating handler.
+    workspace_id = await session.scalar(select(Note.workspace_id).where(Note.id == note_id))
+    if workspace_id is None:
+        raise HTTPException(status_code=404, detail="Заметка не найдена")
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+    note = await session.get(Note, note_id, populate_existing=True)
+    if note is None or note.workspace_id != workspace_id:
         raise HTTPException(status_code=404, detail="Заметка не найдена")
     await require_workspace_write(
         session,
-        note.workspace_id,
+        workspace_id,
         user,
         demo_detail=MUTATION_BLOCKED_DEMO,
         not_found_detail="Заметка не найдена",
@@ -476,13 +486,18 @@ async def create_collection(
 async def _get_accessible_collection_for_write(
     session: AsyncSession, collection_id: str, user: User
 ) -> tuple[Collection, Workspace]:
-    collection = await session.get(Collection, collection_id)
-    if collection is None or not collection.workspace_id:
-        # Legacy collections with NULL workspace_id have no owning research.
+    # Pre-lock scope lookup only; legacy collections with NULL workspace_id
+    # have no owning research and remain uniformly 404.
+    workspace_id = await session.scalar(select(Collection.workspace_id).where(Collection.id == collection_id))
+    if workspace_id is None:
+        raise HTTPException(status_code=404, detail="Коллекция не найдена")
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+    collection = await session.get(Collection, collection_id, populate_existing=True)
+    if collection is None or collection.workspace_id != workspace_id:
         raise HTTPException(status_code=404, detail="Коллекция не найдена")
     workspace, _role = await require_workspace_write(
         session,
-        collection.workspace_id,
+        workspace_id,
         user,
         not_found_detail="Коллекция не найдена",
     )

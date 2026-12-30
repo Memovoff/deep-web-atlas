@@ -52,6 +52,14 @@ from app.services.redis_bridge import (
 )
 from app.services.scheduler import run_due_schedules
 from app.worker import run_worker
+from tests.api_write_race import (
+    OPERATIONS,
+    add_member_to_workspace,
+    restore_member_role,
+    run_mutation_first,
+    run_revocation_first,
+    setup_operation,
+)
 from tests.authz_race import (
     assert_blocks_on_workspace_lock,
     finish_tasks,
@@ -66,6 +74,7 @@ from tests.conftest import (
     running_unsigned_client,
 )
 from tests.test_crawler import FakeCrawlerFetcher, wait_for_job
+from tests.test_queue_reliability import FakeQueueBridge
 from tests.test_workspace_isolation import page_html
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -972,6 +981,117 @@ async def test_postgres_background_writes_serialize_with_membership_lock(
                             == 0
                         )
                     await restore_member_role()
+            finally:
+                for workspace_id in cleanup_ids:
+                    async with app.state.session_factory() as session:
+                        row = await session.get(Workspace, workspace_id)
+                        if row is not None:
+                            await session.delete(row)
+                            await session.commit()
+
+
+@pytest.mark.skipif(not PG_URL, reason="TEST_DATABASE_URL is not configured")
+async def test_postgres_api_write_endpoints_serialize_with_membership_lock(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """All synchronous workspace write APIs serialize with revocation on PostgreSQL."""
+    monkeypatch.setenv("ALEMBIC_DATABASE_URL", PG_URL)
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await asyncio.to_thread(command.check, cfg)
+
+    tag = uuid4().hex[:10]
+    owner_email = f"pg-api-owner-{tag}@example.test"
+    member_email = f"pg-api-member-{tag}@example.test"
+    settings = Settings(
+        _env_file=None,
+        database_url=PG_URL,
+        auto_create_tables=False,
+        demo_auto_seed=False,
+        redis_enabled=True,
+        crawler_mode="redis",
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+        app_env="test",
+        argon2_time_cost=1,
+        argon2_memory_cost_kib=4096,
+        argon2_parallelism=1,
+        auth_register_max_attempts=50,
+        auth_login_max_attempts=50,
+    )
+    bridge = FakeQueueBridge()
+    fetcher = FakeCrawlerFetcher()
+    cleanup_ids: list[str] = []
+    async with running_unsigned_client(settings, fetcher=fetcher, redis_bridge=bridge) as (owner, app):
+        await register_user(
+            owner,
+            email=owner_email,
+            display_name="PG API Race Owner",
+            password="OwnerPassw0rd!1",
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as member:
+            member_data = await register_user(
+                member,
+                email=member_email,
+                display_name="PG API Race Member",
+                password="MemberPassw0rd!1",
+            )
+            member_id = member_data["user"]["id"]
+            try:
+                for operation in OPERATIONS:
+                    ws = await create_workspace(owner, f"PG API write race {operation} {tag}")
+                    ws_id = ws["id"]
+                    cleanup_ids.append(ws_id)
+                    await add_member_to_workspace(owner, ws_id, member_email)
+                    state = await setup_operation(app, member, ws_id, operation)
+                    await run_revocation_first(
+                        app,
+                        member,
+                        workspace_id=ws_id,
+                        member_id=member_id,
+                        operation=operation,
+                        state=state,
+                        monkeypatch=monkeypatch,
+                    )
+                    await restore_member_role(owner, ws_id, member_id)
+                    await run_mutation_first(
+                        app,
+                        member,
+                        workspace_id=ws_id,
+                        member_id=member_id,
+                        operation=operation,
+                        state=state,
+                        monkeypatch=monkeypatch,
+                    )
+
+                # A handler exception after taking the workspace lock must
+                # release it so membership changes can proceed.
+                ws = await create_workspace(owner, f"PG API exception lock {tag}")
+                ws_id = ws["id"]
+                cleanup_ids.append(ws_id)
+                await add_member_to_workspace(owner, ws_id, member_email)
+                created = await member.post(
+                    f"/api/workspaces/{ws_id}/collections",
+                    json={"name": "Коллекция для ошибки", "description": "Описание"},
+                )
+                assert created.status_code == 201, created.text
+                missing = await member.delete(f"/api/collections/{created.json()['id']}/items/missing-node")
+                assert missing.status_code == 404, missing.text
+                demoted = await asyncio.wait_for(
+                    owner.patch(
+                        f"/api/workspaces/{ws_id}/members/{member_id}",
+                        json={"role": "viewer"},
+                    ),
+                    timeout=5,
+                )
+                assert demoted.status_code == 200, demoted.text
+                denied = await member.post(
+                    f"/api/workspaces/{ws_id}/notes",
+                    json={"body": "Запись после отзыва прав"},
+                )
+                assert denied.status_code == 403, denied.text
             finally:
                 for workspace_id in cleanup_ids:
                     async with app.state.session_factory() as session:
