@@ -469,6 +469,65 @@ async def test_lease_renewal_heartbeat_extends_lease_and_release_requeues(tmp_pa
         await engine.dispose()
 
 
+async def test_paused_owned_lease_is_renewed_and_recovery_skips_paused(tmp_path: Path) -> None:
+    settings, engine, session_factory = await _setup_db(tmp_path, "paused-lease.db")
+    try:
+        ws_id = await _make_workspace(session_factory)
+        now = utcnow().replace(microsecond=0)
+        paused_id, _ = await _make_job(
+            session_factory,
+            ws_id,
+            status="paused",
+            task_status="queued",
+            worker_id="worker-paused",
+            lease_until=now - timedelta(seconds=5),
+        )
+        # Expired running-only recovery must not touch a paused job.
+        assert await recover_expired_jobs(session_factory, now=now) == []
+        async with session_factory() as session:
+            job = await session.get(CrawlJob, paused_id)
+            assert job is not None
+            assert job.status == "paused" and job.worker_id == "worker-paused"
+            assert job.lease_until == now - timedelta(seconds=5)
+
+        renewed, lost = await renew_worker_leases(
+            session_factory,
+            "worker-paused",
+            ttl_s=30,
+            active_job_ids={paused_id},
+            now=now,
+        )
+        assert renewed == [paused_id] and lost == []
+        async with session_factory() as session:
+            job = await session.get(CrawlJob, paused_id)
+            assert job is not None
+            assert job.status == "paused"
+            assert job.worker_id == "worker-paused"
+            assert job.lease_until == now + timedelta(seconds=30)
+
+        # A paused job owned by another worker is reported as lost for this
+        # worker's active control; paused rows of this worker are never lost.
+        other_id, _ = await _make_job(
+            session_factory,
+            ws_id,
+            status="paused",
+            task_status="queued",
+            worker_id="worker-other",
+            lease_until=now + timedelta(seconds=30),
+        )
+        renewed2, lost2 = await renew_worker_leases(
+            session_factory,
+            "worker-paused",
+            ttl_s=30,
+            active_job_ids={paused_id, other_id, "missing-job"},
+            now=now,
+        )
+        assert renewed2 == [paused_id]
+        assert set(lost2) == {other_id, "missing-job"}
+    finally:
+        await engine.dispose()
+
+
 async def test_resume_while_fetch_inflight_retries_and_completes(tmp_path: Path) -> None:
     directory = tmp_path / "resume-inflight"
     directory.mkdir()

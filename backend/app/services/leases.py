@@ -149,17 +149,23 @@ async def renew_worker_leases(
     active_job_ids: set[str] | None = None,
     now: datetime | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Renew leases of running jobs owned by this worker.
+    """Renew leases of RUNNING and PAUSED jobs owned by this worker.
 
-    Returns (renewed_ids, lost_ids). Paused jobs are not renewed and are not
-    reported as lost (they wait for explicit resume). `lost_ids` are requested
-    active controls that no longer have a running lease owned by this worker.
+    Returns (renewed_ids, lost_ids). Paused jobs owned by this worker keep their
+    lease renewed on purpose: a fetch that was already in flight when the user
+    paused the job may still finish and must pass
+    `guard_owned_lease(..., allow_paused=True)` to persist its result. Paused
+    jobs are never reported in `lost_ids` (they stay paused until explicit
+    resume or graceful release) and `recover_expired_jobs` only touches
+    RUNNING rows. `lost_ids` are requested active controls whose job row was
+    deleted or reassigned to another worker.
     """
     moment = (now or utcnow()).replace(microsecond=0)
     deadline = lease_deadline(moment, ttl_s)
     renewed: list[str] = []
     lost: list[str] = []
     async with session_factory() as session:
+        # Includes PAUSED so an in-flight fetch retains ownership across pause.
         owned_rows = (
             await session.execute(
                 select(CrawlJob.id, CrawlJob.status).where(

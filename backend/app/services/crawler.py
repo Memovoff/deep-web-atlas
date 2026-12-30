@@ -356,7 +356,7 @@ class CrawlManager:
                 logger.warning("Lease renewal failed for worker %s", self.worker_id)
 
     async def renew_leases(self) -> tuple[list[str], list[str]]:
-        """Renew leases for owned running jobs; mark controls whose lease was lost."""
+        """Renew leases for owned running and paused jobs; mark lost controls."""
         if self.session_factory is None:
             return [], []
         active = {
