@@ -3,6 +3,68 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — по
 [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.2.2] — 2026-12-30
+
+**Workspace Scope Finalization & Pre-Merge Verification.** Закрыт дефект R-06 (workspace scope API связей) из
+независимого аудита 0.2.1; повторно проверены направления R-01…R-05 и устранена найденная при регрессии
+гонка pause/resume во время in-flight fetch. Новая миграция не требуется: схема остаётся на
+`0004_reliability_hardening`, существующих `edges.workspace_id`/индексов и `edge_review_events.workspace_id`
+достаточно.
+
+### Исправлено
+
+- **R-06 — workspace scope связей.** `GET /api/edges/{edge_id}`, `GET /api/edges/{edge_id}/review-history` и
+  `PATCH /api/edges/{edge_id}` теперь требуют явный `workspace_id` (отсутствует/пустой → `422` до любого
+  обращения к БД, одинаково для существующего и неизвестного id). Связь ищется строго по паре
+  `(edge_id, workspace_id)`: чужой workspace, несуществующий id и legacy-связь с `workspace_id = NULL`
+  возвращают одинаковый `404` (`Связь не найдена`). Детали связи используют локальный контекст узлов,
+  evidence и `review_events` только этого workspace; история фильтруется по `edge_id` и `workspace_id`
+  (испорченное событие с чужим workspace не отдаётся). `PATCH` изменяет только связь своего workspace,
+  сохраняет demo-защиту (`409` для demo workspace, `404` при попытке изменить demo-связь из другого
+  workspace) и пишет `EdgeReviewEvent` с workspace связи. Очередь проверки дополнительно фильтрует
+  `last_review_event` по workspace. Глобальный граф не изменён: он по-прежнему объединяет не-демо связи с
+  заполненным `workspace_id` и отдаёт provenance с `workspace_id`, не подмешивая локальные заголовки/описания;
+  legacy-связи с `workspace_id = NULL` в глобальном графе и локальных edge-маршрутах не показываются
+  (фиктивная принадлежность к workspace не создаётся).
+- **R-03 (найдено при регрессии):** resume во время незавершённого fetch больше не оставляет задачу в
+  `running` навсегда: отклонённый из-за потери ownership результат не завершает воркер, следующий цикл
+  перезахватывает задание, сбрасывает `RUNNING`-задачу в `queued` и повторяет обработку идемпотентно.
+  `claim_job_lease` больше не считает `lease_until = NULL` у строки с другим `worker_id` доказательством
+  истечения lease (NULL-lease legacy-строки без владельца по-прежнему обрабатываются отдельно).
+- **R-01…R-05** повторно проверены по коду и тестам: очередь Redis (`volatile-lru`/`PERSIST`, идемпотентный
+  enqueue, сверка БД↔Redis, outage/graceful shutdown), санитайзер секретов (URL/DSN/токены/traceback/
+  structured/сторонние логгеры), lease-владение и восстановление только просроченных lease, атомарные
+  резервации API/rerun/run-now/планировщика, workspace-изоляция снимков/истории/сравнения/экспорта.
+
+### Изменено
+
+- Frontend: `api.edgeDetail(edgeId, workspaceId)`, `api.updateEdge(edgeId, workspaceId, body)` и
+  `api.edgeReviewHistory(edgeId, workspaceId)` передают `workspace_id`; в локальном режиме используется
+  workspace из маршрута, в глобальном — `workspace_id` выбранной связи (без произвольных fallback).
+  `Selection` для связи хранит workspace-контекст, ключ досье включает его, при смене исследования выбор и
+  старое досье/история сбрасываются. `EdgeDossier` после batch-подтверждения/отклонения/комментария
+  показывает обновлённую историю проверок.
+- Версия `0.2.2` (backend `Settings.app_version`, `frontend/package.json`/lock, `.env.example`).
+- Актуализировано описание планировщика: `run_due_schedules` использует `reserve_crawl_slot` +
+  `create_crawl_job` в уже захваченной транзакции расписания, а `create_reserved_crawl_job` — ручные API
+  (`POST /crawl`, rerun, `schedule/run-now`).
+
+### Тесты
+
+- Новый `backend/tests/test_edge_workspace_isolation.py`: HTTP-сценарии A/B (своя связь/история/PATCH,
+  missing workspace → 422, чужой/несуществующий id → одинаковый 404, одна связь не содержит событий другой,
+  одинаковые глобальные узлы и пары узлов не смешивают контекст/историю, batch confirm/reject, очередь
+  проверки, экспорт, глобальный граф, legacy NULL-edge, demo 409/404, испорченное cross-workspace событие).
+- `backend/tests/test_leases_and_state.py`: регрессия resume во время in-flight fetch и защита lease
+  `NULL` у строки с другим владельцем.
+- Frontend: новый `src/api/client.test.ts` (workspace_id в URL detail/history/PATCH, обработка 404/422);
+  `App.test.tsx` проверяет `?workspace_id=` в detail/PATCH, переключение ws-1 → ws-2 без старого досье,
+  отображение истории после batch confirm/comment/reject. Всего **45 frontend-тестов**.
+- Локально: backend **130 passed, 4 skipped** (skip — защищённые реальные PG/Redis тесты), frontend
+  typecheck/vitest 45/build/npm audit PASS, ruff/ruff format/bandit/pip-audit PASS, Chrome CDP axe-аудит
+  (1440/1024/390 + системный диалог) PASS. Реальные PostgreSQL 17/Redis 8, Alembic и Docker Compose
+  проверяются в CI.
+
 ## [0.2.1] — 2026-12-30
 
 **Reliability Hardening.** Устранение пяти дефектов аудита 0.2.0: защита очереди Redis от вытеснения и
@@ -43,8 +105,9 @@
 - **R-04 — атомарная резервация обхода.** Новая таблица `crawl_reservations` (PK `workspace_id`, nullable
   unique `job_id`, оба FK CASCADE, `created_at`). Общий helper `services/reservations.py`
   (`create_reserved_crawl_job`, `reserve_crawl_slot`, `cleanup_stale_reservations`) создаёт резервацию и
-  `CrawlJob`/задачу в одной транзакции; его используют `POST /crawl`, `rerun`, `schedule/run-now` и
-  `run_due_schedules`. Конфликт возвращает предсказуемый `409` с русским сообщением; lock/unique-конфликты
+  `CrawlJob`/задачу в одной транзакции. Ручные пути (`POST /crawl`, `rerun`, `schedule/run-now`) вызывают
+  `create_reserved_crawl_job`; `run_due_schedules` в уже захваченной транзакции расписания использует
+  `reserve_crawl_slot` + `create_crawl_job`. Конфликт возвращает предсказуемый `409` с русским сообщением; lock/unique-конфликты
   SQLite/PostgreSQL обрабатываются ретраями; устаревшие резервации (без job/терминальные) удаляются, в том
   числе при старте/обслуживании. Резервация снимается в той же транзакции, что и терминальный переход
   (`completed`/`failed`/`cancelled`) или каскадом при удалении job/workspace.

@@ -4,8 +4,8 @@
 страниц → граф связей с доказательствами → интерактивная карта, где у каждой связи виден первоисточник,
 метод обнаружения, дата, уверенность и статус проверки.
 
-Версия: **0.2.1** (Reliability Hardening; база 0.2.0 — Reliability & Verification) · Интерфейс на русском языке ·
-Локальный запуск без обязательных внешних сервисов.
+Версия: **0.2.2** (Workspace Scope Finalization; база 0.2.0–0.2.1 — Reliability & Verification / Hardening) ·
+Интерфейс на русском языке · Локальный запуск без обязательных внешних сервисов.
 **Репозиторий:** <https://github.com/Memovoff/deep-web-atlas> (ветка `main`; тег MVP `v0.1.0-mvp`).
 
 > Это не зеркало интернета и не замена поисковой системе. Атлас показывает только то, что вы сознательно
@@ -76,6 +76,14 @@
   сравнение, снимки и вложенные ссылки требуют `workspace_id`; чужой UUID снимка/узла возвращает 404 без
   раскрытия существования. Все логи, traceback'и и структурированные события проходят единый санитайзер
   (DSN/URL с логином-паролем, IPv4/IPv6, query-параметры, заголовки, Bearer/Basic, известные секреты окружения).
+- **Workspace scope связей 0.2.2 (R-06).** `GET /api/edges/{id}`, `GET /api/edges/{id}/review-history` и
+  `PATCH /api/edges/{id}` требуют явный `workspace_id` (без него `422`); связь ищется по паре
+  `(edge_id, workspace_id)`, чужой/несуществующий id и legacy-связь с `workspace_id = NULL` дают одинаковый
+  `404`. Детали связи, evidence, локальные заголовки/описания концов и `review_events`/история принадлежат
+  только запрошенному исследованию; demo-связи нельзя менять (`409`). Глобальный граф по-прежнему объединяет
+  не-демо связи с provenance и `workspace_id`, не показывая локальные заголовки и legacy-связи без workspace.
+  Frontend передаёт `workspace_id` из маршрута (локально) или выбранной связи (глобально) и сбрасывает старое
+  досье/историю при смене исследования.
 - **Демо-набор.** Синтетический граф (21 объект, 35 связей, все 8 типов узлов и связей) на зарезервированных
   доменах `.example`. Явно помечен как демо, доступен только для чтения и исключён из глобального атласа.
 - **Необязательные интеграции.** AI-анализ через любой OpenAI-совместимый `/chat/completions` (строгая
@@ -170,6 +178,14 @@ Copy-Item data\atlas.db data\atlas-0.2.0.backup.db
 `downgrade 0003` удаляет только новые поля/таблицу 0.2.1 (резервации и lease-состояние), не затрагивая
 снимки/расписания/историю 0.2.0. После обновления пересоберите frontend (`npm run build`) и перезапустите
 backend.
+
+### Обновление 0.2.1 → 0.2.2
+
+Новая миграция **не требуется**: схема остаётся на `0004_reliability_hardening`. Изменение контракта API:
+локальные запросы деталей/истории/изменения связи (`GET/PATCH /api/edges/{id}`, `GET
+/api/edges/{id}/review-history`) теперь обязаны передавать `?workspace_id=<id>` (без него 422). После
+обновления пересоберите frontend (`npm run build`) и перезапустите backend; существующие данные, снимки,
+история проверок и резервации сохраняются.
 
 Для разработки интерфейса с горячей перезагрузкой:
 
@@ -365,30 +381,34 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
 
 ## Что проверено, а что нет
 
-**Проверено для 0.2.1 в этой среде (Windows, Python 3.13 venv, Node 22.14, SQLite):**
+**Проверено для 0.2.2 в этой среде (Windows, Python 3.13 venv, Node 22.14, SQLite):**
 
-- **Backend:** `pytest` — **128 passed, 4 skipped** (skipped — реальные PostgreSQL/Redis тесты
+- **Backend:** `pytest` — **130 passed, 4 skipped** (skipped — реальные PostgreSQL/Redis тесты
   `tests/test_infra_integration.py`, требующие `TEST_DATABASE_URL`/`TEST_REDIS_URL`; в CI они выполняются).
   В наборе: API, SSRF/robots (не изменялись), краулер на фейковом fetcher (условный GET/304,
   403/429/5xx/timeout/robots без удаления, 404/410 с удалением), снимки/ссылки, сравнение и частичные
   прогоны, повтор, расписания (due-тик, гонка, missed-tick без серии догоняющих запусков, остановка цикла,
-  ошибка enqueue), review queue/batch/аудит, health/heartbeat, миграции `0002`–`0004` и новые регрессии
-  0.2.1: `test_secret_sanitization.py` (обычные логи, traceback, вложенные события, worker/Redis-ошибки),
+  ошибка enqueue), review queue/batch/аудит, health/heartbeat, миграции `0002`–`0004` и регрессии
+  0.2.1–0.2.2: `test_secret_sanitization.py` (обычные логи, traceback, вложенные события, worker/Redis-ошибки),
   `test_leases_and_state.py` (машина состояний, lease claim/guard/renew/recover/release, гонка двух
-  менеджеров, stale-воркер), `test_queue_reliability.py` (идемпотентность, сверка БД↔Redis, потеря
-  очереди, `preserve`, ошибка enqueue и inline-fallback, поля `enqueued_at`/`queue_error`),
-  `test_reservations.py` (8 параллельных старт-запросов → 1×201 и 7×409, гонка API+планировщика+run-now,
+  менеджеров, stale-воркер, resume во время in-flight fetch), `test_queue_reliability.py`
+  (идемпотентность, сверка БД↔Redis, потеря очереди, `preserve`, ошибка enqueue и inline-fallback),
+  `test_reservations.py` (8 параллельных стартов → 1×201 и 7×409, гонка API+планировщика+run-now,
   self-heal устаревших резерваций, рестарт с requeue), `test_scheduler_hardening.py`,
-  `test_snapshot_workspace_isolation.py` (422/404 без раскрытия, вложенные ссылки/заголовки, compare,
-  export JSON/Markdown) и `test_migration_0004.py`.
+  `test_snapshot_workspace_isolation.py`, `test_edge_workspace_isolation.py` (R-06: A/B detail/history/PATCH,
+  422/404 без раскрытия, одинаковые глобальные узлы, batch confirm/reject, очередь, экспорт, глобальный
+  граф, legacy NULL-edge, demo 409, испорченное cross-workspace событие) и `test_migration_0004.py`.
   `ruff check app tests scripts`, `ruff format --check`, `bandit -q -r app scripts`, `pip-audit` — без замечаний.
-- **Alembic:** на временной SQLite `upgrade head` → `alembic check` → `downgrade 0003` → `upgrade head` →
-  `check`; на копии локальной рабочей базы 0.2.0 выполнены `0003 → 0004` → `check` → `downgrade 0003` →
-  `upgrade head` → `check` с сохранением данных (2 workspace, 232 узла, 14 страниц, 1 job; рабочая база не
-  изменялась, копия удалена). `0001`–`0003` не изменялись.
-- **Frontend:** `tsc --noEmit`, `vitest` — **43 passed** (включая проверку, что досье запрашивает снимок с
-  `?workspace_id=ws-1`), production-сборка Vite; `npm audit` — 0 уязвимостей.
-- **CI (GitHub Actions):** workflow [run 52804686948](https://github.com/Memovoff/deep-web-atlas/actions/runs/52804686948)
+- **Alembic:** миграции `0002`–`0004` на SQLite/PostgreSQL, включая `upgrade head` → `check` →
+  `downgrade 0003` → `upgrade head` → `check` и проверку на копии локальной рабочей базы 0.2.0 с сохранением
+  данных. В 0.2.2 новых миграций нет; `0001`–`0004` не изменялись.
+- **Frontend:** `tsc --noEmit`, `vitest` — **45 passed** (включая `client.test.ts` на `workspace_id` и
+  404/422, проверку `?workspace_id=ws-1` для detail/PATCH снимка и связи, переключение ws-1 → ws-2 без старого
+  досье, отображение истории после batch confirm/comment/reject), production-сборка Vite; `npm audit` —
+  0 уязвимостей.
+- **Локальный Chrome CDP axe-аудит 0.2.2:** PASS на 1440/1024/390 и в системном диалоге — 0 нарушений,
+ 0 ошибок консоли, без горизонтального переполнения.
+- **CI 0.2.1 (GitHub Actions, история):** workflow [run 52804686948](https://github.com/Memovoff/deep-web-atlas/actions/runs/52804686948)
   на коммите `cbe5088` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
   Redis 8 — **132 passed** в каждом (включая новые PG/Redis тесты: гонка резерваций, concurrent claim,
   `volatile-lru` вытеснение при сохранении queue-ключа, потеря очереди и сверка), Alembic
@@ -405,8 +425,7 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
 - **PostgreSQL 17, Redis 8 и Docker Compose локально в рантайме — NOT RUN.** Docker daemon на локальной
   машине недоступен (`npipe:////./pipe/dockerDesktopLinuxEngine`, WSL2 не установлен), локальных
   PostgreSQL/Redis нет. Реальные PostgreSQL 17/Redis 8 интеграционные тесты, Compose-стек и рестарт Redis
-  проверены в CI (run 52804686948); на локальной машине с Docker рекомендуется повторить
-  `docker compose up --build`.
+  проверяются в CI; на локальной машине с Docker рекомендуется повторить `docker compose up --build`.
 - **Живые AI- и веб-поиск-провайдеры (NOT RUN):** ключи не задавались; сценарии проверены с моками
   транспорта. UI-блок AI при выключенной интеграции проверен в браузере.
 

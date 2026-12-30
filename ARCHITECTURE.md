@@ -1,6 +1,6 @@
 # Архитектура DEEP WEB ATLAS
 
-Версия: `0.2.1` — Reliability Hardening (ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
+Версия: `0.2.2` — Workspace Scope Finalization (база 0.2.0–0.2.1; ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
 (API + сервисы) и один frontend (SPA), с возможностью вынести обработчик обхода в отдельный процесс через
 Redis-очередь. Микросервисы не используются: для локального исследовательского инструмента их
 эксплуатационная цена выше пользы.
@@ -170,8 +170,9 @@ AI при создании гипотезы пишет событие `created_a
 `next_run_at` naive UTC, `last_run_at/job_id/error`). `PUT .../schedule` валидирует цель через менеджер
 (SSRF/URL), лимиты и timezone; `run_due_schedules` проверяет цель, пропускает workspace с активным job,
 захватывает due-строку условным `UPDATE ... WHERE enabled AND next_run_at <= now` первым оператором
-транзакции (гонка двух тиков в SQLite/PostgreSQL даёт ровно один job), создаёт `CrawlJob` и dispatches;
-`POST .../schedule/run-now` создаёт новый job вручную. Расписание переживает рестарт (БД).
+транзакции (гонка двух тиков в SQLite/PostgreSQL даёт ровно один job), затем в той же транзакции вызывает
+`reserve_crawl_slot` + `create_crawl_job` и dispatches; `POST .../schedule/run-now` создаёт новый job вручную
+через `create_reserved_crawl_job`. Расписание переживает рестарт (БД).
 
 **Наблюдаемость и очередь.** `logging_setup` — JSON-строки, редактирование ключей, похожих на секреты, и
 удаление `text/html/content/body/headers`. `MetricsRegistry` — in-process счётчики/средняя длительность
@@ -206,10 +207,12 @@ graceful shutdown возвращает running→queued и сбрасывает 
 задаёт явную машину состояний и используется API/краулером.
 
 **Атомарная резервация.** `crawl_reservations` (PK `workspace_id`, nullable unique `job_id`, FK CASCADE) —
-единственный источник правды о занятости workspace. `services/reservations.py::create_reserved_crawl_job`
-в одной транзакции вставляет резервацию, проверяет legacy-активные задания и создаёт `CrawlJob`+корневую
-задачу (+rerun URL/события/schedule-метаданные через `mutate`). Используется `POST /crawl`, rerun,
-`schedule/run-now` и `run_due_schedules` (внутри уже захваченной транзакции расписания). Уникальный
+единственный источник правды о занятости workspace. `services/reservations.py` содержит два уровня:
+`create_reserved_crawl_job` в одной транзакции вставляет резервацию, проверяет legacy-активные задания и
+создаёт `CrawlJob`+корневую задачу (+rerun URL/события/schedule-метаданные через `mutate`); его вызывают
+`POST /crawl`, `rerun` и `schedule/run-now`. Планировщик `run_due_schedules` использует примитив
+`reserve_crawl_slot` + `create_crawl_job` в уже захваченной транзакции due-строки расписания (а не
+`create_reserved_crawl_job`), что даёт ту же атомарность с условным claim расписания. Уникальный
 конфликт → `CrawlConflictError` → HTTP 409; SQLite lock/busy и уникальные гонки ретраятся; резервация
 удаляется в той же транзакции при терминальном переходе или каскадом; устаревшие (job NULL/терминальный)
 чистятся при старте/обслуживании и лениво при конфликте.
@@ -219,6 +222,27 @@ traceback'и, `caplog`, сторонние логгеры и структури�
 query-параметры, заголовки, Bearer/Basic, `key=value`, вложенные структуры, значения из настроек/окружения).
 `GET /api/snapshots/{id}` требует `workspace_id` и ищет `(id, workspace_id)`; чужой/несуществующий id даёт
 одинаковый 404; история узла проверяет членство `WorkspaceNode` в workspace.
+
+### 2.4.3 Workspace scope связей (0.2.2)
+
+**Контракт edge API.** `GET /api/edges/{edge_id}`, `GET /api/edges/{edge_id}/review-history` и
+`PATCH /api/edges/{edge_id}` требуют query-параметр `workspace_id`: отсутствие/пустое значение отклоняется
+`422` до любого запроса к БД (одинаково для существующего и неизвестного id). Связь ищется строго по паре
+`(edge_id, workspace_id)`; чужой workspace, несуществующий UUID и legacy-связь с `workspace_id = NULL`
+возвращают одинаковый `404` (`Связь не найдена`) без раскрытия существования. `GET` детали берёт локальный
+контекст концов через `get_node_context(workspace_id, ...)`, evidence только этой рабочей области и
+`EdgeReviewEvent` с `edge_id == edge.id AND workspace_id == workspace_id`; `review-history` фильтрует события
+по тем же двум ключам (повреждённое событие с чужим workspace не отдаётся). `PATCH` проверяет demo-статус
+workspace (`409`) и пишет событие с workspace связи; чужая связь не изменяется. Очередь проверки также
+фильтрует `last_review_event` по workspace.
+
+**Legacy/global.** Глобальный граф (`/api/graph?mode=global`) по-прежнему объединяет evidence не-демо связей
+с заполненным `workspace_id`, отдаёт `workspace_id` в `evidence[]` и нейтральные глобальные заголовки узлов;
+локальные заголовки/описания в него не попадают. Связи с `workspace_id = NULL` исключены из глобального
+графа и из локальных edge-маршрутов (нет фиктивной принадлежности к workspace). «Глобального edge detail»
+без workspace-контекста нет: в глобальном режиме frontend выбирает `workspace_id` из `GraphEdge` выбранной
+связи, в локальном — из маршрута `/w/:workspaceId`; ключ досье включает этот контекст, при смене
+исследования выбор/досье/история сбрасываются.
 
 ### 2.5 Сервис графа (`app/services/graph.py`)
 
@@ -387,13 +411,13 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 | POST | `/api/crawl/jobs/{id}/pause|resume|cancel` | Управление обходом |
 | POST | `/api/crawl/jobs/{id}/rerun` | Новый обход по прошлому: переопределение лимитов, `url`, `urls` (≤ 50) |
 | GET/PUT/DELETE | `/api/workspaces/{id}/schedule`, POST `.../schedule/run-now` | Расписание обхода и ручной запуск |
-| GET | `/api/nodes/{id}/history?workspace_id=`, `/api/snapshots/{id}` | История снимков узла и детали снимка (текст, ссылки) |
+| GET | `/api/nodes/{id}/history?workspace_id=`, `/api/snapshots/{id}?workspace_id=` | История снимков узла и детали снимка (текст, ссылки); workspace-контекст обязателен |
 | GET | `/api/workspaces/{id}/compare?base_job_id=&head_job_id=` | Сравнение двух завершённых обходов |
 | GET | `/api/workspaces/{id}/review-queue` | Очередь проверки с фильтрами (`status`, `type`, `method`, confidence, даты, `has_evidence`, `stale_only`) |
 | POST | `/api/workspaces/{id}/edges/review-batch` | Атомарная пакетная проверка/комментарий с аудитом |
-| GET | `/api/edges/{id}/review-history` | Аудит проверок связи (`EdgeReviewEvent`) |
+| GET | `/api/edges/{id}/review-history?workspace_id=` | Аудит проверок связи (`EdgeReviewEvent`), только свой workspace (0.2.2) |
 | GET | `/api/graph` | Граф: `mode`, `workspace_id`, `node_types`, `edge_types`, `q`, `group`, `include_rejected`, `limit` |
-| GET/PATCH | `/api/nodes/{id}`, `/api/edges/{id}` | Досье узла/связи (включая `review_events`), смена статуса проверки с записью `EdgeReviewEvent` (и совместимым `meta.verification_history`) |
+| GET/PATCH | `/api/nodes/{id}`, `/api/edges/{id}?workspace_id=` | Досье узла/связи (включая `review_events`), смена статуса проверки с записью `EdgeReviewEvent` (и совместимым `meta.verification_history`); edge-маршруты workspace-scoped (0.2.2) |
 | GET | `/api/search`, `/api/search/web` | Поиск по графу и опциональные веб-подсказки |
 | GET/POST | `/api/ai/status`, `/api/ai/analyze`, `/api/ai/relations` | AI (опционально) |
 
@@ -404,7 +428,8 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 В `mode=local` узлы и текстовый фильтр `q` считаются по контексту выбранной работы; в `mode=global` —
 только по глобальной идентичности. `GET /api/nodes/{id}` с `workspace_id` возвращает страницу, источники,
 заметки, коллекции и рёбра только этой работы; без `workspace_id` — глобальную идентичность без локальной
-страницы/источников. `GET /api/edges/{id}` сериализует концы ребра в контексте workspace ребра.
+страницы/источников. `GET /api/edges/{id}?workspace_id=` сериализует концы ребра, evidence и историю
+только в контексте указанного workspace (0.2.2); без `workspace_id` — 422, чужая/неизвестная связь — 404.
 
 ## 3. Frontend
 
@@ -421,7 +446,10 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   (`computeMapGraph(graph, mapView, comparison)`), методы повтора (`rerunCrawl`), расписания
   (`fetchSchedule/saveSchedule/deleteSchedule/runScheduleNow`), проверки (`fetchReviewQueue/submitReviewBatch`),
   истории (`fetchNodeHistory/fetchSnapshot`). При смене scope/режима карты наложение сравнения сбрасывается;
-  ответы сравнения привязаны к workspace.
+  ответы сравнения привязаны к workspace. В 0.2.2 `edgeDetail`/`updateEdge`/`edgeReviewHistory` получают
+  `workspace_id` (локально — из маршрута, глобально — из `GraphEdge.workspace_id` выбранной связи), а
+  `Selection`/`detailKey` для связи включают этот контекст, поэтому смена исследования не показывает старое
+  досье/историю.
 - **Защита от устаревшего контента (0.1.1):** ответы графа и досье помечаются ключом scope
   (`mode:workspaceId`, для досье также вид и id выбранного объекта). Производные `graph`/`nodeDetail`/
   `edgeDetail` отдаются только при совпадении ключа с текущим scope; при смене исследования или режима
@@ -567,6 +595,7 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 | In-process метрики + БД heartbeat воркера (0.2.0) | минимальная наблюдаемость без внешней инфраструктуры (Prometheus и т. п.) | метрики сбрасываются при рестарте и не агрегируются между процессами; health в Redis-режиме честно `degraded` без свежего heartbeat |
 | Lease-владение заданием + `crawl_reservations` (0.2.1) | один активный обход на workspace и один владелец задания при любом числе воркеров/реплик; восстановление только после истечения lease | lease требует синхронизации часов процессов; при долгом событийном цикле lease может истечь, задание будет переобработано идемпотентно (снимок уникален по job+task) |
 | Redis `volatile-lru` + `PERSIST` + сверка БД↔Redis (0.2.1) | очередь не вытесняется кэшем; потеря Redis не теряет `CrawlJob` | требуется периодическая сверка (интервал `QUEUE_RECONCILE_INTERVAL_S`); простой Redis в Redis-режиме деградирует health и задерживает выдачу, но не теряет задания |
+| Edge API строго по `(edge_id, workspace_id)` (0.2.2) | единый контракт с остальными workspace-API; чужие/неизвестные id неразличимы (404), глобальный граф остаётся merged-представлением без локальных заголовков | legacy-связи с `workspace_id=NULL` не имеют исследования и недоступны в локальных edge-маршрутах/глобальном графе; внешним клиентам нужен `?workspace_id=` |
 
 ## 6. Известные ограничения архитектуры
 

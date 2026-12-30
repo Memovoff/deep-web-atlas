@@ -8,7 +8,7 @@ DEEP WEB ATLAS — локальный исследовательский атл�
 дедупликация → граф с провенансом → интерактивная карта (Sigma.js). Интерфейс русскоязычный; код,
 идентификаторы и комментарии — на английском, пользовательские строки — на русском.
 
-Версия: `0.2.1` — Reliability Hardening (база 0.2.0 Reliability & Verification; тег MVP: `v0.1.0-mvp`).
+Версия: `0.2.2` — Workspace Scope Finalization (база 0.2.0–0.2.1; тег MVP: `v0.1.0-mvp`).
 
 ## Стек и жёсткие ограничения
 
@@ -72,7 +72,7 @@ backend/scripts/     load_check.py — воспроизводимый HTTP load 
 backend/tests/       pytest (asyncio_mode=auto): API, юниты, краулер, AI, БД, reliability,
                      migration_0002/0003/0004, secret_sanitization, leases_and_state, queue_reliability,
                      reservations, scheduler_hardening, snapshot_workspace_isolation,
-                     infra_integration (PostgreSQL/Redis по env)
+                     edge_workspace_isolation (0.2.2), infra_integration (PostgreSQL/Redis по env)
 frontend/src/
   App.tsx, main.tsx  каркас: TopBar, LeftPanel, MapPlate, RightPanel, BottomBar, Toasts
   api/               client.ts (fetch-обёртка), types.ts
@@ -184,12 +184,17 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
     Ручной `/schedule/run-now` создаёт новый обход вне `next_run_at`. Все пути создания обхода
     (`POST /crawl`, rerun, run-now, планировщик) используют `services/reservations.py`: атомарная строка
     `crawl_reservations` (PK `workspace_id`, UNIQUE `job_id`) создаётся в одной транзакции с `CrawlJob`/задачей;
-    конфликт → 409 без частичных строк; терминальные переходы удаляют резервацию в той же транзакции;
-    устаревшие строки чистятся при обслуживании/конфликте. Заданием владеет один воркер через lease
+    `POST /crawl`, rerun и `run-now` вызывают `create_reserved_crawl_job`, а `run_due_schedules` — примитив
+    `reserve_crawl_slot` + `create_crawl_job` внутри уже захваченной транзакции расписания; конфликт → 409
+    без частичных строк; терминальные переходы удаляют резервацию в той же транзакции; устаревшие строки
+    чистятся при обслуживании/конфликте. Заданием владеет один воркер через lease
     (`worker_id`, `lease_until`): claim/renew/guard — атомарные условные `UPDATE` первым write в транзакции
     (PostgreSQL row lock / SQLite write lock), фоновое продление lease, восстановление только записей с
-    `lease_until < now` (NULL-lease legacy не трогать), pause сохраняет lease для in-flight результата,
-    resume очищает владение, graceful shutdown освобождает задания. Явная машина состояний `job_state.py`
+    `lease_until < now` (NULL-lease legacy не трогать; NULL lease у строки с другим `worker_id` также не
+    даёт права на claim), pause сохраняет lease для in-flight результата, resume очищает владение, а
+    отклонённый stale-outcome во время resume не оставляет задачу в `RUNNING` (цикл перезахватывает
+    задание и сбрасывает `RUNNING`-задачу в `queued` для идемпотентного повтора), graceful shutdown
+    освобождает задания. Явная машина состояний `job_state.py`
     управляет переходами `CrawlJob` (из терминальных выходов нет). Redis-очередь использует
     `BLMOVE queue→processing`, идемпотентный `enqueue_job` (Lua: queue+processing), `ack_job` после
     терминального/пропавшего/приостановленного job, `requeue_inflight(preserve=...)` и сверку БД↔Redis
@@ -211,13 +216,25 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
     `graph` остаётся для фильтров/экспорта, `mapGraph` — для Sigma и синхронного доступного списка в «Слоях».
     Агрегаты (`CLUSTER`: `domain_cluster`, `community` Louvain, `leaves`) — только представление, клик по ним
     открывает `ClusterDossier`; демо-флаги и провенанс сохраняются.
+17. **Edge API workspace-scoped (0.2.2).** `GET /api/edges/{edge_id}`, `GET /api/edges/{edge_id}/review-history`
+    и `PATCH /api/edges/{edge_id}` требуют `workspace_id` (отсутствует/пуст → 422 до запроса к БД, одинаково
+    для существующего и неизвестного id) и ищут связь по `(edge_id, workspace_id)`. Чужой workspace,
+    несуществующий id и legacy-связь с `workspace_id = NULL` → одинаковый 404 (`Связь не найдена`);
+    `review_events`/история/evidence/локальный контекст концов фильтруются по тому же workspace, `PATCH`
+    сохраняет demo-защиту (409) и пишет событие с workspace связи. Глобальный граф не ломается: он
+    объединяет не-демо связи с заполненным `workspace_id` и отдаёт provenance с `workspace_id`, без локальных
+    заголовков; NULL-workspace связи в нём и в локальных edge-маршрутах не показываются. Frontend передаёт
+    `workspace_id` в `edgeDetail`/`updateEdge`/`edgeReviewHistory` (локально — из маршрута, глобально — из
+    выбранной `GraphEdge`) и сбрасывает досье/историю при смене исследования.
 
 ## Правила фронтенда
 
 - Состояние — в `AtlasContext`; компоненты не делают fetch напрямую, кроме `SearchBox` (поиск/веб-поиск) и
   `CrawlCard` (ленивая загрузка журнала прошлого обхода) — там это локально и уместно. История снимков,
   расписание, сравнение и очередь проверки ходят в API через методы контекста (`fetchNodeHistory`,
-  `fetchSnapshot`, `fetchSchedule`, `runComparison`, `fetchReviewQueue`, `submitReviewBatch`).
+  `fetchSnapshot`, `fetchSchedule`, `runComparison`, `fetchReviewQueue`, `submitReviewBatch`); детали/история/
+  изменение связи (`edgeDetail`/`edgeReviewHistory`/`updateEdge`) всегда передают `workspace_id` (локально из
+  маршрута, глобально из выбранной `GraphEdge.workspace_id`) и сбрасываются при смене scope.
 - Вкладки левой панели 0.2.0: «Исследования» (обход + расписание + повтор с параметрами), «Слои»
   (фильтры + доступный список того, что нарисовано на карте), «Проверка» (очередь, фильтры, пакетные
   действия), «Сравнение» (два обхода, группы различий, наложение на карту), «Журнал». На узких экранах
@@ -278,7 +295,9 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
   иначе skip). 0.2.1-тесты: `test_secret_sanitization.py`, `test_leases_and_state.py`,
   `test_queue_reliability.py`, `test_reservations.py`, `test_scheduler_hardening.py`,
   `test_snapshot_workspace_isolation.py`, `test_migration_0004.py`, плюс PG/Redis проверки в
-  `test_infra_integration.py`. CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis,
+  `test_infra_integration.py`. 0.2.2-тесты: `test_edge_workspace_isolation.py` (edge detail/history/PATCH,
+  legacy NULL, global graph, batch/demo), регрессия resume-in-flight в `test_leases_and_state.py` и frontend
+  `src/api/client.test.ts`. CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis,
   Alembic downgrade 0004/0003, frontend, smoke с load_check.py и a11y-audit.mjs, docker compose с проверкой
   Redis volatile-lru/AOF и рестарта Redis).
 

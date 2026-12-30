@@ -1,7 +1,8 @@
 # Модель данных DEEP WEB ATLAS
 
-Версия схемы: **0.2.1** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
-`0003_reliability_history_review` → `0004_reliability_hardening`; исторические `0001`–`0003` не изменяются).
+Версия схемы: **0.2.2** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
+`0003_reliability_history_review` → `0004_reliability_hardening`; 0.2.2 не требует новой миграции;
+исторические `0001`–`0004` не изменяются).
 СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2
 (`backend/app/models.py`). Все идентификаторы — UUID-строки (36 символов), кроме автоинкрементного
 `crawl_events.id`. Даты — naive UTC в БД, в API — ISO-8601 с суффиксом `Z`.
@@ -170,9 +171,14 @@ availability_status)`. Это отдельные от `verification_status` по
 | `meta` | JSON | `anchor`, `is_external`, `manual`, `created_by`, `demo`, `ai`-поля, `requires_verification`, `verification_history`, … |
 
 Ограничения и индексы: `UNIQUE (workspace_id, from_node_id, to_node_id, type, evidence_url)`
-(`uq_edges_identity`); индексы по `from_node_id`, `to_node_id`, `type`, `workspace_id`.
+(`uq_edges_identity`); индексы по `from_node_id`, `to_node_id`, `type`, `workspace_id` (этого достаточно
+для workspace-scoped поиска `(id, workspace_id)`: `id` — PK).
 Семантика статусов прежняя: `LINKS_TO`/`SAME_DOMAIN` — `confirmed`; ручные — `unverified`, `HYPOTHESIS`
 — `hypothesis`; AI-связи — `HYPOTHESIS`/`ai_analysis`/уверенность 0.05–0.45/`requires_verification=true`.
+С 0.2.2 API деталей/истории/изменения связи (`GET/PATCH /api/edges/{id}`, `GET /api/edges/{id}/review-history`)
+требует `workspace_id` и ищет по `(id, workspace_id)`; `workspace_id = NULL` — legacy-строка без исследования,
+которая не отдаётся edge-маршрутами и исключена из глобального/локальных графов. `EdgeReviewEvent` хранит
+`workspace_id` (NOT NULL), и выборки истории фильтруются одновременно по `edge_id` и `workspace_id`.
 
 ### 3.7 Задания обхода: `crawl_jobs`, `crawl_tasks`, `crawl_events`
 - **`crawl_jobs`**: `workspace_id` (FK CASCADE, индекс), `root_url`, `status`, лимиты, счётчики (`pages_fetched`,
@@ -314,7 +320,7 @@ CASCADE, UNIQUE), `created_at`. Одна строка на workspace гаран�
 12. `edge_review_events.action_type` фиксирует `created_ai_hypothesis` при создании AI-гипотезы; исходный
     `detection_method`/происхождение не перезаписываются проверками.
 
-## 6. Миграции 0.1.x → 0.2.1
+## 6. Миграции 0.1.x → 0.2.2
 
 ### 6.1 0.1.0 → 0.1.1 (`0002_workspace_isolated_pages`)
 
@@ -367,6 +373,15 @@ CASCADE, UNIQUE), `created_at`. Одна строка на workspace гаран�
 - Проверено тестом `tests/test_migration_0004.py` на SQLite (`0003` с данными → `upgrade head` →
   `alembic check` → FK/уникальность/каскад → `downgrade 0003` → повторный `upgrade head`) и в CI на PostgreSQL 17
   (включая downgrade 0004/0003).
+
+### 6.4 0.2.1 → 0.2.2 (без миграции)
+
+- Схема не меняется: `0004_reliability_hardening` остаётся head. R-06 использует существующие
+  `edges.workspace_id` (индекс `ix_edges_workspace_id`), PK `edges.id` и `edge_review_events.workspace_id`
+  (индекс `ix_edge_review_events_workspace_id` + `(edge_id, created_at)`); существующие review events не
+  переписываются и не удаляются.
+- Меняется только контракт API (обязательный `workspace_id` у edge detail/history/PATCH), поэтому
+  downgrade/upgrade не требуется.
 
 ## 7. Примеры (сокращённо)
 
