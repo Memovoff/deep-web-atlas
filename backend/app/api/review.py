@@ -12,7 +12,11 @@ from sqlalchemy import func, or_, select
 from ..enums import EdgeType, VerificationStatus
 from ..models import Edge, EdgeReviewEvent, Node, PageSnapshot, utcnow
 from ..schemas import EdgeBatchReviewRequest
-from ..services.authz import require_workspace_read, require_workspace_write
+from ..services.authz import (
+    lock_workspace_for_authorization,
+    require_workspace_read,
+    require_workspace_write,
+)
 from ..services.graph import edge_public, iso_utc, load_node_contexts, node_public
 from ..services.review import apply_edge_review, review_event_public
 from .deps import CurrentUserDep, SessionDep
@@ -252,6 +256,7 @@ async def review_edges_batch(
     session: SessionDep,
     user: CurrentUserDep,
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_write(session, workspace_id, user)
 
     mapped_action: str | None = None

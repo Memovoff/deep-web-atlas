@@ -42,10 +42,17 @@ async def lock_workspace_for_authorization(
 
     PostgreSQL takes a row lock on the workspace row; SQLite ignores
     SELECT ... FOR UPDATE, so we acquire its write lock with a real UPDATE.
+    Callers acquire this lock before child rows (members: workspace_members;
+    scheduler: crawl_schedules/reservations/crawl_jobs; crawler: crawl_jobs/
+    tasks/snapshots/pages; AI: notes/edges) and hold it until commit, keeping a
+    single workspace -> children lock order and preventing authorization races
+    and deadlocks.
+
     With ``fresh_transaction`` the caller's preliminary read transaction is
     closed first, so SQLite starts a write transaction instead of trying to
-    upgrade an old WAL snapshot. Membership handlers and demo seed/reset use
-    this before re-resolving roles and owner counts in the same transaction.
+    upgrade an old WAL snapshot. Membership handlers, demo seed/reset, crawler
+    outcome persistence, scheduler claim/update and AI write paths all use this
+    helper with a fresh transaction before re-reading authorization state.
     """
     if fresh_transaction and session.in_transaction():
         await session.commit()

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..config import Settings
 from ..enums import TaskStatus
 from ..models import CrawlJob, CrawlReservation, CrawlTask, Workspace, utcnow
+from .authz import authorize_workspace_actor, lock_workspace_for_authorization
 from .crawler import add_event, create_crawl_job
 from .graph import safe_site
 from .job_state import ACTIVE_JOB_STATUSES, TERMINAL_JOB_STATUSES
@@ -34,6 +35,14 @@ CRAWL_ACTIVE_MESSAGE = (
 
 class CrawlConflictError(Exception):
     def __init__(self, message: str = CRAWL_ACTIVE_MESSAGE) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class CrawlAuthorizationError(Exception):
+    """Raised when the initiating actor no longer has workspace write access."""
+
+    def __init__(self, message: str = "Доступ к исследованию отозван: создание обхода остановлено.") -> None:
         super().__init__(message)
         self.message = message
 
@@ -132,9 +141,19 @@ async def create_reserved_crawl_job(
             await session.rollback()
         try:
             async with session.begin():
+                # Follow the shared workspace -> reservation/job lock order so
+                # crawler/scheduler authorization locks cannot deadlock with
+                # manual crawl creation or workspace deletion.
+                await lock_workspace_for_authorization(session, workspace_id)
                 workspace = await session.get(Workspace, workspace_id)
                 if workspace is None:
                     raise LookupError("workspace_not_found")
+                if created_by_user_id is not None:
+                    allowed, _reason = await authorize_workspace_actor(
+                        session, workspace_id, created_by_user_id
+                    )
+                    if not allowed:
+                        raise CrawlAuthorizationError()
                 now = utcnow()
                 reservation = CrawlReservation(workspace_id=workspace_id, created_at=now)
                 session.add(reservation)

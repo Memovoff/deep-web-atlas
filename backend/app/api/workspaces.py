@@ -162,6 +162,7 @@ async def get_workspace(workspace_id: str, session: SessionDep, user: CurrentUse
 async def update_workspace(
     workspace_id: str, body: WorkspaceUpdate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, role = await require_workspace_admin(session, workspace_id, user)
     fields = body.model_fields_set
     if "title" in fields and body.title is not None:
@@ -180,6 +181,7 @@ async def update_workspace(
 
 @router.delete("/workspaces/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_workspace(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> Response:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_owner(session, workspace_id, user)
     await session.delete(workspace)
     await session.commit()
@@ -314,6 +316,7 @@ async def list_notes(
 async def create_note(
     workspace_id: str, body: NoteCreate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_write(session, workspace_id, user)
     node: Node | None = None
     if body.node_id:
@@ -452,6 +455,7 @@ async def list_collections(
 async def create_collection(
     workspace_id: str, body: CollectionCreate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_write(session, workspace_id, user)
     now = utcnow()
     collection = Collection(
@@ -541,6 +545,7 @@ async def remove_collection_item(
 async def create_manual_node(
     workspace_id: str, body: ManualNodeCreate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_write(session, workspace_id, user)
     if body.type == NodeType.CLUSTER:
         raise HTTPException(
@@ -665,6 +670,7 @@ async def create_manual_node(
 async def attach_node(
     workspace_id: str, node_id: str, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_write(session, workspace_id, user)
     node = await session.get(Node, node_id)
     if node is None:
@@ -706,6 +712,7 @@ async def attach_node(
 async def create_manual_edge(
     workspace_id: str, body: ManualEdgeCreate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, _role = await require_workspace_write(session, workspace_id, user)
     if body.type in {EdgeType.LINKS_TO, EdgeType.SAME_DOMAIN}:
         raise HTTPException(

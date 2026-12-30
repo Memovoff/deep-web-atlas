@@ -11,10 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import Settings
 from ..models import CrawlJob, CrawlSchedule, utcnow
 from ..schemas import ScheduleUpsert
-from ..services.authz import require_workspace_read, require_workspace_write
+from ..services.authz import (
+    lock_workspace_for_authorization,
+    require_workspace_read,
+    require_workspace_write,
+)
 from ..services.crawler import serialize_job
 from ..services.graph import iso_utc
-from ..services.reservations import CrawlConflictError, create_reserved_crawl_job
+from ..services.reservations import (
+    CrawlAuthorizationError,
+    CrawlConflictError,
+    create_reserved_crawl_job,
+)
 from ..services.scheduler import (
     ScheduleValidationError,
     next_run_at,
@@ -135,6 +143,12 @@ async def upsert_schedule(
             ) from exc
         raise
 
+    # Validation is network-bound and runs outside the lock. Re-enter under
+    # the shared workspace lock, re-check write access, and re-read the
+    # schedule before mutating it so scheduler/API writes keep one lock order.
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
+    existing = await _get_schedule(session, workspace_id)
     now = utcnow()
     delay_ms = (
         body.request_delay_ms
@@ -252,6 +266,8 @@ async def run_schedule_now(
             created_by_user_id=user.id,
             mutate=_mark_manual_run,
         )
+    except CrawlAuthorizationError as exc:
+        raise HTTPException(status_code=403, detail=exc.message) from exc
     except CrawlConflictError as exc:
         raise HTTPException(status_code=409, detail=exc.message) from exc
     queue = await manager.dispatch(job.id)

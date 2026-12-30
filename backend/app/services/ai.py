@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import Settings
 from ..enums import EdgeType, VerificationStatus
 from ..models import Node, Note, Page, Workspace, WorkspaceNode, utcnow
-from .authz import authorize_workspace_actor
+from .authz import authorize_workspace_actor, lock_workspace_for_authorization
 from .graph import ensure_edge, node_public
 
 MAX_AI_RESPONSE_BYTES = 512_000
@@ -119,21 +119,21 @@ class AIService:
         if not self.settings.ai_configured or not self.settings.ai_base_url.strip():
             raise AINotConfigured()
 
-    async def _ensure_actor_can_write(
+    async def _lock_and_authorize_write(
         self,
         session: AsyncSession,
         workspace_id: str,
         actor_user_id: str,
-        *,
-        reset_transaction: bool = True,
     ) -> None:
-        # Long provider calls happen outside the write transaction; ending the
-        # read transaction and rechecking here prevents persisting AI output
-        # after the initiator lost write access.
-        if reset_transaction:
-            await session.rollback()
+        # Long provider calls happen outside the write transaction. End the
+        # stale read transaction, take the same workspace lock used by
+        # membership changes, and recheck rights before any AI output is
+        # stored. The lock stays held until the caller's commit.
+        await session.rollback()
+        await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
         allowed, _reason = await authorize_workspace_actor(session, workspace_id, actor_user_id)
         if not allowed:
+            await session.rollback()
             raise AIError(
                 "authorization_revoked",
                 "Доступ к исследованию отозван: сохранение результата остановлено.",
@@ -280,7 +280,7 @@ class AIService:
 
         note_id: str | None = None
         if save_note:
-            await self._ensure_actor_can_write(session, workspace_id, actor_user_id)
+            await self._lock_and_authorize_write(session, workspace_id, actor_user_id)
             lines = [f"AI-черновик (требует проверки, модель {self.settings.ai_model}):", summary]
             if key_points:
                 lines.append("Тезисы:")
@@ -452,7 +452,7 @@ class AIService:
         applied_count = 0
         created_count = 0
         if apply and accepted:
-            await self._ensure_actor_can_write(session, workspace_id, actor_user_id)
+            await self._lock_and_authorize_write(session, workspace_id, actor_user_id)
             unique_accepted: list[dict[str, Any]] = []
             seen_targets: set[str] = set()
             for item in accepted:
@@ -496,7 +496,6 @@ class AIService:
                 item["edge_created"] = edge_created
                 applied_count += 1
                 created_count += 1 if edge_created else 0
-            await self._ensure_actor_can_write(session, workspace_id, actor_user_id, reset_transaction=False)
             await session.commit()
 
         return {

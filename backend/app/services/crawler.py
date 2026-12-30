@@ -48,7 +48,7 @@ from ..models import (
     WorkspaceNode,
     utcnow,
 )
-from .authz import authorize_job_execution
+from .authz import authorize_job_execution, lock_workspace_for_authorization
 from .graph import (
     ensure_edge,
     ensure_node,
@@ -579,6 +579,13 @@ class CrawlManager:
     async def _prepare_worker(self, job_id: str) -> str:
         """Claim job ownership with a lease. Returns claimed/paused/terminal/busy."""
         async with self.session_factory() as session:
+            workspace_id = await session.scalar(select(CrawlJob.workspace_id).where(CrawlJob.id == job_id))
+            if workspace_id is None:
+                await session.rollback()
+                return "terminal"
+            # Shared workspace -> job/child lock order: a concurrent membership
+            # revocation is serialized with the authorization check and claim.
+            await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
             snapshot = await session.get(CrawlJob, job_id)
             if snapshot is None or snapshot.status in TERMINAL_JOB_STATUSES:
                 return "terminal"
@@ -665,9 +672,16 @@ class CrawlManager:
 
     async def _claim_next(self, job_id: str) -> TaskSnapshot | object | None:
         async with self.session_factory() as session:
-            # The conditional UPDATE is the first statement in the transaction:
-            # it renews our lease or (for resume/recovery) claims an unowned/expired
-            # job, while failing atomically if another worker owns a live lease.
+            workspace_id = await session.scalar(select(CrawlJob.workspace_id).where(CrawlJob.id == job_id))
+            if workspace_id is None:
+                await session.rollback()
+                return None
+            # Acquire the workspace authorization lock before the job lease
+            # update so revocation and task claiming cannot interleave.
+            await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+            # The conditional UPDATE renews our lease or (for resume/recovery)
+            # claims an unowned/expired job, while failing atomically if another
+            # worker owns a live lease.
             job = await claim_job_lease(session, job_id, self.worker_id, ttl_s=self.lease_ttl_s)
             if job is None:
                 await session.rollback()
@@ -1287,9 +1301,22 @@ class CrawlManager:
         return availability, freshness
 
     async def _apply_outcome(self, job_id: str, task_id: str, outcome: FetchOutcome) -> bool:
-        """Persist a fetched outcome only while this worker still owns the lease."""
+        """Persist a fetched outcome under the workspace authorization lock.
+
+        The workspace row lock is acquired before the lease guard and held until
+        commit, so a concurrent membership revocation either commits completely
+        before this transaction (the outcome is denied) or waits until after it
+        (the outcome was authorized before the revocation).
+        """
         try:
             async with self.session_factory() as session:
+                workspace_id = await session.scalar(
+                    select(CrawlJob.workspace_id).where(CrawlJob.id == job_id)
+                )
+                if workspace_id is None:
+                    await session.rollback()
+                    return False
+                await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
                 job = await guard_owned_lease(
                     session,
                     job_id,
@@ -1319,6 +1346,13 @@ class CrawlManager:
                 error_code=type(exc).__name__,
             )
             async with self.session_factory() as session:
+                workspace_id = await session.scalar(
+                    select(CrawlJob.workspace_id).where(CrawlJob.id == job_id)
+                )
+                if workspace_id is None:
+                    await session.rollback()
+                    return False
+                await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
                 job = await guard_owned_lease(
                     session,
                     job_id,

@@ -16,6 +16,7 @@ from ..services.authz import (
 )
 from ..services.job_state import ACTIVE_JOB_STATUSES, apply_job_status
 from ..services.reservations import (
+    CrawlAuthorizationError,
     CrawlConflictError,
     create_reserved_crawl_job,
 )
@@ -128,6 +129,8 @@ async def start_crawl(
             request_delay_ms=delay_ms,
             created_by_user_id=user.id,
         )
+    except CrawlAuthorizationError as exc:
+        raise HTTPException(status_code=403, detail=exc.message) from exc
     except CrawlConflictError as exc:
         raise HTTPException(status_code=409, detail=exc.message) from exc
     except InvalidURL as exc:
@@ -262,6 +265,8 @@ async def rerun_job(
                 {"source_job_id": source_job_id, "urls": normalized_urls},
             ),
         )
+    except CrawlAuthorizationError as exc:
+        raise HTTPException(status_code=403, detail=exc.message) from exc
     except CrawlConflictError as exc:
         raise HTTPException(status_code=409, detail=exc.message) from exc
     except InvalidURL as exc:

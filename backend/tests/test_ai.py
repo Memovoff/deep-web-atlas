@@ -6,10 +6,20 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from sqlalchemy import func, select
 
+from app.api import workspaces as workspaces_api
 from app.models import Edge, Note
+from app.services import ai as ai_service
+from app.services import authz as authz_service
 from app.services.demo import DEMO_WORKSPACE_ID
+from tests.authz_race import (
+    assert_blocks_on_workspace_lock,
+    finish_tasks,
+    pause_after_lock,
+    signal_before_lock,
+)
 from tests.conftest import (
     create_workspace,
     make_settings,
@@ -538,3 +548,177 @@ async def test_ai_persist_rechecks_write_access_after_provider_call(tmp_path: Pa
                 )
             assert calls == 2
             assert candidate["id"] != focus["id"]
+
+
+@pytest.mark.parametrize("action", ["analyze", "relations"])
+async def test_ai_write_serializes_with_membership_lock(
+    tmp_path: Path, monkeypatch: Any, action: str
+) -> None:
+    directory = tmp_path / f"ai-lock-{action}"
+    directory.mkdir()
+    provider_returned = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        provider_returned.set()
+        if action == "analyze":
+            return _chat(
+                {
+                    "summary": "Проверяемый вывод AI о странице.",
+                    "key_points": [],
+                    "topics": [],
+                    "hypotheses": [],
+                }
+            )
+        return _chat(
+            {
+                "suggestions": [
+                    {
+                        "candidate_index": 1,
+                        "relation_type": "ABOUT",
+                        "rationale": "Кандидат связан с фокусом по описанию.",
+                        "evidence_quote": "Кандидат: отчёт о качестве воздуха.",
+                        "confidence": 0.25,
+                    }
+                ]
+            }
+        )
+
+    settings = _ai_settings(
+        directory,
+        monkeypatch,
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+    )
+    async with running_unsigned_client(settings, ai_transport=httpx.MockTransport(handler)) as (owner, app):
+        await register_user(
+            owner,
+            email="ai-race-owner@example.test",
+            display_name="AI Race Owner",
+            password="OwnerPassw0rd!1",
+        )
+        ws = await create_workspace(owner, "AI lock race")
+        ws_id = ws["id"]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as member:
+            member_data = await register_user(
+                member,
+                email="ai-race-member@example.test",
+                display_name="AI Race Member",
+                password="MemberPassw0rd!1",
+            )
+            member_id = member_data["user"]["id"]
+            added = await owner.post(
+                f"/api/workspaces/{ws_id}/members",
+                json={"email": "ai-race-member@example.test", "role": "member"},
+            )
+            assert added.status_code == 201
+            focus = (
+                await owner.post(
+                    f"/api/workspaces/{ws_id}/nodes",
+                    json={
+                        "type": "TOPIC",
+                        "title": "Фокус",
+                        "url": "https://ai-lock.test/focus",
+                        "description": "Фокус: проверяемая страница о качестве воздуха.",
+                    },
+                )
+            ).json()["node"]
+            await owner.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "TOPIC",
+                    "title": "Кандидат",
+                    "description": "Кандидат: отчёт о качестве воздуха.",
+                },
+            )
+
+            revocation_entered = asyncio.Event()
+            release_revocation = asyncio.Event()
+            real_workspace_lock = workspaces_api.lock_workspace_for_authorization
+            monkeypatch.setattr(
+                workspaces_api,
+                "lock_workspace_for_authorization",
+                pause_after_lock(real_workspace_lock, revocation_entered, release_revocation),
+            )
+            revocation_task = asyncio.create_task(
+                owner.patch(
+                    f"/api/workspaces/{ws_id}/members/{member_id}",
+                    json={"role": "viewer"},
+                )
+            )
+            ai_task: asyncio.Task[Any] | None = None
+            try:
+                await asyncio.wait_for(revocation_entered.wait(), timeout=5)
+                ai_attempted = asyncio.Event()
+                real_ai_lock = getattr(
+                    ai_service,
+                    "lock_workspace_for_authorization",
+                    authz_service.lock_workspace_for_authorization,
+                )
+                monkeypatch.setattr(
+                    ai_service,
+                    "lock_workspace_for_authorization",
+                    signal_before_lock(real_ai_lock, ai_attempted),
+                    raising=False,
+                )
+                if action == "analyze":
+                    ai_task = asyncio.create_task(
+                        member.post(
+                            "/api/ai/analyze",
+                            json={
+                                "workspace_id": ws_id,
+                                "node_id": focus["id"],
+                                "save_note": True,
+                            },
+                        )
+                    )
+                else:
+                    ai_task = asyncio.create_task(
+                        member.post(
+                            "/api/ai/relations",
+                            json={
+                                "workspace_id": ws_id,
+                                "node_id": focus["id"],
+                                "apply": True,
+                            },
+                        )
+                    )
+                await assert_blocks_on_workspace_lock(ai_task, ai_attempted)
+                assert provider_returned.is_set()
+                async with app.state.session_factory() as session:
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(Note).where(Note.workspace_id == ws_id)
+                        )
+                        == 0
+                    )
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(Edge).where(Edge.workspace_id == ws_id)
+                        )
+                        == 0
+                    )
+                release_revocation.set()
+                revoked = await asyncio.wait_for(revocation_task, timeout=5)
+                assert revoked.status_code == 200
+                response = await asyncio.wait_for(ai_task, timeout=5)
+                assert response.status_code == 403, response.text
+                assert "Доступ" in response.json()["detail"]
+            finally:
+                release_revocation.set()
+                await finish_tasks([revocation_task, ai_task])
+
+            async with app.state.session_factory() as session:
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Note).where(Note.workspace_id == ws_id)
+                    )
+                    == 0
+                )
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Edge).where(Edge.workspace_id == ws_id)
+                    )
+                    == 0
+                )

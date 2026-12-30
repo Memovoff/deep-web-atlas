@@ -28,6 +28,7 @@ from ..models import (
 from ..schemas import EdgeUpdate
 from ..services.authz import (
     accessible_workspace_ids,
+    lock_workspace_for_authorization,
     require_resource_workspace,
     require_workspace_read,
 )
@@ -834,6 +835,7 @@ async def update_edge(
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
     scope_id = _require_edge_workspace(workspace_id)
+    await lock_workspace_for_authorization(session, scope_id, fresh_transaction=True)
     workspace, _role = await require_resource_workspace(
         session,
         scope_id,

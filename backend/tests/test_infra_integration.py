@@ -7,8 +7,10 @@ TEST_REDIS_URL are set) and are skipped otherwise. Mocks are not used here.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -26,14 +28,21 @@ from app.models import (
     CrawlEvent,
     CrawlJob,
     CrawlReservation,
+    CrawlSchedule,
     CrawlTask,
+    Edge,
     Node,
+    Note,
     Page,
     PageSnapshot,
     Workspace,
     WorkspaceMember,
     utcnow,
 )
+from app.services import ai as ai_service
+from app.services import authz as authz_service
+from app.services import crawler as crawler_service
+from app.services import scheduler as scheduler_service
 from app.services.leases import claim_job_lease, guard_owned_lease, recover_expired_jobs
 from app.services.queue_recovery import recover_worker_queue_state
 from app.services.redis_bridge import (
@@ -41,7 +50,14 @@ from app.services.redis_bridge import (
     CRAWL_QUEUE_KEY,
     RedisBridge,
 )
+from app.services.scheduler import run_due_schedules
 from app.worker import run_worker
+from tests.authz_race import (
+    assert_blocks_on_workspace_lock,
+    finish_tasks,
+    pause_after_lock,
+    signal_before_lock,
+)
 from tests.conftest import (
     create_workspace,
     make_settings,
@@ -575,6 +591,387 @@ async def test_postgres_concurrent_owner_mutations_keep_owner(tmp_path: Path, mo
                 demoted_view = await demoted_client.get(f"/api/workspaces/{ws_b_id}")
                 assert demoted_view.status_code == 200
                 assert demoted_view.json()["role"] == "viewer"
+            finally:
+                for workspace_id in cleanup_ids:
+                    async with app.state.session_factory() as session:
+                        row = await session.get(Workspace, workspace_id)
+                        if row is not None:
+                            await session.delete(row)
+                            await session.commit()
+
+
+@pytest.mark.skipif(not PG_URL, reason="TEST_DATABASE_URL is not configured")
+async def test_postgres_background_writes_serialize_with_membership_lock(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """On real PostgreSQL, background persistence waits for the workspace row lock."""
+    monkeypatch.setenv("ALEMBIC_DATABASE_URL", PG_URL)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret-key")
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await asyncio.to_thread(command.check, cfg)
+
+    tag = uuid4().hex[:10]
+    owner_email = f"pg-bg-owner-{tag}@example.test"
+    member_email = f"pg-bg-member-{tag}@example.test"
+    crawler_url = f"https://pg-bg-{tag}.test/page"
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    async def on_fetch(target: str, _fetcher: Any) -> None:
+        if target == crawler_url:
+            fetch_started.set()
+            await asyncio.wait_for(release_fetch.wait(), timeout=10)
+
+    fetcher = FakeCrawlerFetcher(
+        pages={crawler_url: {"html": page_html("PG race", "desc", "content " * 20)}},
+        on_fetch=on_fetch,
+    )
+    provider_state: dict[str, Any] = {"mode": "analyze", "returned": asyncio.Event()}
+
+    async def ai_handler(request: httpx.Request) -> httpx.Response:
+        provider_state["returned"].set()
+        if provider_state["mode"] == "analyze":
+            content = {
+                "summary": "Проверяемый вывод AI о странице.",
+                "key_points": [],
+                "topics": [],
+                "hypotheses": [],
+            }
+        else:
+            content = {
+                "suggestions": [
+                    {
+                        "candidate_index": 1,
+                        "relation_type": "ABOUT",
+                        "rationale": "Кандидат связан с фокусом по описанию.",
+                        "evidence_quote": "Кандидат: отчёт о качестве воздуха.",
+                        "confidence": 0.25,
+                    }
+                ]
+            }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]},
+        )
+
+    settings = Settings(
+        _env_file=None,
+        database_url=PG_URL,
+        auto_create_tables=False,
+        demo_auto_seed=False,
+        redis_enabled=False,
+        crawler_mode="inline",
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+        app_env="test",
+        ai_model="test-model",
+        ai_base_url="https://ai.test/v1",
+        argon2_time_cost=1,
+        argon2_memory_cost_kib=4096,
+        argon2_parallelism=1,
+        auth_register_max_attempts=50,
+        auth_login_max_attempts=50,
+    )
+    cleanup_ids: list[str] = []
+    real_workspace_lock = workspaces_api.lock_workspace_for_authorization
+    real_crawler_lock = getattr(
+        crawler_service,
+        "lock_workspace_for_authorization",
+        authz_service.lock_workspace_for_authorization,
+    )
+    real_scheduler_lock = getattr(
+        scheduler_service,
+        "lock_workspace_for_authorization",
+        authz_service.lock_workspace_for_authorization,
+    )
+    real_ai_lock = getattr(
+        ai_service,
+        "lock_workspace_for_authorization",
+        authz_service.lock_workspace_for_authorization,
+    )
+
+    async def _no_stale_cleanup(_factory: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(scheduler_service, "cleanup_stale_reservations", _no_stale_cleanup)
+
+    async with running_unsigned_client(
+        settings, fetcher=fetcher, ai_transport=httpx.MockTransport(ai_handler)
+    ) as (owner, app):
+        await register_user(
+            owner,
+            email=owner_email,
+            display_name="PG BG Owner",
+            password="OwnerPassw0rd!1",
+        )
+        ws = await create_workspace(owner, f"PG BG lock {tag}")
+        ws_id = ws["id"]
+        cleanup_ids.append(ws_id)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as member:
+            member_data = await register_user(
+                member,
+                email=member_email,
+                display_name="PG BG Member",
+                password="MemberPassw0rd!1",
+            )
+            member_id = member_data["user"]["id"]
+            added = await owner.post(
+                f"/api/workspaces/{ws_id}/members",
+                json={"email": member_email, "role": "member"},
+            )
+            assert added.status_code == 201, added.text
+            focus = (
+                await owner.post(
+                    f"/api/workspaces/{ws_id}/nodes",
+                    json={
+                        "type": "TOPIC",
+                        "title": "Фокус",
+                        "url": f"https://pg-ai-{tag}.test/focus",
+                        "description": "Фокус: проверяемая страница о качестве воздуха.",
+                    },
+                )
+            ).json()["node"]
+            await owner.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "TOPIC",
+                    "title": "Кандидат",
+                    "description": "Кандидат: отчёт о качестве воздуха.",
+                },
+            )
+
+            async def restore_member_role() -> None:
+                restored = await owner.patch(
+                    f"/api/workspaces/{ws_id}/members/{member_id}",
+                    json={"role": "member"},
+                )
+                assert restored.status_code == 200, restored.text
+
+            async def race_with_paused_revocation(
+                target_module: Any,
+                real_target_lock: Any,
+                task_factory: Any,
+                *,
+                prepare: Any = None,
+            ) -> Any:
+                entered = asyncio.Event()
+                release_revocation = asyncio.Event()
+                monkeypatch.setattr(
+                    workspaces_api,
+                    "lock_workspace_for_authorization",
+                    pause_after_lock(real_workspace_lock, entered, release_revocation),
+                )
+                revocation_task = asyncio.create_task(
+                    owner.patch(
+                        f"/api/workspaces/{ws_id}/members/{member_id}",
+                        json={"role": "viewer"},
+                    )
+                )
+                background_task: asyncio.Task[Any] | None = None
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    attempted = asyncio.Event()
+                    monkeypatch.setattr(
+                        target_module,
+                        "lock_workspace_for_authorization",
+                        signal_before_lock(real_target_lock, attempted),
+                        raising=False,
+                    )
+                    background_task = task_factory()
+                    if prepare is not None:
+                        prepare()
+                    await assert_blocks_on_workspace_lock(background_task, attempted)
+                    release_revocation.set()
+                    revoked = await asyncio.wait_for(revocation_task, timeout=5)
+                    assert revoked.status_code == 200, revoked.text
+                    return await asyncio.wait_for(background_task, timeout=5)
+                finally:
+                    release_revocation.set()
+                    await finish_tasks([revocation_task, background_task])
+                    monkeypatch.setattr(
+                        workspaces_api, "lock_workspace_for_authorization", real_workspace_lock
+                    )
+                    monkeypatch.setattr(
+                        target_module,
+                        "lock_workspace_for_authorization",
+                        real_target_lock,
+                        raising=False,
+                    )
+
+            try:
+                # Crawler: fetch finishes while revocation holds the workspace lock.
+                started = await member.post(
+                    f"/api/workspaces/{ws_id}/crawl",
+                    json={
+                        "url": crawler_url,
+                        "max_depth": 0,
+                        "max_pages": 1,
+                        "max_pages_per_domain": 1,
+                        "follow_external": False,
+                        "request_delay_ms": 250,
+                    },
+                )
+                assert started.status_code == 201, started.text
+                job_id = started.json()["id"]
+                await asyncio.wait_for(fetch_started.wait(), timeout=5)
+                control = app.state.crawl_manager._controls.get(job_id)
+                assert control is not None and control.task is not None
+                worker_task = control.task
+                await race_with_paused_revocation(
+                    crawler_service,
+                    real_crawler_lock,
+                    lambda: worker_task,
+                    prepare=release_fetch.set,
+                )
+                async with app.state.session_factory() as session:
+                    job = await session.get(CrawlJob, job_id)
+                    assert job is not None
+                    assert job.status == "failed"
+                    assert job.error is not None and "Доступ" in job.error
+                    assert (job.pages_fetched, job.pages_failed, job.pages_skipped) == (0, 0, 0)
+                    assert await session.get(CrawlReservation, ws_id) is None
+                    tasks = (await session.scalars(select(CrawlTask).where(CrawlTask.job_id == job_id))).all()
+                    assert len(tasks) == 1
+                    assert tasks[0].status == "skipped"
+                    assert tasks[0].error == "authorization_revoked"
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(Page).where(Page.workspace_id == ws_id)
+                        )
+                        == 0
+                    )
+                    assert (
+                        await session.scalar(
+                            select(func.count())
+                            .select_from(PageSnapshot)
+                            .where(PageSnapshot.workspace_id == ws_id)
+                        )
+                        == 0
+                    )
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(Edge).where(Edge.workspace_id == ws_id)
+                        )
+                        == 0
+                    )
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(Node).where(Node.canonical_key == crawler_url)
+                        )
+                        == 0
+                    )
+                await restore_member_role()
+
+                # Scheduler: revocation holds the workspace lock while claim waits.
+                saved = await member.put(
+                    f"/api/workspaces/{ws_id}/schedule",
+                    json={
+                        "enabled": True,
+                        "root_url": f"https://pg-schedule-{tag}.test/",
+                        "interval_minutes": 60,
+                        "timezone": "UTC",
+                        "max_depth": 0,
+                        "max_pages": 1,
+                        "max_pages_per_domain": 1,
+                        "follow_external": False,
+                        "request_delay_ms": 250,
+                    },
+                )
+                assert saved.status_code == 200, saved.text
+                schedule_id = saved.json()["id"]
+                moment = utcnow().replace(microsecond=0) + timedelta(minutes=2)
+                async with app.state.session_factory() as session:
+                    schedule = await session.get(CrawlSchedule, schedule_id)
+                    assert schedule is not None
+                    schedule.next_run_at = moment - timedelta(minutes=1)
+                    await session.commit()
+                    jobs_before = int(
+                        await session.scalar(
+                            select(func.count()).select_from(CrawlJob).where(CrawlJob.workspace_id == ws_id)
+                        )
+                        or 0
+                    )
+                started_ids = await race_with_paused_revocation(
+                    scheduler_service,
+                    real_scheduler_lock,
+                    lambda: asyncio.create_task(
+                        run_due_schedules(
+                            app.state.session_factory,
+                            settings,
+                            app.state.crawl_manager,
+                            now=moment,
+                        )
+                    ),
+                )
+                assert started_ids == []
+                async with app.state.session_factory() as session:
+                    schedule = await session.get(CrawlSchedule, schedule_id)
+                    assert schedule is not None
+                    assert schedule.enabled is False
+                    assert schedule.status == "disabled"
+                    assert "прав" in (schedule.last_error or "")
+                    jobs_after = int(
+                        await session.scalar(
+                            select(func.count()).select_from(CrawlJob).where(CrawlJob.workspace_id == ws_id)
+                        )
+                        or 0
+                    )
+                    assert jobs_after == jobs_before
+                    assert await session.get(CrawlReservation, ws_id) is None
+                await restore_member_role()
+
+                # AI analyze + relations: provider returns, write waits for lock.
+                def create_ai_task(action_name: str) -> Any:
+                    if action_name == "analyze":
+                        return asyncio.create_task(
+                            member.post(
+                                "/api/ai/analyze",
+                                json={
+                                    "workspace_id": ws_id,
+                                    "node_id": focus["id"],
+                                    "save_note": True,
+                                },
+                            )
+                        )
+                    return asyncio.create_task(
+                        member.post(
+                            "/api/ai/relations",
+                            json={
+                                "workspace_id": ws_id,
+                                "node_id": focus["id"],
+                                "apply": True,
+                            },
+                        )
+                    )
+
+                for action in ("analyze", "relations"):
+                    provider_state["mode"] = action
+                    provider_state["returned"] = asyncio.Event()
+                    response = await race_with_paused_revocation(
+                        ai_service,
+                        real_ai_lock,
+                        partial(create_ai_task, action),
+                    )
+                    assert provider_state["returned"].is_set()
+                    assert response.status_code == 403, response.text
+                    assert "Доступ" in response.json()["detail"]
+                    async with app.state.session_factory() as session:
+                        assert (
+                            await session.scalar(
+                                select(func.count()).select_from(Note).where(Note.workspace_id == ws_id)
+                            )
+                            == 0
+                        )
+                        assert (
+                            await session.scalar(
+                                select(func.count()).select_from(Edge).where(Edge.workspace_id == ws_id)
+                            )
+                            == 0
+                        )
+                    await restore_member_role()
             finally:
                 for workspace_id in cleanup_ids:
                     async with app.state.session_factory() as session:
