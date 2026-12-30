@@ -1,7 +1,7 @@
 # Модель данных DEEP WEB ATLAS
 
-Версия схемы: **0.2.0** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
-`0003_reliability_history_review`; исторические `0001`/`0002` не изменяются).
+Версия схемы: **0.2.1** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
+`0003_reliability_history_review` → `0004_reliability_hardening`; исторические `0001`–`0003` не изменяются).
 СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2
 (`backend/app/models.py`). Все идентификаторы — UUID-строки (36 символов), кроме автоинкрементного
 `crawl_events.id`. Даты — naive UTC в БД, в API — ISO-8601 с суффиксом `Z`.
@@ -17,7 +17,8 @@ Workspace 1──* WorkspaceNode *──1 Node
     ├──* Source (workspace-scoped)
     ├──* CrawlJob 1──* CrawlTask 1──* PageSnapshot 1──* PageSnapshotLink
     │      │            └──* CrawlEvent (через job)        │ (workspace/job-bound, immutable)
-    │      └── CrawlSchedule (0..1 на workspace; next_run_at UTC)   target_node_id SET NULL → Node
+    │      ├── CrawlSchedule (0..1 на workspace; next_run_at UTC)   target_node_id SET NULL → Node
+    │      └── CrawlReservation (0..1 на workspace; 0..1 на job) — активный обход (0.2.1)
     ├──* Edge 1──* EdgeReviewEvent (аудит проверок, batch_id)
     ├──* Note (опц. node_id)
     ├──* Collection 1──* CollectionItem *──1 Node
@@ -73,8 +74,8 @@ LegacyPage, LegacyNodeSnapshot — архив записей 0.1.0 без док
 
 ## 3. Таблицы
 
-Всего в метаданных SQLAlchemy **20 таблиц**: 18 рабочих/служебных (включая `provider_configs` и 5 новых
-таблиц 0.2.0) и 2 legacy-архива.
+Всего в метаданных SQLAlchemy **21 таблица**: 19 рабочих/служебных (включая `provider_configs`, 5 новых
+таблиц 0.2.0 и `crawl_reservations` 0.2.1) и 2 legacy-архива.
 
 ### 3.1 `workspaces`
 | Поле | Тип | Примечание |
@@ -177,7 +178,10 @@ availability_status)`. Это отдельные от `verification_status` по
 - **`crawl_jobs`**: `workspace_id` (FK CASCADE, индекс), `root_url`, `status`, лимиты, счётчики (`pages_fetched`,
   `pages_failed`, `pages_skipped`, а с 0.2.0 также `pages_not_modified`, `pages_changed`, `pages_removed`),
   `error`, `config` (у повторов `trigger=rerun`, `rerun_of`; у расписаний `trigger=schedule|schedule_manual`,
-  `schedule_id`), даты; не более одного активного/приостановленного задания на рабочую область (проверка в API).
+  `schedule_id`), даты; с 0.2.1 — `enqueued_at`/`queue_error` (результат постановки в Redis-очередь; ошибка
+  санитизируется), `worker_id`/`lease_until` (владелец и срок lease; индексы `ix_crawl_jobs_status_lease`
+  `(status, lease_until)` и `ix_crawl_jobs_worker_id`). Не более одного активного/приостановленного задания
+  на рабочую область обеспечивается атомарной `crawl_reservations` (API, rerun, run-now, планировщик).
 - **`crawl_tasks`**: `job_id` (FK CASCADE), URL/normalized/url_hash/domain/depth/parent_url/status/error,
   даты; уникальность `(job_id, url_hash)`, индексы `(job_id, status)`, `(job_id, domain)`.
 - **`crawl_events`**: `id` autoincrement, `job_id` (FK CASCADE), `level`, `event_type`, `message`,
@@ -248,6 +252,14 @@ availability_status)`. Это отдельные от `verification_status` по
 `WORKER_HEARTBEAT_INTERVAL_S`; `/api/health` и `/api/system` считают heartbeat свежим в пределах
 `WORKER_HEARTBEAT_TIMEOUT_S`. Таблица не привязана к workspace.
 
+### 3.16 `crawl_reservations` (0.2.1) — атомарная резервация активного обхода
+`workspace_id` (PK, String(36), FK `workspaces.id` CASCADE), `job_id` (nullable, String(36), FK `crawl_jobs.id`
+CASCADE, UNIQUE), `created_at`. Одна строка на workspace гарантирует не более одного активного резервирования
+между API (`/crawl`, rerun, `schedule/run-now`) и планировщиком; `job_id` проставляется в той же транзакции,
+что и создание `CrawlJob`. Уникальность `job_id` не даёт одной задаче занимать два workspace. Резервация
+удаляется в транзакции терминального перехода задания (`completed`/`failed`/`cancelled`), каскадом при
+удалении job/workspace, а также при очистке устаревших строк (`job_id IS NULL` или терминальный job).
+
 ## 4. Правила разрешения данных (изоляция)
 
 1. **Локальный режим** (`workspace_id` задан в графе/досье/поиске/экспорте/AI):
@@ -302,7 +314,7 @@ availability_status)`. Это отдельные от `verification_status` по
 12. `edge_review_events.action_type` фиксирует `created_ai_hypothesis` при создании AI-гипотезы; исходный
     `detection_method`/происхождение не перезаписываются проверками.
 
-## 6. Миграции 0.1.x → 0.2.0
+## 6. Миграции 0.1.x → 0.2.1
 
 ### 6.1 0.1.0 → 0.1.1 (`0002_workspace_isolated_pages`)
 
@@ -341,6 +353,20 @@ availability_status)`. Это отдельные от `verification_status` по
 - Проверено тестом `tests/test_migration_0003.py` на SQLite (схема `0002` с данными → `upgrade head` →
   `alembic check` → каскад/FK/бэкфилл → `downgrade 0002` → повторный `upgrade head`) и в CI на PostgreSQL 17.
   `0001_initial_schema.py` и `0002_workspace_isolated_pages.py` не переписывались.
+
+### 6.3 0.2.0 → 0.2.1 (`0004_reliability_hardening`)
+
+- Добавляет `crawl_jobs.enqueued_at`/`queue_error`/`worker_id`/`lease_until`, индексы
+  `ix_crawl_jobs_status_lease (status, lease_until)` и `ix_crawl_jobs_worker_id`, а также таблицу
+  `crawl_reservations` (PK `workspace_id`, UNIQUE `job_id`, оба FK CASCADE).
+- Существующие исследования, страницы, снимки, история проверок, расписания и задания сохраняются без
+  бэкфилла; новые поля остаются NULL (legacy `running`-строки без lease не считаются просроченными и не
+  перехватываются автоматически, пока их не освободит/не завершит владелец).
+- `downgrade 0003` удаляет только таблицу резерваций и новые поля/индексы 0.2.1; снимки/расписания/история
+  0.2.0 не затрагиваются.
+- Проверено тестом `tests/test_migration_0004.py` на SQLite (`0003` с данными → `upgrade head` →
+  `alembic check` → FK/уникальность/каскад → `downgrade 0003` → повторный `upgrade head`) и в CI на PostgreSQL 17
+  (включая downgrade 0004/0003).
 
 ## 7. Примеры (сокращённо)
 

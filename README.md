@@ -4,8 +4,8 @@
 страниц → граф связей с доказательствами → интерактивная карта, где у каждой связи виден первоисточник,
 метод обнаружения, дата, уверенность и статус проверки.
 
-Версия: **0.2.0** (Reliability & Verification) · Интерфейс на русском языке · Локальный запуск
-без обязательных внешних сервисов.
+Версия: **0.2.1** (Reliability Hardening; база 0.2.0 — Reliability & Verification) · Интерфейс на русском языке ·
+Локальный запуск без обязательных внешних сервисов.
 **Репозиторий:** <https://github.com/Memovoff/deep-web-atlas> (ветка `main`; тег MVP `v0.1.0-mvp`).
 
 > Это не зеркало интернета и не замена поисковой системе. Атлас показывает только то, что вы сознательно
@@ -65,6 +65,17 @@
   без свежего heartbeat/Redis статус честно `degraded`. `/api/metrics` — счётчики и средняя длительность
   обхода. Логи — однострочный JSON с редактированием секретов (`logging_setup`). Диалог «О системе»
   показывает состояние, heartbeat и метрики.
+- **Надёжность 0.2.1 (Reliability Hardening).** Очередь Redis защищена от вытеснения (`volatile-lru` только
+  для cache-ключей с TTL, queue/processing — `PERSIST`), enqueue идемпотентен, потеря/перезапуск Redis
+  восстанавливается сверкой с БД (`CrawlJob` — источник истины, поля `enqueued_at`/`queue_error`), воркер
+  переживает временный отказ Redis. Каждым `CrawlJob` владеет один воркер через lease (`worker_id`,
+  `lease_until`) с фоновым продлением; второй воркер не перехватывает живой lease, «зависшие» задания
+  восстанавливаются только после истечения lease, устаревший воркер не может записать результат. Ручной
+  запуск, повтор, `run-now` и планировщик используют атомарную резервацию workspace (`crawl_reservations`,
+  PostgreSQL/SQLite), поэтому в workspace не может одновременно появиться два активных обхода. История,
+  сравнение, снимки и вложенные ссылки требуют `workspace_id`; чужой UUID снимка/узла возвращает 404 без
+  раскрытия существования. Все логи, traceback'и и структурированные события проходят единый санитайзер
+  (DSN/URL с логином-паролем, IPv4/IPv6, query-параметры, заголовки, Bearer/Basic, известные секреты окружения).
 - **Демо-набор.** Синтетический граф (21 объект, 35 связей, все 8 типов узлов и связей) на зарезервированных
   доменах `.example`. Явно помечен как демо, доступен только для чтения и исключён из глобального атласа.
 - **Необязательные интеграции.** AI-анализ через любой OpenAI-совместимый `/chat/completions` (строгая
@@ -140,6 +151,25 @@ Copy-Item data\atlas.db data\atlas-0.1.1.backup.db
 
 `downgrade 0002` обратим для схемы, но удаляет снимки/расписания/события проверок — делайте backup.
 После обновления пересоберите frontend (`npm run build`) и перезапустите backend.
+
+### Обновление существующей локальной базы 0.2.0 → 0.2.1
+
+Миграция `0004_reliability_hardening` добавляет lease/queue-поля задания (`crawl_jobs.worker_id`,
+`lease_until`, `enqueued_at`, `queue_error`, индексы) и таблицу атомарных резерваций
+`crawl_reservations`; исторические `0001`–`0003` не переписываются. Перед первым запуском 0.2.1 сделайте
+резервную копию и примените Alembic из каталога `backend` (существующие исследования, снимки, история,
+расписания и задания сохраняются; незавершённые inline-задания будут возвращены в очередь и продолжены):
+
+```powershell
+Copy-Item data\atlas.db data\atlas-0.2.0.backup.db
+.\.venv\Scripts\python.exe -m alembic current        # ожидается 0003
+.\.venv\Scripts\python.exe -m alembic upgrade head   # 0003 → 0004
+.\.venv\Scripts\python.exe -m alembic check          # без расхождений
+```
+
+`downgrade 0003` удаляет только новые поля/таблицу 0.2.1 (резервации и lease-состояние), не затрагивая
+снимки/расписания/историю 0.2.0. После обновления пересоберите frontend (`npm run build`) и перезапустите
+backend.
 
 Для разработки интерфейса с горячей перезагрузкой:
 
@@ -327,70 +357,58 @@ $env:ALEMBIC_DATABASE_URL="sqlite+aiosqlite:///./data/alembic_check.db"
 ```
 
 CI (`.github/workflows/ci.yml`) запускает: backend на Python 3.12 и 3.13 с сервисами `postgres:17-alpine` и
-`redis:8-alpine` (ruff, bandit, pip-audit, Alembic `upgrade/check/downgrade 0002/upgrade`, pytest с реальными
-интеграционными тестами), frontend на Node 22 (typecheck, vitest+axe, build, `npm audit`), smoke (собранный
-SPA на SQLite: `load_check.py` + `a11y-audit.mjs`) и Docker Compose (`config`, `build`, `up --wait`, health/
-worker/Redis-проверки).
+`redis:8-alpine` (ruff, bandit, pip-audit, Alembic `upgrade/check/downgrade 0003/upgrade/downgrade 0002/upgrade`,
+pytest с реальными интеграционными тестами PostgreSQL/Redis), frontend на Node 22 (typecheck, vitest+axe,
+build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` + `a11y-audit.mjs`) и Docker Compose
+(`config`, `build`, `up --wait`, health/worker/Redis-проверки, `volatile-lru`/AOF и рестарт Redis с проверкой
+сохранности queue-ключа).
 
 ## Что проверено, а что нет
 
-**Проверено в этой среде (Windows, Python 3.13 venv, Node 22.14, Chrome headless, SQLite):**
+**Проверено для 0.2.1 в этой среде (Windows, Python 3.13 venv, Node 22.14, SQLite):**
 
-- **Backend:** `pytest` — **110 passed, 2 skipped** (skipped — реальные PostgreSQL/Redis тесты
-  `tests/test_infra_integration.py`, требующие `TEST_DATABASE_URL`/`TEST_REDIS_URL`). В наборе: API, SSRF/robots,
-  краулер на фейковом fetcher (условный GET/304, 403/429/5xx/timeout/robots без удаления, 404/410 с удалением),
-  снимки и ссылки, сравнение обходов и частичные прогоны, повтор обхода (лимиты/URL/защиты demo/active),
-  расписания (due-тик, гонка двух тиков, рестарт, run-now), очередь проверки и атомарный batch/аудит/изоляция,
-  health/heartbeat/деградация Redis-режима, JSON-логи с redaction, миграции `0002` и `0003` на SQLite
-  (`upgrade` → `check` → `downgrade 0002` → повторный `upgrade`).
+- **Backend:** `pytest` — **128 passed, 4 skipped** (skipped — реальные PostgreSQL/Redis тесты
+  `tests/test_infra_integration.py`, требующие `TEST_DATABASE_URL`/`TEST_REDIS_URL`; в CI они выполняются).
+  В наборе: API, SSRF/robots (не изменялись), краулер на фейковом fetcher (условный GET/304,
+  403/429/5xx/timeout/robots без удаления, 404/410 с удалением), снимки/ссылки, сравнение и частичные
+  прогоны, повтор, расписания (due-тик, гонка, missed-tick без серии догоняющих запусков, остановка цикла,
+  ошибка enqueue), review queue/batch/аудит, health/heartbeat, миграции `0002`–`0004` и новые регрессии
+  0.2.1: `test_secret_sanitization.py` (обычные логи, traceback, вложенные события, worker/Redis-ошибки),
+  `test_leases_and_state.py` (машина состояний, lease claim/guard/renew/recover/release, гонка двух
+  менеджеров, stale-воркер), `test_queue_reliability.py` (идемпотентность, сверка БД↔Redis, потеря
+  очереди, `preserve`, ошибка enqueue и inline-fallback, поля `enqueued_at`/`queue_error`),
+  `test_reservations.py` (8 параллельных старт-запросов → 1×201 и 7×409, гонка API+планировщика+run-now,
+  self-heal устаревших резерваций, рестарт с requeue), `test_scheduler_hardening.py`,
+  `test_snapshot_workspace_isolation.py` (422/404 без раскрытия, вложенные ссылки/заголовки, compare,
+  export JSON/Markdown) и `test_migration_0004.py`.
   `ruff check app tests scripts`, `ruff format --check`, `bandit -q -r app scripts`, `pip-audit` — без замечаний.
-- **Alembic:** на временной SQLite `upgrade head` → `alembic check` → `downgrade 0002` → `upgrade head` (в тесте
-  `test_migration_0003.py`, включая бэкфилл `meta.verification_history` и каскад/FK). На рабочей локальной базе
-  выполнена резервная копия `backend/data/atlas-0.1.1.backup.db` и миграция `0002 → 0003`; `alembic check` — без
-  расхождений. `0001_initial_schema.py` и `0002_workspace_isolated_pages.py` не изменялись.
-- **Frontend:** `tsc --noEmit`, `vitest` — **43 passed** (форматирование, модель графа, `graphViews`:
-  агрегация/Лувен/листья/сравнение/подсветка, интеграционные UI-сценарии с подменённым API и canvas: режимы
-  карты, снимки, расписание, повтор, очередь/батч, демо read-only, сравнение и наложение, health/metrics,
-  focus-trap/Tab/возврат фокуса, axe-проверка без `color-contrast`), production-сборка Vite; `npm audit` —
-  0 уязвимостей (включая dev-зависимости).
-- **Браузерный axe-аудит (`node scripts/a11y-audit.mjs`, Chrome CDP + axe-core 4.14.1):** PASS на 1440×900,
-  1024×768, 390×844 и в системном диалоге — 0 нарушений axe (включая `color-contrast`), 0 ошибок консоли,
-  горизонтального переполнения нет. В ходе аудита найдены и исправлены: несовпадение доступного имени
-  логотипа с видимым текстом и лишний `banner`-landmark от `<header>` внутри диалога.
-- **Нагрузочная проверка (`backend/scripts/load_check.py`, SQLite, локальный сервер 0.2.0):** 80 запросов,
-  concurrency 4, 0 ошибок; RPS 87.2, latency mean 31.9 ms / p50 27.0 ms / p95 79.2 ms / p99 101.2 ms /
-  max 120.8 ms; создание временного workspace 28.7 ms (201), чтение 16.5 ms (200), удаление 18.6 ms (204).
-- **Реальная проверка интерфейса 0.2.0 в Chrome (CDP, временная seeded SQLite-база):** вкладки и режимы карты
-  (Домены/Сообщества/Листья/Степень/Лист) на рабочем исследовании (200 объектов, 404 связи) без ошибок
-  консоли; история снимков в досье (304, «содержимое изменилось», доступность, раскрытие текста и ссылок);
-  сравнение `job-base → job-head` (изменено/удалено 404/не проверено 404+503, частичный обход, наложение на
-  карту и снятие переключением режима); очередь проверки (2 устаревших наблюдения, пакетное подтверждение →
-  событие `batch_status_change`, comment-only → `batch_comment` без смены статуса гипотезы, `created_ai_hypothesis`
-  сохранено); расписание загружено (URL/интервал/факты, клиентская валидация интервала); форма повтора с
-  параметрами открывается; на 390 px нет горизонтального переполнения (включая шторку 325 px) и доступна
-  вкладка «Сравнение»; ошибок консоли/страницы нет.
-- **CI (GitHub Actions):** workflow [run 52789202243](https://github.com/Memovoff/deep-web-atlas/actions/runs/52789202243)
-  успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и Redis 8 (ruff, bandit,
-  pip-audit, Alembic `upgrade/check/downgrade 0002/upgrade` на PostgreSQL, pytest с интеграционными тестами),
-  frontend Node 22, smoke (load check + браузерный axe через Chrome CDP) и Docker Compose (PostgreSQL 17 +
-  Redis 8 + app + worker, health/worker heartbeat/Redis). В ходе первых прогонов найдены и исправлены:
-  `alembic check` на PostgreSQL учитывал служебный `ix_nodes_fts`, `load_check.py` не принимал `--out`,
-  docker-job завершал ожидание health по вложенному `status: healthy`, headless Chrome в CI не имел WebGL2
-  (добавлены software-GL флаги), а PG-интеграционный тест перезаписывал фикстуру A контентом B.
-- **Ранее (0.1.x):** проверены реальные обходы публичных сайтов, изоляция исследований A/B и отсутствие
-  устаревшего досье; исправлена и покрыта тестом SQLite-проблема Windows (`PRAGMA temp_store=MEMORY` + WAL).
+- **Alembic:** на временной SQLite `upgrade head` → `alembic check` → `downgrade 0003` → `upgrade head` →
+  `check`; на копии локальной рабочей базы 0.2.0 выполнены `0003 → 0004` → `check` → `downgrade 0003` →
+  `upgrade head` → `check` с сохранением данных (2 workspace, 232 узла, 14 страниц, 1 job; рабочая база не
+  изменялась, копия удалена). `0001`–`0003` не изменялись.
+- **Frontend:** `tsc --noEmit`, `vitest` — **43 passed** (включая проверку, что досье запрашивает снимок с
+  `?workspace_id=ws-1`), production-сборка Vite; `npm audit` — 0 уязвимостей.
+- **CI (GitHub Actions):** workflow [run 52804686948](https://github.com/Memovoff/deep-web-atlas/actions/runs/52804686948)
+  на коммите `cbe5088` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
+  Redis 8 — **132 passed** в каждом (включая новые PG/Redis тесты: гонка резерваций, concurrent claim,
+  `volatile-lru` вытеснение при сохранении queue-ключа, потеря очереди и сверка), Alembic
+  `upgrade/check → downgrade 0003 → upgrade/check → downgrade 0002 → upgrade/check` на PostgreSQL 17;
+  frontend Node 22; smoke (load check + браузерный axe через Chrome CDP); Docker Compose (PostgreSQL 17 +
+  Redis 8 + app + worker) — включая проверку `volatile-lru`/`appendonly yes`, остановку воркера, маркер в
+  `atlas:crawl:queue`, рестарт Redis с сохранением маркера и восстановление `healthy` после старта воркера
+  (`Queue after Redis restart: restart-persistence-marker`, `Stack healthy after Redis restart`).
+- **Ранее (0.2.0):** браузерный axe-аудит 1440/1024/390, load check (80 запросов, 0 ошибок, p95 79.2 ms) и
+  Chrome CDP-сценарии проверены на 0.2.0; в 0.2.1 smoke (load + axe) повторно пройден в CI.
 
-**НЕ ПРОВЕРЕНО локально (ограничения среды; в CI предусмотрено):**
+**НЕ ПРОВЕРЕНО локально (ограничения среды; проверено в CI):**
 
 - **PostgreSQL 17, Redis 8 и Docker Compose локально в рантайме — NOT RUN.** Docker daemon на локальной
   машине недоступен (`npipe:////./pipe/dockerDesktopLinuxEngine`, WSL2 не установлен), локальных
-  PostgreSQL/Redis нет; проверен только `docker compose config` (валидная конфигурация). При этом в CI
-  (GitHub Actions) реальные PostgreSQL 17, Redis 8, интеграционные тесты `tests/test_infra_integration.py`
-  и Docker Compose stack уже успешно проверены (см. выше). На локальной машине с Docker рекомендуется
-  повторить `docker compose up --build`.
+  PostgreSQL/Redis нет. Реальные PostgreSQL 17/Redis 8 интеграционные тесты, Compose-стек и рестарт Redis
+  проверены в CI (run 52804686948); на локальной машине с Docker рекомендуется повторить
+  `docker compose up --build`.
 - **Живые AI- и веб-поиск-провайдеры (NOT RUN):** ключи не задавались; сценарии проверены с моками
   транспорта. UI-блок AI при выключенной интеграции проверен в браузере.
-- **CI workflow** проверен на GitHub Actions (run 52789202243 — все 5 проверок success).
 
 ## Репозиторий и передача разработчику
 

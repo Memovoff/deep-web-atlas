@@ -1,6 +1,6 @@
 # Архитектура DEEP WEB ATLAS
 
-Версия: `0.2.0` — Reliability & Verification (ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
+Версия: `0.2.1` — Reliability Hardening (ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
 (API + сервисы) и один frontend (SPA), с возможностью вынести обработчик обхода в отдельный процесс через
 Redis-очередь. Микросервисы не используются: для локального исследовательского инструмента их
 эксплуатационная цена выше пользы.
@@ -23,6 +23,7 @@ Redis-очередь. Микросервисы не используются: д
 │           graph (ensure_*, провенанс)   search (граф + brave/tavily)   ai (OpenAI-compat) │
 │           demo (синтетический набор)    export (JSON/MD)               redis_bridge      │
 │           review (EdgeReviewEvent)      scheduler (due-тики)           heartbeat/metrics │
+│           leases / reservations / queue_recovery / job_state (0.2.1)                     │
 │           logging_setup (JSON-логи с redaction)                                          │
 └───────────┬──────────────────────────────┬───────────────────────────────┬──────────────┘
             │ SQLAlchemy async             │ Redis (опционально)           │ HTTPX (сеть)
@@ -42,7 +43,9 @@ Redis-очередь. Микросервисы не используются: д
   API ставит `job_id` в Redis-очередь (`atlas:crawl:queue`), воркер через `BLMOVE` переносит его в
   `atlas:crawl:processing`, забирает и запускает тот же `CrawlManager`, пишет heartbeat в БД и подтверждает
   `ack_job` после терминального/пропавшего/приостановленного задания; при рестарте `requeue_inflight`
-  возвращает незавершённые id в очередь.
+  возвращает только незавершённые id, не принадлежащие живым воркерам (lease), а сверка БД↔Redis
+  восстанавливает потерянные элементы очереди. Redis настроен на `volatile-lru` + AOF, queue-ключи
+  `PERSIST`.
 
 ## 2. Backend
 
@@ -53,10 +56,13 @@ Redis-очередь. Микросервисы не используются: д
 - Создаёт async engine и фабрику сессий (`app/db.py`).
 - `lifespan`: настраивает структурированное логирование и сбрасывает in-process метрики; при
   `AUTO_CREATE_TABLES=true` создаёт схему (`init_database`), при `DEMO_AUTO_SEED=true` и пустой БД сеет
-  демо-набор; подключает `RedisBridge`; создаёт `CrawlManager`; в Redis-режиме не запускает inline-воркер;
-  иначе «подбирает» прерванные задания (`recover_interrupted_jobs`). При `SCHEDULER_ENABLED=true` запускает
-  фоновый цикл `run_due_schedules` с интервалом `SCHEDULER_POLL_S` (ошибки логируются, не роняют API). При
-  завершении — отменяет цикл планировщика, `manager.shutdown()`, закрытие Redis и engine.
+  демо-набор; подключает `RedisBridge`; создаёт `CrawlManager`; в Redis-режиме запускает
+  `recover_worker_queue_state` (просроченные lease, сверка очереди), иначе `recover_inline_jobs_on_startup`
+  (возврат прерванных заданий в очередь и запуск). Фоновый `maintenance_loop` с интервалом
+  `QUEUE_RECONCILE_INTERVAL_S` повторяет восстановление/очистку устаревших резерваций. При
+  `SCHEDULER_ENABLED=true` запускает фоновый цикл `run_due_schedules` с интервалом `SCHEDULER_POLL_S`
+  (ошибки логируются, не роняют API). При завершении — останавливает maintenance и планировщик,
+  `manager.shutdown(release_jobs=True)` возвращает задания процесса в очередь, закрытие Redis и engine.
 - CORS для локального Vite (`CORS_ORIGINS`, по умолчанию `localhost:5173`, `127.0.0.1:5173`).
 - Обработчики ошибок: `RequestValidationError` → 422 с русским `detail` и списком `errors`;
   необработанные исключения → 500 с общим сообщением и логом.
@@ -75,7 +81,8 @@ robots ≤ 256 КБ, редиректы ≤ 5, ссылок на страниц�
 связей 1200), Redis (`CRAWLER_MODE`, `REDIS_URL`, TTL кэша поиска), опциональные поиск и AI. В 0.2.0
 добавлены `SNAPSHOT_TEXT_MAX_CHARS` (4000), `SNAPSHOT_RETENTION_MAX_PER_PAGE` (0 — хранить всё; задел
 политики), `SCHEDULER_ENABLED`/`SCHEDULER_POLL_S`, `SCHEDULER_MIN/MAX_INTERVAL_MINUTES` (15/43200),
-`WORKER_HEARTBEAT_INTERVAL_S`/`WORKER_HEARTBEAT_TIMEOUT_S` (5/30 с).
+`WORKER_HEARTBEAT_INTERVAL_S`/`WORKER_HEARTBEAT_TIMEOUT_S` (5/30 с). В 0.2.1 добавлены
+`WORKER_LEASE_TTL_S` (30 с) и `QUEUE_RECONCILE_INTERVAL_S` (5 с).
 
 Секреты не хранятся в `Settings`: ключ читается из переменной окружения с именем `AI_API_KEY_ENV` /
 `SEARCH_API_KEY_ENV`; `ai_configured` = заданы модель и ключ; `search_configured` = провайдер `brave`/`tavily`
@@ -174,6 +181,44 @@ AI при создании гипотезы пишет событие `created_a
 свежем heartbeat, иначе `degraded/unavailable`. Redis-очередь: `BLMOVE queue→processing`, `ack_job`,
 `requeue_inflight` (Lua + fallback без Lua), переподключение; ошибки Redis не ломают inline-режим, а в
 `CRAWLER_MODE=redis` дают `degraded` в health.
+
+### 2.4.2 Reliability Hardening (0.2.1)
+
+**Очередь Redis.** `CrawlJob` в PostgreSQL/SQLite — источник истины, Redis — транспорт. `enqueue_job`
+выполняет Lua-проверку queue+processing (дубликаты не создаются), `requeue_inflight(preserve=...)` не
+трогает задания живых lease, queue/processing-ключи получают `PERSIST`, cache-запись всегда `SETEX` и
+запрещена для ключей `atlas:crawl:*`; Compose использует `volatile-lru` и AOF. `enqueued_at`/`queue_error`
+фиксируют результат постановки (ошибка санитизируется; при сбое Redis API переходит на inline-fallback).
+`services/queue_recovery.py`: `recover_worker_queue_state` истекает только просроченные lease, убирает
+terminal/paused из processing, возвращает in-flight в queue и вызывает `reconcile_queued_jobs`, который
+идемпотентно ставит в Redis все `queued`-задания БД, отсутствующие в очереди. Воркер выполняет ту же
+сверку при старте, реконнекте, периодически и при остановке.
+
+**Lease-владение.** `crawl_jobs.worker_id`/`lease_until`; `services/leases.py` — атомарные условные
+`UPDATE` (`claim_job_lease`, `guard_owned_lease`, `renew_worker_leases`) и восстановление только записей с
+`lease_until < now` (NULL-lease legacy-строки не трогаются). `CrawlManager` продлевает lease фоновой
+задачей; claim/guard — первый write в транзакции (row lock PostgreSQL / write lock SQLite), поэтому два
+воркера/сессии не могут одновременно владеть заданием; `_apply_outcome`/`_mark_failed`/`_complete_job`
+проверяют владение и lease. Задача захватывается условным `queued→running`; повторная обработка после
+истечения lease идемпотентна по уникальности снимка `(job_id, task_id)`. Пауза сохраняет lease для
+in-flight результата; resume очищает владение; cancel/терминальные статусы блокируют stale-записи;
+graceful shutdown возвращает running→queued и сбрасывает running-задачи в queued. `services/job_state.py`
+задаёт явную машину состояний и используется API/краулером.
+
+**Атомарная резервация.** `crawl_reservations` (PK `workspace_id`, nullable unique `job_id`, FK CASCADE) —
+единственный источник правды о занятости workspace. `services/reservations.py::create_reserved_crawl_job`
+в одной транзакции вставляет резервацию, проверяет legacy-активные задания и создаёт `CrawlJob`+корневую
+задачу (+rerun URL/события/schedule-метаданные через `mutate`). Используется `POST /crawl`, rerun,
+`schedule/run-now` и `run_due_schedules` (внутри уже захваченной транзакции расписания). Уникальный
+конфликт → `CrawlConflictError` → HTTP 409; SQLite lock/busy и уникальные гонки ретраятся; резервация
+удаляется в той же транзакции при терминальном переходе или каскадом; устаревшие (job NULL/терминальный)
+чистятся при старте/обслуживании и лениво при конфликте.
+
+**Секреты и снимки.** `logging_setup` ставит `LogRecordFactory` и санитизирует обычные сообщения,
+traceback'и, `caplog`, сторонние логгеры и структурированные поля (URL userinfo/DSN, IPv4/IPv6,
+query-параметры, заголовки, Bearer/Basic, `key=value`, вложенные структуры, значения из настроек/окружения).
+`GET /api/snapshots/{id}` требует `workspace_id` и ищет `(id, workspace_id)`; чужой/несуществующий id даёт
+одинаковый 404; история узла проверяет членство `WorkspaceNode` в workspace.
 
 ### 2.5 Сервис графа (`app/services/graph.py`)
 
@@ -520,6 +565,8 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 | Клиентские представления карты (`graphViews.ts`) | не менять БД и API ради визуальной агрегации; одна модель для Sigma и доступного списка | Louvain/агрегация считаются на клиенте для листа ≤ 600 узлов; для очень больших графов понадобится серверная агрегация |
 | Планировщик с условным `UPDATE` due-строки (0.2.0) | один job на тик даже при параллельных процессах SQLite/PostgreSQL | расписания запускает API-процесс; при нескольких репликах API каждая опрашивает БД, но захват строки атомарен |
 | In-process метрики + БД heartbeat воркера (0.2.0) | минимальная наблюдаемость без внешней инфраструктуры (Prometheus и т. п.) | метрики сбрасываются при рестарте и не агрегируются между процессами; health в Redis-режиме честно `degraded` без свежего heartbeat |
+| Lease-владение заданием + `crawl_reservations` (0.2.1) | один активный обход на workspace и один владелец задания при любом числе воркеров/реплик; восстановление только после истечения lease | lease требует синхронизации часов процессов; при долгом событийном цикле lease может истечь, задание будет переобработано идемпотентно (снимок уникален по job+task) |
+| Redis `volatile-lru` + `PERSIST` + сверка БД↔Redis (0.2.1) | очередь не вытесняется кэшем; потеря Redis не теряет `CrawlJob` | требуется периодическая сверка (интервал `QUEUE_RECONCILE_INTERVAL_S`); простой Redis в Redis-режиме деградирует health и задерживает выдачу, но не теряет задания |
 
 ## 6. Известные ограничения архитектуры
 
@@ -531,15 +578,16 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   обходом. Автоматического удаления исторических узлов/рёбер нет.
 - Расписание живёт в API-процессе; при остановленном API scheduled-обходы не запускаются (догоняющий запуск
   при следующем due-тике: `next_run_at <= now`, захват одного job на тик). В Redis-режиме без живого воркера
-  health показывает `degraded`; несколько воркеров могут обрабатывать разные job_id, но задачи одного job
-  последовательны.
+  health показывает `degraded`; несколько воркеров могут обрабатывать разные job_id, а один job защищён
+  lease-владением (второй воркер не перехватывает живой lease).
 - Неатрибутированные данные 0.1.0 остаются в `legacy_pages`/`legacy_node_snapshots` и не отображаются в
   UI; для их ручного разбора/переноса нужен отдельный сценарий.
 - При откате `downgrade` схема 0.1.0 физически не может хранить несколько страниц на узел: лишние строки
   временно упаковываются в `meta["_atlas_downgrade_0002"]` и восстанавливаются повторным `upgrade`.
 - Локализация только русская; строки не вынесены в i18n-слой.
-- В Redis-режиме при рестарте воркера незавершённые `running`-задачи помечаются пропущенными и требуют
-  повторного запуска; задание продолжает оставшиеся `queued`-задачи после `trigger`.
+- В Redis-режиме при рестарте/падении воркера его `running`-задание возвращается в очередь только после
+  истечения lease (`WORKER_LEASE_TTL_S`), после чего переобрабатывается идемпотентно; живые lease других
+  воркеров не затрагиваются, а graceful shutdown освобождает задания сразу.
 - Поиск по графу переносим между SQLite и PostgreSQL: это токенный скоринг в Python по до 3000 последних
   узлов (с фильтрами по рабочей области и типу), а не SQL `tsquery`. GIN-индекс `ix_nodes_fts` создаётся для
   PostgreSQL как задел под полнотекстовый поиск на стороне БД и пока не используется запросами.

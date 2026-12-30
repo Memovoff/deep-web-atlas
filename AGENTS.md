@@ -8,7 +8,7 @@ DEEP WEB ATLAS — локальный исследовательский атл�
 дедупликация → граф с провенансом → интерактивная карта (Sigma.js). Интерфейс русскоязычный; код,
 идентификаторы и комментарии — на английском, пользовательские строки — на русском.
 
-Версия: `0.2.0` — Reliability & Verification (тег MVP: `v0.1.0-mvp`).
+Версия: `0.2.1` — Reliability Hardening (база 0.2.0 Reliability & Verification; тег MVP: `v0.1.0-mvp`).
 
 ## Стек и жёсткие ограничения
 
@@ -38,7 +38,7 @@ backend/app/
                      CrawlJob, CrawlTask, CrawlEvent, Note, Collection, CollectionItem,
                      ProviderConfig, LegacyPage, LegacyNodeSnapshot; 0.2.0: PageSnapshot,
                      PageSnapshotLink, CrawlSchedule, EdgeReviewEvent, WorkerHeartbeat
-  logging_setup.py   StructuredFormatter + log_event (JSON-строки, redaction секретов)
+  logging_setup.py   StructuredFormatter + log_event + LogRecordFactory-санитайзер секретов (JSON-строки)
   schemas.py         Pydantic-схемы запросов
   enums.py           NodeType, EdgeType, VerificationStatus, JobStatus, TaskStatus, роли, методы
   api/               system.py, workspaces.py, crawl.py, graph.py, search.py, ai.py, deps.py;
@@ -60,12 +60,19 @@ backend/app/
     scheduler.py     run_due_schedules: fitting next_run_at, conditional claim, dispatch
     heartbeat.py     heartbeat воркера в БД и проверка свежести
     metrics.py       In-process MetricsRegistry (/api/metrics, /api/system)
-  worker.py          python -m app.worker — потребитель Redis-очереди, heartbeat, requeue/ack
+    job_state.py     явная машина состояний CrawlJob (0.2.1)
+    leases.py        worker_id/lease_until: claim/guard/renew/recover/release (0.2.1)
+    reservations.py  атомарная crawl_reservations + create_reserved_crawl_job (0.2.1)
+    queue_recovery.py сверка БД↔Redis, восстановление lease, maintenance_loop (0.2.1)
+  worker.py          python -m app.worker — потребитель Redis-очереди, lease/reconnect/heartbeat/requeue/ack
 backend/alembic/     env.py + versions/0001_initial_schema.py, 0002_workspace_isolated_pages.py,
-                     0003_reliability_history_review.py (исторические 0001/0002 не менять!)
+                     0003_reliability_history_review.py, 0004_reliability_hardening.py
+                     (исторические 0001–0003 не переписывать; 0004 — миграция 0.2.1; далее только новые)
 backend/scripts/     load_check.py — воспроизводимый HTTP load check (stdlib)
 backend/tests/       pytest (asyncio_mode=auto): API, юниты, краулер, AI, БД, reliability,
-                     migration_0002/0003, infra_integration (PostgreSQL/Redis по env)
+                     migration_0002/0003/0004, secret_sanitization, leases_and_state, queue_reliability,
+                     reservations, scheduler_hardening, snapshot_workspace_isolation,
+                     infra_integration (PostgreSQL/Redis по env)
 frontend/src/
   App.tsx, main.tsx  каркас: TopBar, LeftPanel, MapPlate, RightPanel, BottomBar, Toasts
   api/               client.ts (fetch-обёртка), types.ts
@@ -146,11 +153,15 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
    количество ошибок/пропусков обхода. Не подменять реальные данные моками в production-коде.
 10. **Совместимость URL/API.** Меняя схему ответов API, синхронно обновляйте `frontend/src/api/types.ts`,
     тесты и документацию.
-11. **Снимки страниц неизменяемы (0.2.0).** `PageSnapshot` принадлежит `(workspace_id, crawl_job_id)` и
-    создаётся только обходом/повторной проверкой; уникальность `(crawl_job_id, crawl_task_id)`. Снимки не
-    редактируются и не удаляются при последующих обходах; `Page` остаётся актуальным состоянием, а
-    `PageSnapshot` — историей наблюдений. `PageSnapshotLink` хранит нормализованные ссылки снимка; при
-    удалении целевого узла `target_node_id` становится `NULL`, снимок и ссылка остаются.
+11. **Снимки страниц неизменяемы (0.2.0), API снимков workspace-scoped (0.2.1).** `PageSnapshot` принадлежит
+    `(workspace_id, crawl_job_id)` и создаётся только обходом/повторной проверкой; уникальность
+    `(crawl_job_id, crawl_task_id)`. Снимки не редактируются и не удаляются при последующих обходах; `Page`
+    остаётся актуальным состоянием, а `PageSnapshot` — историей наблюдений. `PageSnapshotLink` хранит
+    нормализованные ссылки снимка; при удалении целевого узла `target_node_id` становится `NULL`, снимок и
+    ссылка остаются. `GET /api/snapshots/{id}` требует `workspace_id` (422 без него) и ищет по
+    `(id, workspace_id)`; чужой/несуществующий UUID даёт одинаковый 404. `GET /api/nodes/{id}/history`
+    проверяет членство узла в workspace (чужие/отсутствующие → uniform 404); сравнение/экспорт/вложенные
+    ссылки используют только контекст выбранного workspace.
 12. **Удаление страницы подтверждается только 404/410.** `not_found`/`gone` и `freshness=removed`
     выставляются только при прямом HTTP 404/410 (и инкрементируют `pages_removed`). 403/401/451/robots —
     `blocked/stale`; 429/5xx/timeout/сеть/парсинг — `temporary_error/stale`; отмена/непроверенная —
@@ -165,20 +176,36 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
     `comment` без статуса/действия → 422. Демо → 409. Исходная AI-гипотеза при создании получает событие
     `created_ai_hypothesis`; последующие проверки не переписывают `detection_method`/происхождение.
     `meta.verification_history` поддерживается для совместимости, но источник истины — `EdgeReviewEvent`.
-14. **Расписания и очередь.** `CrawlSchedule` — одно на workspace, `next_run_at` — naive UTC; интервал
-    ограничен настройками (`scheduler_min/max_interval_minutes`), часовой пояс валидируется. Планировщик
-    (`run_due_schedules`) сначала проверяет цель/лимиты, пропускает workspace с активным/приостановленным
-    обходом и захватывает due-строку условным `UPDATE ... WHERE next_run_at <= now AND enabled` первым
-    оператором транзакции (безопасно для SQLite и PostgreSQL), затем создаёт новый `CrawlJob` и dispatches
-    его. Ручной `/schedule/run-now` создаёт новый обход вне `next_run_at`. Redis-очередь использует
-    `BLMOVE queue→processing`, `ack_job` после терминального/пропавшего/приостановленного job и
-    `requeue_inflight` при старте/восстановлении; сбой Redis не ломает inline-режим.
+14. **Расписания, резервации, lease и очередь (0.2.1).** `CrawlSchedule` — одно на workspace, `next_run_at` —
+    naive UTC; интервал ограничен настройками (`scheduler_min/max_interval_minutes`), часовой пояс
+    валидируется. Планировщик (`run_due_schedules`) сначала проверяет цель/лимиты, пропускает workspace с
+    активным/приостановленным обходом и захватывает due-строку условным
+    `UPDATE ... WHERE next_run_at <= now AND enabled` первым оператором транзакции (SQLite и PostgreSQL).
+    Ручной `/schedule/run-now` создаёт новый обход вне `next_run_at`. Все пути создания обхода
+    (`POST /crawl`, rerun, run-now, планировщик) используют `services/reservations.py`: атомарная строка
+    `crawl_reservations` (PK `workspace_id`, UNIQUE `job_id`) создаётся в одной транзакции с `CrawlJob`/задачей;
+    конфликт → 409 без частичных строк; терминальные переходы удаляют резервацию в той же транзакции;
+    устаревшие строки чистятся при обслуживании/конфликте. Заданием владеет один воркер через lease
+    (`worker_id`, `lease_until`): claim/renew/guard — атомарные условные `UPDATE` первым write в транзакции
+    (PostgreSQL row lock / SQLite write lock), фоновое продление lease, восстановление только записей с
+    `lease_until < now` (NULL-lease legacy не трогать), pause сохраняет lease для in-flight результата,
+    resume очищает владение, graceful shutdown освобождает задания. Явная машина состояний `job_state.py`
+    управляет переходами `CrawlJob` (из терминальных выходов нет). Redis-очередь использует
+    `BLMOVE queue→processing`, идемпотентный `enqueue_job` (Lua: queue+processing), `ack_job` после
+    терминального/пропавшего/приостановленного job, `requeue_inflight(preserve=...)` и сверку БД↔Redis
+    (`queue_recovery.py`) при старте/реконнекте/обслуживании; queue-ключи `PERSIST` и не имеют TTL, cache —
+    только `SETEX`; Compose использует `volatile-lru` + AOF; сбой Redis не теряет `CrawlJob` и не ломает
+    inline-режим, а `enqueued_at`/`queue_error` отражают постановку.
 15. **Наблюдаемость без утечек.** Структурные логи — JSON-строки через `StructuredFormatter`/`log_event`;
     ключи, похожие на секреты, редактируются (`[redacted]`), поля `text/html/content/body/headers`
-    отбрасываются. `/api/health` возвращает английские статусы `healthy|degraded|unavailable` (503 только
-    при недоступности БД), `/api/metrics` — счётчики/среднюю длительность обхода текущего процесса,
-    `/api/system` — компоненты, heartbeat воркера, планировщик и метрики. Heartbeat воркера хранится в БД и
-    считается свежим по `worker_heartbeat_timeout_s`.
+    отбрасываются. Единый санитайзер (`LogRecordFactory` + `redact_text`/`sanitize_structure`) применяется
+    ко всем логам, traceback'ам, `caplog`, сторонним логгерам и структурированным событиям: URL userinfo/DSN
+    любых схем, IPv4/IPv6, query-параметры, заголовки, Bearer/Basic, `key=value`, вложенные структуры и
+    зарегистрированные секреты настроек/окружения; сырые DSN/URL/ключи не попадают в ошибки воркера/Redis,
+    `queue_error`, `last_error` расписаний. `/api/health` возвращает английские статусы
+    `healthy|degraded|unavailable` (503 только при недоступности БД), `/api/metrics` — счётчики/среднюю
+    длительность обхода текущего процесса, `/api/system` — компоненты, heartbeat воркера, планировщик и
+    метрики. Heartbeat воркера хранится в БД и считается свежим по `worker_heartbeat_timeout_s`.
 16. **Графовые представления клиентские.** Режимы карты (`normal|aggregate|communities|leaves|degree`) и
     наложение сравнения считаются в `frontend/src/lib/graphViews.ts` из ответа API и не меняют БД; исходный
     `graph` остаётся для фильтров/экспорта, `mapGraph` — для Sigma и синхронного доступного списка в «Слоях».
@@ -248,8 +275,12 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
 - 0.2.0-тесты: `tests/test_reliability_features.py` (снимки/304/404/410/403/429/5xx/timeout/robots, сравнение,
   повтор, расписания и гонка due-тиков, review queue/батч/аудит/демо, health/heartbeat, логи) и
   `tests/test_infra_integration.py` (реальные PostgreSQL 17 и Redis 8 при `TEST_DATABASE_URL`/`TEST_REDIS_URL`;
-  иначе skip). CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis, frontend,
-  smoke с load_check.py и a11y-audit.mjs, docker compose).
+  иначе skip). 0.2.1-тесты: `test_secret_sanitization.py`, `test_leases_and_state.py`,
+  `test_queue_reliability.py`, `test_reservations.py`, `test_scheduler_hardening.py`,
+  `test_snapshot_workspace_isolation.py`, `test_migration_0004.py`, плюс PG/Redis проверки в
+  `test_infra_integration.py`. CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis,
+  Alembic downgrade 0004/0003, frontend, smoke с load_check.py и a11y-audit.mjs, docker compose с проверкой
+  Redis volatile-lru/AOF и рестарта Redis).
 
 ## Особенности локальной среды (Windows)
 

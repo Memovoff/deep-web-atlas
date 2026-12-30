@@ -3,6 +3,98 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — по
 [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.2.1] — 2026-12-30
+
+**Reliability Hardening.** Устранение пяти дефектов аудита 0.2.0: защита очереди Redis от вытеснения и
+потери заданий, единый санитайзер секретов во всех логах/traceback'ах, lease-владение заданиями воркером,
+атомарная резервация активного обхода workspace, workspace-контекст для API снимков. Исторические миграции
+`0001`–`0003` не изменялись; новая миграция — `0004_reliability_hardening`.
+
+### Добавлено
+
+- **R-01 — надёжная очередь Redis.** `docker-compose.yml` переведён на `--maxmemory-policy volatile-lru`
+  (вытесняются только ключи с TTL); queue/processing-ключи получают `PERSIST`, cache-запись всегда через
+  `SETEX` и запрещена для защищённых queue-ключей. `enqueue_job` идемпотентен (Lua проверяет queue и
+  processing), `requeue_inflight(preserve=...)` не трогает задания живых воркеров. Добавлена сверка
+  БД↔Redis (`services/queue_recovery.py`): `reconcile_queued_jobs` возвращает в очередь `queued`-задания,
+  потерянные в Redis; `recover_worker_queue_state` истекает только просроченные lease, убирает
+  terminal/paused из processing и переотправляет in-flight. Периодическое обслуживание работает в API
+  lifespan (`QUEUE_RECONCILE_INTERVAL_S`), при старте/реконнекте и в цикле воркера. Поля
+  `CrawlJob.enqueued_at`/`queue_error` отражают результат постановки в очередь (ошибка санитизируется);
+  при сбое Redis сохраняется inline-fallback, а задание остаётся в БД.
+- **R-02 — единый санитайзер секретов.** `logging_setup` устанавливает `LogRecordFactory`, поэтому
+  редактируются обычные сообщения, `logger.exception`/traceback, `caplog`, сторонние логгеры и
+  структурированные события (`StructuredFormatter`/`log_event`). Поддерживаются URL со схемами
+  (`redis`/`postgresql`/`mysql`/`https` и др.) с логином/паролем, IPv4/IPv6, URL без credentials,
+  чувствительные query-параметры, заголовки (`Authorization`, `Cookie`, `X-Api-Key`), `Bearer`/`Basic`,
+  JSON/`key=value`-присваивания, вложенные словари/списки и зарегистрированные значения настроек/окружения.
+  Из ошибки запуска воркера удалён raw `redis_url`; ошибки `RedisBridge` логируются и сохраняются в
+  `last_error` только после санитизации; `alembic/env.py` не отключает логгеры приложения.
+- **R-03 — lease-владение и восстановление зависших заданий.** В `crawl_jobs` добавлены `worker_id` и
+  `lease_until` (индексы `(status, lease_until)`, `worker_id`). `services/leases.py` реализует атомарные
+  условные `UPDATE` для claim/renew/guard, продление lease фоновой задачей `CrawlManager` и воркером,
+  освобождение при graceful shutdown и восстановление только просроченных lease (`lease_until < now`,
+  `NULL`-lease legacy-строки не считаются просроченными). `_prepare_worker`, `_claim_next`,
+  `_apply_outcome`, `_complete_job`, `_mark_failed` проверяют владение и lease; устаревший воркер не может
+  изменить переназначенное задание. Захват задачи условный (`queued`→`running`), повторная обработка
+  идемпотентна по уникальности `(crawl_job_id, crawl_task_id)`. Pause сохраняет lease для in-flight
+  результата, resume очищает владение для нового claim, cancel/терминальные статусы отклоняют stale-записи.
+  Для inline-режима рестарт возвращает прерванные задания в очередь и перезапускает их.
+- **R-04 — атомарная резервация обхода.** Новая таблица `crawl_reservations` (PK `workspace_id`, nullable
+  unique `job_id`, оба FK CASCADE, `created_at`). Общий helper `services/reservations.py`
+  (`create_reserved_crawl_job`, `reserve_crawl_slot`, `cleanup_stale_reservations`) создаёт резервацию и
+  `CrawlJob`/задачу в одной транзакции; его используют `POST /crawl`, `rerun`, `schedule/run-now` и
+  `run_due_schedules`. Конфликт возвращает предсказуемый `409` с русским сообщением; lock/unique-конфликты
+  SQLite/PostgreSQL обрабатываются ретраями; устаревшие резервации (без job/терминальные) удаляются, в том
+  числе при старте/обслуживании. Резервация снимается в той же транзакции, что и терминальный переход
+  (`completed`/`failed`/`cancelled`) или каскадом при удалении job/workspace.
+- **R-05 — workspace-контекст снимков.** `GET /api/snapshots/{id}` требует `workspace_id` (422 без него) и
+  выбирает снимок по `(id, workspace_id)`; чужой/несуществующий UUID возвращает одинаковый `404`.
+  `GET /api/nodes/{id}/history` проверяет членство узла в workspace (чужой/отсутствующий узел — uniform
+  `404`). История, сравнение, вложенные ссылки/заголовки целей и экспорт остаются в пределах workspace.
+  Frontend `api.snapshot(snapshotId, workspaceId)` и `AtlasContext.fetchSnapshot` передают `workspace_id`.
+- **Явная машина состояний `CrawlJob`.** `services/job_state.py`: допустимые переходы
+  `queued/running/paused → running/paused/completed/failed/cancelled/queued` (терминальные — без выходов),
+  `apply_job_status` синхронизирует lease/finished_at; API pause/resume/cancel и краулер используют её.
+- **Настройки:** `WORKER_LEASE_TTL_S=30`, `QUEUE_RECONCILE_INTERVAL_S=5` (`.env.example`).
+
+### Изменено
+
+- `serialize_job` отдаёт `enqueued_at`/`queue_error`; frontend-тип `CrawlJob` дополнен этими полями.
+- `main.py`: Redis-режим на старте вызывает `recover_worker_queue_state`, inline — `recover_inline_jobs_on_startup`;
+  добавлен фоновый `maintenance_loop`; shutdown освобождает задания процесса (`release_jobs=True`) и
+  останавливает фоновые циклы.
+- `worker.py`: воркер создаёт `CrawlManager` с lease, продлевает/восстанавливает состояние, при старте,
+  реконнекте и периодически сверяет очередь с БД, не перехватывает живой lease другого воркера, пробуждает
+  локально приостановленные задания после resume, корректно возвращает in-flight задания при остановке.
+- `redis_bridge.py`: Lua для enqueue/requeue, `PERSIST` queue-ключей, проверка `maxmemory-policy` с
+  предупреждением, санитизация `last_error` и логов.
+- Версия `0.2.1` (backend `Settings.app_version`, `frontend/package.json`/lock, `.env.example`).
+
+### Исправлено
+
+- Redis `allkeys-lru` мог вытеснять ключи очереди при давлении памяти — заменён на `volatile-lru` для
+  Compose, queue-ключи защищены `PERSIST` и проверяются в тестах.
+- Секреты могли попасть в обычные логи/traceback'и и ошибку подключения Redis/воркера — закрыто единым
+  санитайзером и регрессионными тестами.
+- Второй воркер/рестарт могли перехватить живой обход или перевести running→paused; теперь владение
+  подтверждается conditional UPDATE и lease, просроченные lease восстанавливаются в очередь.
+- Гонка API/планировщика могла создать два активных обхода в workspace; теперь атомарная резервация.
+- `GET /api/snapshots/{id}` и история узла раскрывали/отдавали снимки без workspace-контекста; закрыто.
+
+### Инфраструктура и тесты
+
+- Новые регрессионные наборы: `tests/test_secret_sanitization.py`, `tests/test_leases_and_state.py`,
+  `tests/test_queue_reliability.py`, `tests/test_reservations.py`, `tests/test_scheduler_hardening.py`,
+  `tests/test_snapshot_workspace_isolation.py`, `tests/test_migration_0004.py`; обновлён
+  `tests/test_reliability_features.py` (snapshot detail с `workspace_id`).
+- `tests/test_infra_integration.py` дополнен реальными проверками PostgreSQL (гонка резерваций, ownership
+  lease, concurrent claim) и Redis (идемпотентность, `volatile-lru` вытеснение при сохранении queue-ключа,
+  сверка/восстановление после потери очереди). CI: проверка downgrade `0004`/`0003` на PostgreSQL, docker-job
+  проверяет `volatile-lru`/AOF и переживание рестарта Redis с сохранением queue-ключа.
+- Локальные проверки на среде без Docker: backend pytest/ruff/bandit/pip-audit, frontend typecheck/test/build/
+  npm audit; реальные PostgreSQL 17/Redis 8/Compose выполняются в GitHub Actions.
+
 ## [0.2.0] — 2026-12-30
 
 **Reliability & Verification.** Надёжная история наблюдений страниц, сравнение обходов, расписания, очередь
