@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from alembic.config import Config
@@ -17,14 +19,26 @@ from sqlalchemy import func, select
 
 from alembic import command
 from app.config import Settings
-from app.models import Node, Page, PageSnapshot, Workspace
+from app.db import create_engine, create_session_factory, init_database
+from app.models import (
+    CrawlJob,
+    CrawlReservation,
+    CrawlTask,
+    Node,
+    Page,
+    PageSnapshot,
+    Workspace,
+    utcnow,
+)
+from app.services.leases import claim_job_lease, guard_owned_lease, recover_expired_jobs
+from app.services.queue_recovery import recover_worker_queue_state
 from app.services.redis_bridge import (
     CRAWL_PROCESSING_KEY,
     CRAWL_QUEUE_KEY,
     RedisBridge,
 )
 from app.worker import run_worker
-from tests.conftest import make_settings, running_client
+from tests.conftest import create_workspace, make_settings, running_client
 from tests.test_crawler import FakeCrawlerFetcher, wait_for_job
 from tests.test_workspace_isolation import page_html
 
@@ -249,3 +263,314 @@ async def test_redis_transient_outage_reports_unavailable_health(tmp_path: Path)
         assert response.status_code == 201
         job = await wait_for_job(client, response.json()["id"], lambda item: item["status"] == "completed")
         assert job["pages_fetched"] == 1
+
+
+@pytest.mark.skipif(not PG_URL, reason="TEST_DATABASE_URL is not configured")
+async def test_postgres_atomic_reservation_race_and_lease_ownership(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("ALEMBIC_DATABASE_URL", PG_URL)
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await asyncio.to_thread(command.check, cfg)
+
+    url = "https://pg-race.test/page"
+    directory = tmp_path / "pg-race"
+    directory.mkdir()
+    gate = asyncio.Event()
+
+    async def on_fetch(target: str, _fetcher: Any) -> None:
+        if target == url:
+            await asyncio.wait_for(gate.wait(), timeout=15)
+
+    fetcher = FakeCrawlerFetcher(
+        pages={url: {"html": page_html("PG_RACE", "PG race desc", "PG race content")}},
+        on_fetch=on_fetch,
+    )
+    settings = Settings(
+        _env_file=None,
+        database_url=PG_URL,
+        auto_create_tables=False,
+        demo_auto_seed=False,
+        redis_enabled=False,
+        crawler_mode="inline",
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+        app_env="test",
+    )
+    async with running_client(settings, fetcher=fetcher) as (client, app):
+        ws = await create_workspace(client, f"PG race {uuid4().hex[:8]}")
+        ws_id = ws["id"]
+        try:
+            body = {
+                "url": url,
+                "max_depth": 0,
+                "max_pages": 1,
+                "max_pages_per_domain": 1,
+                "follow_external": False,
+                "request_delay_ms": 250,
+            }
+            responses = await asyncio.gather(
+                *(client.post(f"/api/workspaces/{ws_id}/crawl", json=body) for _ in range(6))
+            )
+            statuses = [response.status_code for response in responses]
+            assert statuses.count(201) == 1, statuses
+            assert statuses.count(409) == 5, statuses
+            winner = next(r for r in responses if r.status_code == 201).json()
+            session_factory = app.state.session_factory
+            async with session_factory() as session:
+                reservations = (
+                    await session.scalars(
+                        select(CrawlReservation).where(CrawlReservation.workspace_id == ws_id)
+                    )
+                ).all()
+                assert len(reservations) == 1 and reservations[0].job_id == winner["id"]
+            gate.set()
+            completed = await wait_for_job(client, winner["id"], lambda item: item["status"] == "completed")
+            assert completed["pages_fetched"] == 1
+            async with session_factory() as session:
+                assert await session.get(CrawlReservation, ws_id) is None
+
+            # Lease ownership and concurrent claim on real PostgreSQL row locks.
+            now = utcnow().replace(microsecond=0)
+            async with session_factory() as session:
+                expired = CrawlJob(
+                    workspace_id=ws_id,
+                    root_url="https://pg-race.test/expired",
+                    status="running",
+                    worker_id="pg-dead",
+                    lease_until=now - timedelta(seconds=30),
+                    max_depth=0,
+                    max_pages=1,
+                    max_pages_per_domain=1,
+                    follow_external=False,
+                    request_delay_ms=250,
+                )
+                live = CrawlJob(
+                    workspace_id=ws_id,
+                    root_url="https://pg-race.test/live",
+                    status="running",
+                    worker_id="pg-live",
+                    lease_until=now + timedelta(seconds=60),
+                    max_depth=0,
+                    max_pages=1,
+                    max_pages_per_domain=1,
+                    follow_external=False,
+                    request_delay_ms=250,
+                )
+                session.add_all([expired, live])
+                await session.flush()
+                for job_id, task_status in ((expired.id, "running"), (live.id, "running")):
+                    session.add(
+                        CrawlTask(
+                            job_id=job_id,
+                            url="https://pg-race.test/task",
+                            normalized_url="https://pg-race.test/task",
+                            url_hash=f"hash-{job_id}",
+                            domain="pg-race.test",
+                            status=task_status,
+                        )
+                    )
+                await session.commit()
+                expired_id, live_id = expired.id, live.id
+
+            recovered = await recover_expired_jobs(session_factory)
+            assert expired_id in recovered
+            async with session_factory() as session:
+                live_row = await session.get(CrawlJob, live_id)
+                assert live_row is not None and live_row.status == "running"
+                assert live_row.worker_id == "pg-live"
+                expired_row = await session.get(CrawlJob, expired_id)
+                assert expired_row is not None and expired_row.status == "queued"
+                assert expired_row.worker_id is None and expired_row.lease_until is None
+
+            async def claim(worker: str) -> bool:
+                async with session_factory() as session:
+                    claimed = await claim_job_lease(session, expired_id, worker, ttl_s=30)
+                    await session.commit()
+                    return claimed is not None
+
+            claim_results = await asyncio.gather(claim("pg-owner-a"), claim("pg-owner-b"))
+            assert claim_results.count(True) == 1, claim_results
+            async with session_factory() as session:
+                row = await session.get(CrawlJob, expired_id)
+                assert row is not None and row.status == "running"
+                assert row.worker_id in {"pg-owner-a", "pg-owner-b"}
+                assert await claim_job_lease(session, live_id, "pg-intruder", ttl_s=30) is None
+                await session.rollback()
+                assert await guard_owned_lease(session, expired_id, "pg-other", ttl_s=30) is None
+                await session.rollback()
+        finally:
+            await client.delete(f"/api/workspaces/{ws_id}")
+
+
+@pytest.mark.skipif(not REDIS_URL, reason="TEST_REDIS_URL is not configured")
+async def test_redis_queue_reliability_eviction_and_db_reconciliation(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'redis-reliability.db').as_posix()}",
+        redis_enabled=True,
+        redis_url=REDIS_URL,
+        crawler_mode="redis",
+        scheduler_enabled=False,
+        demo_auto_seed=False,
+        app_env="test",
+    )
+    bridge = RedisBridge(settings)
+    assert await bridge.connect() is True
+    client = bridge._client  # type: ignore[attr-defined]
+    assert client is not None
+
+    def _config_value(raw: Any, name: str, default: str) -> str:
+        if isinstance(raw, dict):
+            return str(raw.get(name, default))
+        if isinstance(raw, (list, tuple)):
+            for index in range(0, len(raw) - 1, 2):
+                if str(raw[index]) == name:
+                    return str(raw[index + 1])
+        return default
+
+    original_policy = "noeviction"
+    original_maxmemory = "0"
+    try:
+        await client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)
+        cfg_policy = await client.config_get("maxmemory-policy")
+        original_policy = _config_value(cfg_policy, "maxmemory-policy", "noeviction")
+        cfg_max = await client.config_get("maxmemory")
+        original_maxmemory = _config_value(cfg_max, "maxmemory", "0")
+
+        # Idempotent enqueue across queue and processing lists.
+        assert await bridge.enqueue_job("dup-job") is True
+        assert await bridge.enqueue_job("dup-job") is True
+        assert await bridge.queue_items() == ["dup-job"]
+        assert int(await client.ttl(CRAWL_QUEUE_KEY)) == -1
+        assert await bridge.dequeue_job(timeout=1) == "dup-job"
+        assert await bridge.processing_items() == ["dup-job"]
+        assert await bridge.enqueue_job("dup-job") is True
+        assert await bridge.queue_items() == []
+        assert await bridge.processing_items() == ["dup-job"]
+        assert int(await client.ttl(CRAWL_PROCESSING_KEY)) == -1
+        assert await bridge.ack_job("dup-job") is True
+        assert await bridge.processing_items() == []
+
+        # Protected keys are never writable as cache; cache keys always have TTL.
+        assert await bridge.cache_set_json(CRAWL_QUEUE_KEY, ["evil"], 30) is False
+        assert await bridge.cache_set_json("atlas:test:cache-ok", {"a": 1}, 5) is True
+        assert await bridge.cache_get_json("atlas:test:cache-ok") == {"a": 1}
+        assert 0 < int(await client.ttl("atlas:test:cache-ok")) <= 5
+        await client.delete("atlas:test:cache-ok")
+
+        # Real eviction under volatile-lru must evict only cache keys with TTL,
+        # never the persistent queue key.
+        assert await bridge.enqueue_job("queue-survivor") is True
+        await client.config_set("maxmemory-policy", "volatile-lru")
+        await client.config_set("maxmemory", "16mb")
+        stats_before = await client.info("stats")
+        evicted_before = int(stats_before.get("evicted_keys", 0))
+        for index in range(80):
+            try:
+                await client.set(f"atlas:test:evict:{index}", "x" * 400_000, ex=60)
+            except Exception:
+                continue
+        stats_after = await client.info("stats")
+        evicted_after = int(stats_after.get("evicted_keys", 0))
+        assert evicted_after > evicted_before
+        assert await bridge.queue_items() == ["queue-survivor"]
+        assert await bridge.queue_length() == 1
+        assert int(await client.ttl(CRAWL_QUEUE_KEY)) == -1
+        # Cleanup cache keys created by the eviction pressure loop.
+        evict_keys = [key async for key in client.scan_iter(match="atlas:test:evict:*")]
+        if evict_keys:
+            await client.delete(*evict_keys)
+        assert await bridge.ack_job("queue-survivor") is True
+        await client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)
+        # Restore config before the DB reconciliation assertions.
+        await client.config_set("maxmemory-policy", original_policy)
+        await client.config_set("maxmemory", original_maxmemory)
+
+        # DB queued jobs missing from Redis are reconciled idempotently; live
+        # leases are preserved; expired leases are recovered and requeued.
+        engine = create_engine(settings.database_url)
+        await init_database(engine)
+        factory = create_session_factory(engine)
+        try:
+            async with factory() as session:
+                workspace = Workspace(title="Redis reconciliation")
+                session.add(workspace)
+                await session.commit()
+                ws_id = workspace.id
+            now = utcnow().replace(microsecond=0)
+
+            async def seed(status: str, worker: str | None, lease: Any, task_status: str) -> str:
+                async with factory() as session:
+                    job = CrawlJob(
+                        workspace_id=ws_id,
+                        root_url=f"https://redis-recon.test/{uuid4().hex}",
+                        status=status,
+                        worker_id=worker,
+                        lease_until=lease,
+                        max_depth=0,
+                        max_pages=1,
+                        max_pages_per_domain=1,
+                        follow_external=False,
+                        request_delay_ms=0,
+                    )
+                    session.add(job)
+                    await session.flush()
+                    session.add(
+                        CrawlTask(
+                            job_id=job.id,
+                            url=job.root_url,
+                            normalized_url=job.root_url,
+                            url_hash=f"hash-{job.id}",
+                            domain="redis-recon.test",
+                            status=task_status,
+                        )
+                    )
+                    await session.commit()
+                    return job.id
+
+            queued_id = await seed("queued", None, None, "queued")
+            live_id = await seed("running", "redis-live", now + timedelta(seconds=60), "running")
+            expired_id = await seed("running", "redis-dead", now - timedelta(seconds=60), "running")
+            await client.rpush(CRAWL_PROCESSING_KEY, live_id)
+            await client.rpush(CRAWL_PROCESSING_KEY, expired_id)
+
+            stats = await recover_worker_queue_state(factory, bridge)
+            assert stats["recovered"] >= 1
+            queue_items = await bridge.queue_items()
+            processing_items = await bridge.processing_items()
+            assert processing_items == [live_id]
+            assert queued_id in queue_items and expired_id in queue_items
+            assert live_id not in queue_items
+            assert queue_items.count(queued_id) == 1
+            async with factory() as session:
+                queued_row = await session.get(CrawlJob, queued_id)
+                assert queued_row is not None and queued_row.enqueued_at is not None
+                live_row = await session.get(CrawlJob, live_id)
+                assert live_row is not None and live_row.status == "running"
+                assert live_row.worker_id == "redis-live"
+                expired_row = await session.get(CrawlJob, expired_id)
+                assert expired_row is not None and expired_row.status == "queued"
+                assert expired_row.worker_id is None and expired_row.lease_until is None
+
+            # Redis flush: DB is source of truth; all queued jobs are re-enqueued once.
+            await client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)
+            stats_again = await recover_worker_queue_state(factory, bridge)
+            assert stats_again["enqueued"] >= 2
+            refilled = await bridge.queue_items()
+            assert refilled.count(queued_id) == 1
+            assert refilled.count(expired_id) == 1
+            assert live_id not in refilled
+            stats_third = await recover_worker_queue_state(factory, bridge)
+            assert stats_third["enqueued"] == 0
+            assert await bridge.queue_items() == refilled
+        finally:
+            await client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)
+            await engine.dispose()
+    finally:
+        await client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)
+        evict_keys = [key async for key in client.scan_iter(match="atlas:test:evict:*")]
+        if evict_keys:
+            await client.delete(*evict_keys)
+        await client.config_set("maxmemory-policy", original_policy)
+        await client.config_set("maxmemory", original_maxmemory)
+        await bridge.close()

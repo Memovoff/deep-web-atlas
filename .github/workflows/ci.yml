@@ -70,7 +70,7 @@ jobs:
       - name: Lint (ruff)
         run: |
           python -m ruff check app tests scripts
-          python -m ruff format --check app tests scripts alembic/versions/0003_reliability_history_review.py
+          python -m ruff format --check app tests scripts alembic/versions/0003_reliability_history_review.py alembic/versions/0004_reliability_hardening.py
 
       - name: Security static analysis (bandit)
         run: python -m bandit -q -r app
@@ -78,8 +78,11 @@ jobs:
       - name: Dependency audit (pip-audit)
         run: python -m pip_audit --progress-spinner off
 
-      - name: Migrations on PostgreSQL (upgrade → check → downgrade 0002 → upgrade)
+      - name: Migrations on PostgreSQL (upgrade → check → downgrade 0003/0002 → upgrade)
         run: |
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m alembic downgrade 0003
           python -m alembic upgrade head
           python -m alembic check
           python -m alembic downgrade 0002
@@ -243,6 +246,38 @@ jobs:
           print('PostgreSQL/Redis/worker health OK')
           PY
           docker compose exec -T redis redis-cli ping
+
+      - name: Redis eviction policy, AOF persistence and restart recovery
+        run: |
+          policy="$(docker compose exec -T redis redis-cli CONFIG GET maxmemory-policy | tail -n 1 | tr -d '\r')"
+          test "$policy" = "volatile-lru"
+          appendonly="$(docker compose exec -T redis redis-cli CONFIG GET appendonly | tail -n 1 | tr -d '\r')"
+          test "$appendonly" = "yes"
+          docker compose stop worker
+          docker compose exec -T redis redis-cli RPUSH atlas:crawl:queue restart-persistence-marker
+          docker compose restart redis
+          for i in $(seq 1 30); do
+            if docker compose exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; then break; fi
+            sleep 1
+          done
+          persisted="$(docker compose exec -T redis redis-cli LRANGE atlas:crawl:queue 0 -1 | tr -d '\r')"
+          echo "Queue after Redis restart: $persisted"
+          printf '%s\n' "$persisted" | grep -qx 'restart-persistence-marker'
+          docker compose exec -T redis redis-cli LREM atlas:crawl:queue 1 restart-persistence-marker
+          docker compose start worker
+          for i in $(seq 1 30); do
+            body="$(curl -fsS http://127.0.0.1:8000/api/health || true)"
+            if printf '%s' "$body" | python -c "import json, sys; raise SystemExit(0 if json.load(sys.stdin).get('status') == 'healthy' else 1)" 2>/dev/null; then
+              if docker compose ps --status running --services | grep -qx worker; then
+                echo "Stack healthy after Redis restart"
+                exit 0
+              fi
+            fi
+            sleep 2
+          done
+          docker compose ps
+          docker compose logs --tail=120
+          exit 1
 
       - name: Stop stack
         if: always()
