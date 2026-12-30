@@ -344,7 +344,10 @@ async function main() {
     chromePath,
     [
       '--headless=new',
-      '--disable-gpu',
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+      '--ignore-gpu-blocklist',
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--no-first-run',
