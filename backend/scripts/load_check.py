@@ -289,7 +289,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=20261230)
     parser.add_argument("--max-p95-ms", type=float, default=2000.0)
     parser.add_argument("--no-write", action="store_true")
-    parser.add_argument("--json-out", default=None)
+    parser.add_argument(
+        "--out", "--json-out", dest="json_out", default=None, help="Write JSON report to a file"
+    )
     args = parser.parse_args(argv)
     if args.requests < 1:
         parser.error("--requests must be >= 1")
