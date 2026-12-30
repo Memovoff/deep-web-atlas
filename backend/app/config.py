@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DEEP WEB ATLAS"
-    app_version: str = "0.2.0"
+    app_version: str = "0.2.1"
     app_env: str = "development"
     log_level: str = "INFO"
 
@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     scheduler_max_interval_minutes: int = 43200
     worker_heartbeat_timeout_s: float = 30.0
     worker_heartbeat_interval_s: float = 5.0
+    worker_lease_ttl_s: float = 30.0
+    queue_reconcile_interval_s: float = 5.0
 
     # Redis: crawl queue for the standalone worker and short-lived cache.
     # CRAWLER_MODE=redis is used in Docker Compose (API enqueues, worker consumes).

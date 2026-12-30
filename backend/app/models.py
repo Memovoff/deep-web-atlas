@@ -279,7 +279,11 @@ class Edge(Base):
 
 class CrawlJob(Base):
     __tablename__ = "crawl_jobs"
-    __table_args__ = (Index("ix_crawl_jobs_workspace_id", "workspace_id"),)
+    __table_args__ = (
+        Index("ix_crawl_jobs_workspace_id", "workspace_id"),
+        Index("ix_crawl_jobs_status_lease", "status", "lease_until"),
+        Index("ix_crawl_jobs_worker_id", "worker_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     workspace_id: Mapped[str] = mapped_column(
@@ -301,10 +305,29 @@ class CrawlJob(Base):
     nodes_discovered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error: Mapped[str | None] = mapped_column(Text)
     config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # 0.2.1 reliability: queue dispatch state and worker lease ownership.
+    enqueued_at: Mapped[datetime | None] = mapped_column(DateTime)
+    queue_error: Mapped[str | None] = mapped_column(String(500))
+    worker_id: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class CrawlReservation(Base):
+    """Workspace-scoped active crawl reservation (one row per active crawl)."""
+
+    __tablename__ = "crawl_reservations"
+
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    job_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("crawl_jobs.id", ondelete="CASCADE"), unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
 class CrawlTask(Base):
