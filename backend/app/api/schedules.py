@@ -11,10 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import Settings
 from ..models import CrawlJob, CrawlSchedule, utcnow
 from ..schemas import ScheduleUpsert
-from ..services.crawler import create_crawl_job, serialize_job
+from ..services.crawler import serialize_job
 from ..services.graph import iso_utc
+from ..services.reservations import CrawlConflictError, create_reserved_crawl_job
 from ..services.scheduler import (
-    ACTIVE_JOB_STATUSES,
     ScheduleValidationError,
     next_run_at,
     validate_timezone,
@@ -211,19 +211,6 @@ async def run_schedule_now(
     schedule = await _get_schedule(session, workspace_id)
     if schedule is None:
         raise HTTPException(status_code=422, detail="Сначала сохраните расписание")
-    active_job = await session.scalar(
-        select(CrawlJob.id)
-        .where(
-            CrawlJob.workspace_id == workspace.id,
-            CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
-        )
-        .limit(1)
-    )
-    if active_job:
-        raise HTTPException(
-            status_code=409,
-            detail="В этом исследовании уже есть активный или приостановленный обход.",
-        )
     try:
         normalized = await manager.validate_target(schedule.root_url)
     except InvalidURL as exc:
@@ -237,27 +224,39 @@ async def run_schedule_now(
             ) from exc
         raise
     now = utcnow()
-    job, _task = await create_crawl_job(
-        session,
-        settings,
-        workspace,
-        url=normalized,
-        max_depth=schedule.max_depth,
-        max_pages=schedule.max_pages,
-        max_pages_per_domain=min(schedule.max_pages_per_domain, schedule.max_pages),
-        follow_external=schedule.follow_external,
-        request_delay_ms=schedule.request_delay_ms,
-    )
-    job.config = {**(job.config or {}), "trigger": "schedule_manual", "schedule_id": schedule.id}
-    schedule.last_run_at = now
-    schedule.last_job_id = job.id
-    schedule.last_error = None
-    schedule.updated_at = now
-    workspace.seed_url = normalized
-    workspace.updated_at = now
-    await session.commit()
+    schedule_id = schedule.id
+    max_depth = schedule.max_depth
+    max_pages = schedule.max_pages
+    max_pages_per_domain = min(schedule.max_pages_per_domain, schedule.max_pages)
+    follow_external = schedule.follow_external
+    request_delay_ms = schedule.request_delay_ms
+
+    async def _mark_manual_run(tx_session: AsyncSession, new_job: CrawlJob, _task: Any) -> None:
+        latest_schedule = await tx_session.get(CrawlSchedule, schedule_id)
+        if latest_schedule is not None:
+            latest_schedule.last_run_at = now
+            latest_schedule.last_job_id = new_job.id
+            latest_schedule.last_error = None
+            latest_schedule.updated_at = now
+
+    try:
+        job, _task = await create_reserved_crawl_job(
+            session,
+            settings,
+            workspace.id,
+            url=normalized,
+            max_depth=max_depth,
+            max_pages=max_pages,
+            max_pages_per_domain=max_pages_per_domain,
+            follow_external=follow_external,
+            request_delay_ms=request_delay_ms,
+            config={"trigger": "schedule_manual", "schedule_id": schedule_id},
+            mutate=_mark_manual_run,
+        )
+    except CrawlConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from exc
     queue = await manager.dispatch(job.id)
-    job = await session.get(CrawlJob, job.id)
+    job = await session.get(CrawlJob, job.id, populate_existing=True)
     payload = serialize_job(job) if job is not None else {}
     payload["queue"] = queue
     return payload

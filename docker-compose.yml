@@ -26,7 +26,9 @@ services:
 
   redis:
     image: redis:8-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    # volatile-lru only evicts keys with a TTL; queue/processing keys have no TTL
+    # and cache writes always use SETEX, so crawl queue entries are never evicted.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - redisdata:/data
     healthcheck:

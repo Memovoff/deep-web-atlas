@@ -16,10 +16,11 @@ import asyncio
 import inspect
 import logging
 import time
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,10 +34,11 @@ from ..enums import (
     VerificationStatus,
     WorkspaceNodeRole,
 )
-from ..logging_setup import log_event
+from ..logging_setup import log_event, redact_text
 from ..models import (
     CrawlEvent,
     CrawlJob,
+    CrawlReservation,
     CrawlTask,
     Node,
     Page,
@@ -53,6 +55,17 @@ from .graph import (
     ensure_workspace_node,
     link_page_to_domain,
     safe_site,
+)
+from .job_state import (
+    TERMINAL_JOB_STATUSES,
+    apply_job_status,
+)
+from .leases import (
+    claim_job_lease,
+    guard_owned_lease,
+    make_worker_id,
+    release_owned_jobs,
+    renew_worker_leases,
 )
 from .metrics import metrics
 from .network import FetchError, FetchResult, SafeFetcher
@@ -97,6 +110,7 @@ class _JobControl:
     resume_event: asyncio.Event
     cancelled: bool = False
     task: asyncio.Task[None] | None = None
+    lease_lost: bool = False
 
 
 def add_event(
@@ -140,6 +154,8 @@ def serialize_job(job: CrawlJob) -> dict[str, Any]:
         "error": job.error,
         "config": job.config or {},
         "rerun_of": (job.config or {}).get("rerun_of"),
+        "enqueued_at": _iso(job.enqueued_at),
+        "queue_error": job.queue_error,
         "created_at": _iso(job.created_at),
         "started_at": _iso(job.started_at),
         "finished_at": _iso(job.finished_at),
@@ -169,32 +185,17 @@ async def recover_interrupted_jobs(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     statuses: tuple[str, ...] = ("queued", "running"),
-    message: str = "Сервер был перезапущен: обход приостановлен, его можно продолжить вручную.",
+    message: str = "Lease воркера истёк: обход возвращён в очередь для повторного выполнения.",
 ) -> int:
-    """On startup: jobs interrupted without a live worker become paused for manual resume.
+    """Legacy compatibility wrapper: recover only running jobs with expired leases.
 
-    In Redis queue mode the worker calls this with `statuses=("running",)` so queued
-    jobs still present in the Redis list are not touched and start normally.
+    Live workers keep their ownership; queued jobs are handled by queue
+    reconciliation instead of being paused on every startup.
     """
-    async with session_factory() as session:
-        jobs = (await session.scalars(select(CrawlJob).where(CrawlJob.status.in_(list(statuses))))).all()
-        for job in jobs:
-            job.status = JobStatus.PAUSED.value
-            job.updated_at = utcnow()
-            await session.execute(
-                update(CrawlTask)
-                .where(CrawlTask.job_id == job.id, CrawlTask.status == TaskStatus.RUNNING.value)
-                .values(status=TaskStatus.QUEUED.value)
-            )
-            add_event(
-                session,
-                job.id,
-                "server_restart",
-                message,
-                level="warning",
-            )
-        await session.commit()
-        return len(jobs)
+    from .leases import recover_expired_jobs
+
+    del statuses  # only expired running leases are recoverable
+    return len(await recover_expired_jobs(session_factory, message=message))
 
 
 class CrawlManager:
@@ -205,16 +206,21 @@ class CrawlManager:
         *,
         fetcher: SafeFetcher | None = None,
         redis_bridge: Any | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self.settings = settings
         self.session_factory = session_factory
         self.fetcher = fetcher or SafeFetcher(settings)
         self.robots = RobotsCache(self.fetcher, settings)
         self.redis_bridge = redis_bridge
+        self.worker_id = (worker_id or make_worker_id("crawler"))[:64]
+        self.lease_ttl_s = max(0.2, float(settings.worker_lease_ttl_s))
         self._controls: dict[str, _JobControl] = {}
         self._semaphore = asyncio.Semaphore(max(1, settings.crawler_global_concurrency))
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._last_request: dict[str, float] = {}
+        self._lease_task: asyncio.Task[None] | None = None
+        self._lease_stop: asyncio.Event | None = None
 
     # ------------------------------------------------------------------ control
     def _uses_redis_queue(self) -> bool:
@@ -239,15 +245,41 @@ class CrawlManager:
         except Exception:
             return
 
+    async def _record_dispatch_state(self, job_id: str, *, enqueued: bool, error: str | None = None) -> None:
+        if self.session_factory is None:
+            return
+        try:
+            async with self.session_factory() as session:
+                now = utcnow()
+                values: dict[str, Any] = {"updated_at": now}
+                if enqueued:
+                    values["enqueued_at"] = now
+                    values["queue_error"] = None
+                else:
+                    values["queue_error"] = (redact_text(error or "redis_enqueue_failed"))[:500]
+                await session.execute(update(CrawlJob).where(CrawlJob.id == job_id).values(**values))
+                await session.commit()
+        except Exception:
+            logger.warning("Could not record queue dispatch state for job %s", job_id)
+
     async def dispatch(self, job_id: str) -> str:
         """Queue a new job: Redis for the standalone worker, else inline background task."""
         await self._reconnect_redis_if_needed()
         if self._uses_redis_queue():
+            error: str | None = None
             try:
                 if await self.redis_bridge.enqueue_job(job_id):
+                    await self._record_dispatch_state(job_id, enqueued=True)
                     return "redis"
-            except Exception:
-                logger.exception("Redis enqueue failed; falling back to inline worker")
+                error = getattr(self.redis_bridge, "last_error", None) or "redis_enqueue_failed"
+            except Exception as exc:
+                error = redact_text(exc)
+                logger.warning(
+                    "Redis enqueue failed for job %s: %s; falling back to inline worker",
+                    job_id,
+                    error,
+                )
+            await self._record_dispatch_state(job_id, enqueued=False, error=error)
         self.start(job_id)
         return "inline"
 
@@ -259,11 +291,20 @@ class CrawlManager:
             return "inline"
         await self._reconnect_redis_if_needed()
         if self._uses_redis_queue():
+            error: str | None = None
             try:
                 if await self.redis_bridge.enqueue_job(job_id):
+                    await self._record_dispatch_state(job_id, enqueued=True)
                     return "redis"
-            except Exception:
-                logger.exception("Redis resume enqueue failed; falling back to inline worker")
+                error = getattr(self.redis_bridge, "last_error", None) or "redis_enqueue_failed"
+            except Exception as exc:
+                error = redact_text(exc)
+                logger.warning(
+                    "Redis resume enqueue failed for job %s: %s; falling back to inline worker",
+                    job_id,
+                    error,
+                )
+            await self._record_dispatch_state(job_id, enqueued=False, error=error)
         self.start(job_id)
         return "inline"
 
@@ -273,12 +314,83 @@ class CrawlManager:
         if control is not None:
             if not control.cancelled:
                 control.resume_event.set()
-            return
+                return
+            # A cancelled/stale control may still be unwinding its in-flight
+            # fetch; replace the mapping so the redelivered job starts fresh.
+            self._controls.pop(job_id, None)
         self.start(job_id)
+
+    def _ensure_lease_task(self) -> None:
+        if self._lease_task is not None and not self._lease_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._lease_stop = asyncio.Event()
+        self._lease_task = asyncio.create_task(self._lease_renewal_loop(), name=f"lease-{self.worker_id}")
+
+    def _lease_renew_interval(self) -> float:
+        return max(
+            0.1,
+            min(float(self.settings.worker_heartbeat_interval_s), self.lease_ttl_s / 3.0),
+        )
+
+    async def _lease_renewal_loop(self) -> None:
+        stop = self._lease_stop
+        if stop is None:
+            return
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self._lease_renew_interval())
+                break
+            except TimeoutError:
+                pass
+            if stop.is_set():
+                break
+            try:
+                await self.renew_leases()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Lease renewal failed for worker %s", self.worker_id)
+
+    async def renew_leases(self) -> tuple[list[str], list[str]]:
+        """Renew leases for owned running jobs; mark controls whose lease was lost."""
+        if self.session_factory is None:
+            return [], []
+        active = {
+            job_id
+            for job_id, control in self._controls.items()
+            if not control.cancelled and control.task is not None and not control.task.done()
+        }
+        renewed, lost = await renew_worker_leases(
+            self.session_factory,
+            self.worker_id,
+            ttl_s=self.lease_ttl_s,
+            active_job_ids=active,
+        )
+        for job_id in lost:
+            control = self._controls.get(job_id)
+            if control is not None and not control.cancelled:
+                control.lease_lost = True
+                control.cancelled = True
+                control.resume_event.set()
+                log_event(
+                    logger,
+                    "worker_lease_lost",
+                    level=logging.WARNING,
+                    service="crawler",
+                    crawl_job_id=job_id,
+                    result="lost",
+                    error_code="lease_not_owned",
+                )
+        return renewed, lost
 
     def start(self, job_id: str) -> None:
         if job_id in self._controls:
             return
+        self._ensure_lease_task()
         control = _JobControl(job_id=job_id, resume_event=asyncio.Event())
         control.resume_event.set()
         control.task = asyncio.create_task(self._run_job(job_id, control), name=f"crawl-{job_id}")
@@ -313,7 +425,70 @@ class CrawlManager:
     def active_job_ids(self) -> set[str]:
         return set(self._controls)
 
-    async def shutdown(self) -> None:
+    def running_job_ids(self) -> set[str]:
+        """Controls actively allowed to run (excludes paused and cancelled)."""
+        return {
+            job_id
+            for job_id, control in self._controls.items()
+            if not control.cancelled
+            and control.resume_event.is_set()
+            and control.task is not None
+            and not control.task.done()
+        }
+
+    async def sync_paused_controls(self) -> None:
+        """Wake locally paused controls whose DB job was resumed/cancelled."""
+        if self.session_factory is None:
+            return
+        paused_ids = [
+            job_id
+            for job_id, control in self._controls.items()
+            if not control.cancelled
+            and not control.resume_event.is_set()
+            and control.task is not None
+            and not control.task.done()
+        ]
+        if not paused_ids:
+            return
+        moment = utcnow().replace(microsecond=0)
+        async with self.session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        CrawlJob.id,
+                        CrawlJob.status,
+                        CrawlJob.worker_id,
+                        CrawlJob.lease_until,
+                    ).where(CrawlJob.id.in_(paused_ids))
+                )
+            ).all()
+        for row in rows:
+            control = self._controls.get(row.id)
+            if control is None or control.cancelled or control.resume_event.is_set():
+                continue
+            if row.status in TERMINAL_JOB_STATUSES:
+                control.cancelled = True
+                control.resume_event.set()
+                continue
+            if row.status not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
+                continue
+            claimable = (
+                row.worker_id is None
+                or row.worker_id == self.worker_id
+                or row.lease_until is None
+                or row.lease_until < moment
+            )
+            if claimable:
+                control.resume_event.set()
+
+    async def shutdown(self, *, release_jobs: bool = False) -> None:
+        if self._lease_stop is not None:
+            self._lease_stop.set()
+        if self._lease_task is not None:
+            self._lease_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._lease_task
+            self._lease_task = None
         controls = list(self._controls.values())
         tasks: list[asyncio.Task[None]] = []
         for control in controls:
@@ -322,11 +497,17 @@ class CrawlManager:
             if control.task is not None:
                 tasks.append(control.task)
         if tasks:
-            done, pending = await asyncio.wait(tasks, timeout=3.0)
+            _done, pending = await asyncio.wait(tasks, timeout=3.0)
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+        self._controls.clear()
+        if release_jobs and self.session_factory is not None:
+            try:
+                await release_owned_jobs(self.session_factory, self.worker_id)
+            except Exception:
+                logger.warning("Could not release jobs owned by worker %s", self.worker_id)
         await self.fetcher.aclose()
 
     @property
@@ -350,7 +531,11 @@ class CrawlManager:
         try:
             if control.cancelled:
                 return
-            await self._prepare_worker(job_id)
+            prepared = await self._prepare_worker(job_id)
+            if prepared == "paused":
+                control.resume_event.clear()
+            elif prepared != "claimed":
+                return
             while True:
                 if control.cancelled:
                     return
@@ -373,7 +558,9 @@ class CrawlManager:
                     outcome = await self._fetch_page(snapshot, control)  # type: ignore[arg-type]
                 if control.cancelled:
                     return
-                await self._apply_outcome(job_id, snapshot.task_id, outcome)  # type: ignore[union-attr]
+                applied = await self._apply_outcome(job_id, snapshot.task_id, outcome)  # type: ignore[union-attr]
+                if not applied:
+                    return
         except asyncio.CancelledError:
             raise
         except Exception:  # pragma: no cover - defensive path
@@ -384,58 +571,89 @@ class CrawlManager:
             if current is control:
                 self._controls.pop(job_id, None)
 
-    async def _prepare_worker(self, job_id: str) -> None:
+    async def _prepare_worker(self, job_id: str) -> str:
+        """Claim job ownership with a lease. Returns claimed/paused/terminal/busy."""
         async with self.session_factory() as session:
-            job = await session.get(CrawlJob, job_id)
-            if job is None or job.status in {
-                JobStatus.CANCELLED.value,
-                JobStatus.COMPLETED.value,
-                JobStatus.FAILED.value,
-            }:
-                return
+            snapshot = await session.get(CrawlJob, job_id)
+            if snapshot is None or snapshot.status in TERMINAL_JOB_STATUSES:
+                return "terminal"
+            if snapshot.status == JobStatus.PAUSED.value:
+                return "paused"
+            was_queued = snapshot.status == JobStatus.QUEUED.value
+            previous_owner = snapshot.worker_id
+            claimed = await claim_job_lease(session, job_id, self.worker_id, ttl_s=self.lease_ttl_s)
+            if claimed is None:
+                await session.rollback()
+                latest = await session.get(CrawlJob, job_id)
+                if latest is None or latest.status in TERMINAL_JOB_STATUSES:
+                    return "terminal"
+                if latest.status == JobStatus.PAUSED.value:
+                    return "paused"
+                return "busy"
+            # A new owner (or restart after crash) requeues a task that was RUNNING
+            # when the previous lease was lost; committed outcomes are untouched.
             await session.execute(
                 update(CrawlTask)
                 .where(CrawlTask.job_id == job_id, CrawlTask.status == TaskStatus.RUNNING.value)
-                .values(status=TaskStatus.QUEUED.value)
+                .values(status=TaskStatus.QUEUED.value, error=None, processed_at=None)
             )
-            if job.status == JobStatus.QUEUED.value:
-                job.status = JobStatus.RUNNING.value
-                job.started_at = job.started_at or utcnow()
-                job.updated_at = utcnow()
-                add_event(session, job.id, "job_started", f"Обход запущен: {job.root_url}")
+            if was_queued:
+                add_event(session, job_id, "job_started", f"Обход запущен: {claimed.root_url}")
+            elif previous_owner and previous_owner != self.worker_id:
+                add_event(
+                    session,
+                    job_id,
+                    "job_lease_recovered",
+                    "Обход перехвачен новым воркером после истечения lease предыдущего.",
+                    level="warning",
+                )
             await session.commit()
+            return "claimed"
 
     async def _claim_next(self, job_id: str) -> TaskSnapshot | object | None:
         async with self.session_factory() as session:
-            job = await session.get(CrawlJob, job_id)
-            if job is None or job.status in {
-                JobStatus.CANCELLED.value,
-                JobStatus.COMPLETED.value,
-                JobStatus.FAILED.value,
-            }:
+            # The conditional UPDATE is the first statement in the transaction:
+            # it renews our lease or (for resume/recovery) claims an unowned/expired
+            # job, while failing atomically if another worker owns a live lease.
+            job = await claim_job_lease(session, job_id, self.worker_id, ttl_s=self.lease_ttl_s)
+            if job is None:
+                await session.rollback()
+                latest = await session.get(CrawlJob, job_id)
+                if latest is not None and latest.status == JobStatus.PAUSED.value:
+                    return _PAUSED
                 return None
-            if job.status == JobStatus.PAUSED.value:
-                return _PAUSED
-            if job.status == JobStatus.QUEUED.value:
-                job.status = JobStatus.RUNNING.value
-                job.started_at = job.started_at or utcnow()
-                job.updated_at = utcnow()
             processed = job.pages_fetched + job.pages_failed + job.pages_skipped
             if processed >= job.max_pages:
                 await self._complete_job(session, job)
                 await session.commit()
                 return None
-            task = await session.scalar(
-                select(CrawlTask)
-                .where(CrawlTask.job_id == job_id, CrawlTask.status == TaskStatus.QUEUED.value)
-                .order_by(CrawlTask.depth.asc(), CrawlTask.discovered_at.asc(), CrawlTask.id.asc())
-                .limit(1)
-            )
+            task: CrawlTask | None = None
+            for _ in range(3):
+                candidate = await session.scalar(
+                    select(CrawlTask)
+                    .where(CrawlTask.job_id == job_id, CrawlTask.status == TaskStatus.QUEUED.value)
+                    .order_by(CrawlTask.depth.asc(), CrawlTask.discovered_at.asc(), CrawlTask.id.asc())
+                    .limit(1)
+                )
+                if candidate is None:
+                    task = None
+                    break
+                result = await session.execute(
+                    update(CrawlTask)
+                    .where(
+                        CrawlTask.id == candidate.id,
+                        CrawlTask.status == TaskStatus.QUEUED.value,
+                    )
+                    .values(status=TaskStatus.RUNNING.value)
+                    .execution_options(synchronize_session=False)
+                )
+                if int(result.rowcount or 0) == 1:
+                    task = await session.get(CrawlTask, candidate.id)
+                    break
             if task is None:
                 await self._complete_job(session, job)
                 await session.commit()
                 return None
-            task.status = TaskStatus.RUNNING.value
             # Conditional validators come only from the same workspace/page.
             page_hint = await session.scalar(
                 select(Page)
@@ -470,31 +688,31 @@ class CrawlManager:
             )
 
     async def _complete_job(self, session: AsyncSession, job: CrawlJob) -> None:
-        was_completed = job.status == JobStatus.COMPLETED.value
-        job.status = JobStatus.COMPLETED.value
+        if job.status == JobStatus.COMPLETED.value:
+            await session.execute(delete(CrawlReservation).where(CrawlReservation.job_id == job.id))
+            return
         finished = utcnow()
-        job.finished_at = finished
-        job.updated_at = finished
-        if not was_completed:
-            metrics.inc("crawls_finished_total")
-            if job.started_at is not None:
-                metrics.inc(
-                    "crawl_duration_ms_total",
-                    max(0.0, (finished - job.started_at).total_seconds() * 1000.0),
-                )
-            log_event(
-                logger,
-                "crawl_job_completed",
-                service="crawler",
-                crawl_job_id=job.id,
-                workspace_id=job.workspace_id,
-                result="completed",
-                pages_fetched=job.pages_fetched,
-                pages_failed=job.pages_failed,
-                pages_skipped=job.pages_skipped,
-                pages_changed=job.pages_changed,
-                pages_not_modified=job.pages_not_modified,
+        apply_job_status(job, JobStatus.COMPLETED.value, now=finished)
+        metrics.inc("crawls_finished_total")
+        if job.started_at is not None:
+            metrics.inc(
+                "crawl_duration_ms_total",
+                max(0.0, (finished - job.started_at).total_seconds() * 1000.0),
             )
+        log_event(
+            logger,
+            "crawl_job_completed",
+            service="crawler",
+            crawl_job_id=job.id,
+            workspace_id=job.workspace_id,
+            result="completed",
+            pages_fetched=job.pages_fetched,
+            pages_failed=job.pages_failed,
+            pages_skipped=job.pages_skipped,
+            pages_changed=job.pages_changed,
+            pages_not_modified=job.pages_not_modified,
+        )
+        await session.execute(delete(CrawlReservation).where(CrawlReservation.job_id == job.id))
         processed = job.pages_fetched + job.pages_failed + job.pages_skipped
         reason = "budget_exhausted" if processed >= job.max_pages else "queue_empty"
         # Only queued tasks are unprocessed at completion: the task that triggered
@@ -527,21 +745,32 @@ class CrawlManager:
     async def _mark_failed(self, job_id: str) -> None:
         try:
             async with self.session_factory() as session:
-                job = await session.get(CrawlJob, job_id)
-                if job is None or job.status in {JobStatus.CANCELLED.value, JobStatus.COMPLETED.value}:
+                job = await guard_owned_lease(
+                    session,
+                    job_id,
+                    self.worker_id,
+                    ttl_s=self.lease_ttl_s,
+                    allow_paused=True,
+                )
+                if job is None:
+                    await session.rollback()
                     return
-                job.status = JobStatus.FAILED.value
-                job.error = "Внутренняя ошибка обхода"
-                job.finished_at = utcnow()
-                job.updated_at = utcnow()
+                now = utcnow()
+                apply_job_status(
+                    job,
+                    JobStatus.FAILED.value,
+                    now=now,
+                    error="Внутренняя ошибка обхода",
+                )
                 await session.execute(
                     update(CrawlTask)
                     .where(
                         CrawlTask.job_id == job_id,
                         CrawlTask.status.in_([TaskStatus.QUEUED.value, TaskStatus.RUNNING.value]),
                     )
-                    .values(status=TaskStatus.SKIPPED.value, error="job_failed", processed_at=utcnow())
+                    .values(status=TaskStatus.SKIPPED.value, error="job_failed", processed_at=now)
                 )
+                await session.execute(delete(CrawlReservation).where(CrawlReservation.job_id == job.id))
                 add_event(
                     session, job_id, "job_failed", "Обход остановлен из-за внутренней ошибки.", level="error"
                 )
@@ -990,11 +1219,23 @@ class CrawlManager:
             )
         return availability, freshness
 
-    async def _apply_outcome(self, job_id: str, task_id: str, outcome: FetchOutcome) -> None:
+    async def _apply_outcome(self, job_id: str, task_id: str, outcome: FetchOutcome) -> bool:
+        """Persist a fetched outcome only while this worker still owns the lease."""
         try:
             async with self.session_factory() as session:
-                await self._apply_outcome_in_session(session, job_id, task_id, outcome)
+                job = await guard_owned_lease(
+                    session,
+                    job_id,
+                    self.worker_id,
+                    ttl_s=self.lease_ttl_s,
+                    allow_paused=True,
+                )
+                if job is None:
+                    await session.rollback()
+                    return False
+                await self._apply_outcome_in_session(session, job_id, task_id, outcome, job=job)
                 await session.commit()
+                return True
         except Exception as exc:
             log_event(
                 logger,
@@ -1007,17 +1248,21 @@ class CrawlManager:
                 error_code=type(exc).__name__,
             )
             async with self.session_factory() as session:
-                job = await session.get(CrawlJob, job_id)
+                job = await guard_owned_lease(
+                    session,
+                    job_id,
+                    self.worker_id,
+                    ttl_s=self.lease_ttl_s,
+                    allow_paused=True,
+                )
+                if job is None:
+                    await session.rollback()
+                    return False
                 task = await session.get(CrawlTask, task_id)
-                if (
-                    job is not None
-                    and task is not None
-                    and job.status
-                    in {
-                        JobStatus.RUNNING.value,
-                        JobStatus.QUEUED.value,
-                    }
-                ):
+                if task is not None and job.status in {
+                    JobStatus.RUNNING.value,
+                    JobStatus.PAUSED.value,
+                }:
                     task.status = TaskStatus.ERROR.value
                     task.error = "persist_error"
                     task.processed_at = utcnow()
@@ -1033,6 +1278,9 @@ class CrawlManager:
                     )
                     metrics.inc("persist_errors_total")
                     await session.commit()
+                    return True
+                await session.rollback()
+            return False
 
     async def _apply_outcome_in_session(
         self,
@@ -1040,8 +1288,11 @@ class CrawlManager:
         job_id: str,
         task_id: str,
         outcome: FetchOutcome,
+        *,
+        job: CrawlJob | None = None,
     ) -> None:
-        job = await session.get(CrawlJob, job_id)
+        if job is None:
+            job = await session.get(CrawlJob, job_id)
         task = await session.get(CrawlTask, task_id)
         if job is None or task is None:
             return

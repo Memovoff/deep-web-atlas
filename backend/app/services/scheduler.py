@@ -17,19 +17,18 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import Settings
-from ..enums import JobStatus
-from ..logging_setup import log_event
+from ..logging_setup import log_event, redact_text
 from ..models import CrawlJob, CrawlSchedule, Workspace, utcnow
 from .crawler import CrawlManager, create_crawl_job
+from .job_state import ACTIVE_JOB_STATUSES
 from .metrics import metrics
+from .reservations import (
+    CrawlConflictError,
+    cleanup_stale_reservations,
+    reserve_crawl_slot,
+)
 
 logger = logging.getLogger("atlas.scheduler")
-
-ACTIVE_JOB_STATUSES = {
-    JobStatus.QUEUED.value,
-    JobStatus.RUNNING.value,
-    JobStatus.PAUSED.value,
-}
 
 
 class ScheduleValidationError(ValueError):
@@ -58,6 +57,7 @@ async def run_due_schedules(
 ) -> list[str]:
     """Claim and dispatch due schedules. Returns ids of newly created jobs."""
     moment = (now or utcnow()).replace(tzinfo=None, microsecond=0)
+    await cleanup_stale_reservations(session_factory)
     async with session_factory() as session:
         due_ids = list(
             (
@@ -112,7 +112,7 @@ async def run_due_schedules(
                     )
                     .values(
                         next_run_at=next_run_at(moment, interval_minutes),
-                        last_error=f"Цель расписания отклонена проверкой: {exc}"[:1000],
+                        last_error=redact_text(f"Цель расписания отклонена проверкой: {exc}")[:1000],
                         updated_at=moment,
                     )
                 )
@@ -157,19 +157,10 @@ async def run_due_schedules(
             if schedule is None or workspace is None or workspace.is_demo:
                 await session.rollback()
                 continue
-            # Re-check active jobs inside the write transaction.
-            active_job = await session.scalar(
-                select(CrawlJob.id)
-                .where(
-                    CrawlJob.workspace_id == workspace_id,
-                    CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
-                )
-                .limit(1)
-            )
-            if active_job:
-                await session.rollback()
-                continue
             try:
+                # Shared reservation mechanism with the manual API: unique per
+                # workspace and checked against any legacy active CrawlJob.
+                reservation = await reserve_crawl_slot(session, workspace_id, now=moment)
                 job, _task = await create_crawl_job(
                     session,
                     settings,
@@ -181,6 +172,12 @@ async def run_due_schedules(
                     follow_external=schedule.follow_external,
                     request_delay_ms=schedule.request_delay_ms,
                 )
+                reservation.job_id = job.id
+            except CrawlConflictError:
+                # Another manual/API crawl owns the workspace; undo the schedule
+                # claim so this run stays due and is skipped while the job is active.
+                await session.rollback()
+                continue
             except Exception as exc:
                 await session.rollback()
                 async with session_factory() as error_session:
@@ -189,7 +186,7 @@ async def run_due_schedules(
                         .where(CrawlSchedule.id == schedule_id)
                         .values(
                             next_run_at=next_moment,
-                            last_error=f"Не удалось создать обход: {exc}"[:1000],
+                            last_error=redact_text(f"Не удалось создать обход: {exc}")[:1000],
                             updated_at=moment,
                         )
                     )

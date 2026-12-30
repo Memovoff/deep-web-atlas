@@ -17,7 +17,9 @@ from app.models import Base
 
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Never disable application loggers when migrations run in-process (tests,
+    # CLI maintenance); the app configures its own sanitized logging handler.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 BACKEND_DIR = Path(__file__).resolve().parents[1]

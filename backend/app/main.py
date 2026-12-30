@@ -30,10 +30,15 @@ from .db import create_engine, create_session_factory, init_database
 from .logging_setup import configure_logging
 from .models import Workspace
 from .services.ai import AIService
-from .services.crawler import CrawlManager, recover_interrupted_jobs
+from .services.crawler import CrawlManager
 from .services.demo import seed_demo
 from .services.metrics import metrics
 from .services.network import SafeFetcher
+from .services.queue_recovery import (
+    maintenance_loop,
+    recover_inline_jobs_on_startup,
+    recover_worker_queue_state,
+)
 from .services.redis_bridge import RedisBridge
 from .services.scheduler import scheduler_loop
 
@@ -101,9 +106,30 @@ def create_app(
         app.state.crawl_manager = manager
         redis_queue_mode = app_settings.crawler_mode == "redis" and bridge.connected
         if redis_queue_mode:
+            # Requeue crashed in-flight jobs, preserve live worker leases, drop
+            # stale entries and re-enqueue DB queued jobs missing from Redis.
+            await recover_worker_queue_state(session_factory, bridge)
             logger.info("Crawler queue: Redis; background jobs run in the standalone worker process")
         else:
-            await recover_interrupted_jobs(session_factory)
+            # Inline single-process mode: no other live worker exists at startup.
+            startup_jobs = await recover_inline_jobs_on_startup(session_factory)
+            for job_id in startup_jobs:
+                await manager.dispatch(job_id)
+        maintenance_stop = asyncio.Event()
+        maintenance_task: asyncio.Task[None] | None = None
+        if app_settings.queue_reconcile_interval_s > 0:
+            maintenance_task = asyncio.create_task(
+                maintenance_loop(
+                    session_factory,
+                    bridge,
+                    manager,
+                    maintenance_stop,
+                    interval_s=app_settings.queue_reconcile_interval_s,
+                    redis_queue_mode=redis_queue_mode,
+                ),
+                name="atlas-maintenance",
+            )
+            app.state.maintenance_task = maintenance_task
         scheduler_stop = asyncio.Event()
         scheduler_task: asyncio.Task[None] | None = None
         if app_settings.scheduler_enabled:
@@ -123,6 +149,14 @@ def create_app(
         try:
             yield
         finally:
+            maintenance_stop.set()
+            if maintenance_task is not None:
+                try:
+                    await asyncio.wait_for(maintenance_task, timeout=2.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    maintenance_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await maintenance_task
             scheduler_stop.set()
             if scheduler_task is not None:
                 try:
@@ -131,7 +165,9 @@ def create_app(
                     scheduler_task.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await scheduler_task
-            await manager.shutdown()
+            # Graceful shutdown releases this process's running jobs to queued so
+            # the next start / other worker can resume them without manual action.
+            await manager.shutdown(release_jobs=True)
             await bridge.close()
             await engine.dispose()
 
