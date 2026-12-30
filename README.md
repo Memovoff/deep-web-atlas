@@ -243,8 +243,7 @@ $env:ALEMBIC_DATABASE_URL="sqlite+aiosqlite:///./data/alembic_check.db"
 ## Репозиторий и передача разработчику
 
 Код опубликован на GitHub: **<https://github.com/Memovoff/deep-web-atlas>** (публичный репозиторий, ветка
-`main`, тег `v0.1.0-mvp`). Внешний каталог `D:\all project\Code` содержит посторонние файлы и в репозиторий не
-входит.
+`main`, тег `v0.1.0-mvp`).
 
 ```powershell
 git clone https://github.com/Memovoff/deep-web-atlas.git
