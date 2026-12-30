@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -17,9 +16,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from alembic.config import Config
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from alembic import command
+from app.api import workspaces as workspaces_api
 from app.config import Settings
 from app.db import create_engine, create_session_factory, init_database
 from app.models import (
@@ -413,8 +413,8 @@ async def test_postgres_atomic_reservation_race_and_lease_ownership(tmp_path: Pa
 
 
 @pytest.mark.skipif(not PG_URL, reason="TEST_DATABASE_URL is not configured")
-async def test_postgres_concurrent_owner_removal_keeps_last_owner(tmp_path: Path, monkeypatch: Any) -> None:
-    """Race two self-removals on real PostgreSQL row locks; one owner must remain."""
+async def test_postgres_concurrent_owner_mutations_keep_owner(tmp_path: Path, monkeypatch: Any) -> None:
+    """Race concurrent owner removals and demotions on real PostgreSQL row locks."""
     monkeypatch.setenv("ALEMBIC_DATABASE_URL", PG_URL)
     cfg = Config(str(BACKEND_DIR / "alembic.ini"))
     await asyncio.to_thread(command.upgrade, cfg, "head")
@@ -439,6 +439,23 @@ async def test_postgres_concurrent_owner_removal_keeps_last_owner(tmp_path: Path
         auth_register_max_attempts=50,
         auth_login_max_attempts=50,
     )
+    cleanup_ids: list[str] = []
+    original_lock = workspaces_api.lock_workspace_for_authorization
+
+    def synchronized_lock():
+        arrived = 0
+        both_ready = asyncio.Event()
+
+        async def lock(session: Any, workspace_id: str, *, fresh_transaction: bool = False) -> None:
+            nonlocal arrived
+            arrived += 1
+            if arrived >= 2:
+                both_ready.set()
+            await asyncio.wait_for(both_ready.wait(), timeout=5)
+            await original_lock(session, workspace_id, fresh_transaction=fresh_transaction)
+
+        return lock
+
     async with running_unsigned_client(settings) as (first, app):
         first_data = await register_user(
             first,
@@ -457,67 +474,37 @@ async def test_postgres_concurrent_owner_removal_keeps_last_owner(tmp_path: Path
                 password="OwnerTwoPassw0rd!2",
             )
             second_id = second_data["user"]["id"]
-            ws = await create_workspace(first, f"PG owner race {tag}")
-            ws_id = ws["id"]
             try:
+                # Scenario 1: two owners remove themselves simultaneously.
+                ws = await create_workspace(first, f"PG owner removal race {tag}")
+                ws_id = ws["id"]
+                cleanup_ids.append(ws_id)
                 added = await first.post(
                     f"/api/workspaces/{ws_id}/members",
                     json={"email": second_email, "role": "owner"},
                 )
                 assert added.status_code == 201, added.text
                 assert added.json()["role"] == "owner"
-
-                # Hold both owner rows in an external transaction so both API
-                # requests pass all reads and block at the delete/commit stage.
-                async with app.state.session_factory() as locker:
-                    locked = (
-                        await locker.scalars(
-                            select(WorkspaceMember)
-                            .where(
-                                WorkspaceMember.workspace_id == ws_id,
-                                WorkspaceMember.role == "owner",
-                            )
-                            .with_for_update()
-                        )
-                    ).all()
-                    assert {row.user_id for row in locked} == {first_id, second_id}
-                    first_removal = asyncio.create_task(
-                        first.delete(f"/api/workspaces/{ws_id}/members/{first_id}")
-                    )
-                    second_removal = asyncio.create_task(
-                        second.delete(f"/api/workspaces/{ws_id}/members/{second_id}")
-                    )
-                    deadline = time.monotonic() + 10.0
-                    while True:
-                        waiting = int(
-                            await locker.scalar(
-                                text(
-                                    "SELECT count(*) FROM pg_stat_activity "
-                                    "WHERE datname = current_database() "
-                                    "AND pid <> pg_backend_pid() "
-                                    "AND wait_event_type = 'Lock'"
-                                )
-                            )
-                            or 0
-                        )
-                        if waiting >= 2:
-                            break
-                        if first_removal.done() and second_removal.done():
-                            break
-                        if time.monotonic() > deadline:
-                            raise AssertionError(
-                                "Concurrent owner removals did not both block on PostgreSQL locks"
-                            )
-                        await asyncio.sleep(0.01)
-                    await locker.rollback()
-                responses = await asyncio.gather(first_removal, second_removal)
+                monkeypatch.setattr(
+                    workspaces_api,
+                    "lock_workspace_for_authorization",
+                    synchronized_lock(),
+                )
+                first_response, second_response = await asyncio.wait_for(
+                    asyncio.gather(
+                        first.delete(f"/api/workspaces/{ws_id}/members/{first_id}"),
+                        second.delete(f"/api/workspaces/{ws_id}/members/{second_id}"),
+                    ),
+                    timeout=10,
+                )
                 statuses = {
-                    first_id: responses[0].status_code,
-                    second_id: responses[1].status_code,
+                    first_id: first_response.status_code,
+                    second_id: second_response.status_code,
                 }
                 assert sorted(statuses.values()) == [204, 409], (
                     statuses,
-                    [r.text for r in responses],
+                    first_response.text,
+                    second_response.text,
                 )
                 remaining_id = next(user_id for user_id, code in statuses.items() if code == 409)
                 async with app.state.session_factory() as session:
@@ -535,12 +522,66 @@ async def test_postgres_concurrent_owner_removal_keeps_last_owner(tmp_path: Path
                 assert remaining_view.status_code == 200
                 assert remaining_view.json()["role"] == "owner"
                 assert (await removed_client.get(f"/api/workspaces/{ws_id}")).status_code == 404
-            finally:
+
+                # Scenario 2: two owners demote themselves to viewer simultaneously.
+                ws_b = await create_workspace(first, f"PG owner demotion race {tag}")
+                ws_b_id = ws_b["id"]
+                cleanup_ids.append(ws_b_id)
+                added_again = await first.post(
+                    f"/api/workspaces/{ws_b_id}/members",
+                    json={"email": second_email, "role": "owner"},
+                )
+                assert added_again.status_code == 201, added_again.text
+                monkeypatch.setattr(
+                    workspaces_api,
+                    "lock_workspace_for_authorization",
+                    synchronized_lock(),
+                )
+                first_demote, second_demote = await asyncio.wait_for(
+                    asyncio.gather(
+                        first.patch(
+                            f"/api/workspaces/{ws_b_id}/members/{first_id}",
+                            json={"role": "viewer"},
+                        ),
+                        second.patch(
+                            f"/api/workspaces/{ws_b_id}/members/{second_id}",
+                            json={"role": "viewer"},
+                        ),
+                    ),
+                    timeout=10,
+                )
+                demote_statuses = {
+                    first_id: first_demote.status_code,
+                    second_id: second_demote.status_code,
+                }
+                assert sorted(demote_statuses.values()) == [200, 409], (
+                    demote_statuses,
+                    first_demote.text,
+                    second_demote.text,
+                )
+                owner_after = next(user_id for user_id, code in demote_statuses.items() if code == 409)
                 async with app.state.session_factory() as session:
-                    row = await session.get(Workspace, ws_id)
-                    if row is not None:
-                        await session.delete(row)
-                        await session.commit()
+                    members = (
+                        await session.scalars(
+                            select(WorkspaceMember).where(WorkspaceMember.workspace_id == ws_b_id)
+                        )
+                    ).all()
+                    owners = [row for row in members if row.role == "owner"]
+                    assert len(owners) == 1
+                    assert owners[0].user_id == owner_after
+                owner_client = first if owner_after == first_id else second
+                demoted_client = second if owner_after == first_id else first
+                assert (await owner_client.get(f"/api/workspaces/{ws_b_id}")).json()["role"] == "owner"
+                demoted_view = await demoted_client.get(f"/api/workspaces/{ws_b_id}")
+                assert demoted_view.status_code == 200
+                assert demoted_view.json()["role"] == "viewer"
+            finally:
+                for workspace_id in cleanup_ids:
+                    async with app.state.session_factory() as session:
+                        row = await session.get(Workspace, workspace_id)
+                        if row is not None:
+                            await session.delete(row)
+                            await session.commit()
 
 
 @pytest.mark.skipif(not REDIS_URL, reason="TEST_REDIS_URL is not configured")
