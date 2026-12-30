@@ -1,0 +1,123 @@
+/* ==========================================================================
+   DEEP WEB ATLAS — design tokens
+   Concept: «Атласный разворот» (atlas spread): paper, ink, verdigris, oxide.
+   Day theme is the default; night theme is an optional "night survey".
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* paper & ink */
+  --paper: #efe9dc;
+  --paper-deep: #e5dece;
+  --surface: #f7f3ea;
+  --surface-2: #f0eadc;
+  --surface-3: #e7dfcf;
+  --ink: #17212b;
+  --ink-hover: #24313e;
+  --ink-2: #3c4a57;
+  --ink-3: #5c6561;
+  --ink-inverse: #f7f3ea;
+  --line: #d3c8b4;
+  --line-soft: #e2d9c8;
+  --line-strong: #a2967f;
+
+  /* accents */
+  --verdigris: #1e6f63;
+  --verdigris-ink: #15564c;
+  --verdigris-wash: rgba(30, 111, 99, 0.11);
+  --oxide: #b8432a;
+  --oxide-ink: #93301c;
+  --oxide-wash: rgba(184, 67, 42, 0.1);
+  --ochre: #a47527;
+  --ochre-ink: #7d5715;
+  --ochre-wash: rgba(164, 117, 39, 0.13);
+  --slate: #3c5870;
+  --slate-ink: #2c4458;
+  --slate-wash: rgba(60, 88, 112, 0.11);
+  --accent-ink: #f7f3ea;
+  --focus: #1e6f63;
+
+  --shadow-panel: 0 10px 30px -22px rgba(23, 33, 43, 0.5);
+  --shadow-pop: 0 18px 44px -20px rgba(15, 23, 31, 0.45), 0 2px 6px rgba(15, 23, 31, 0.08);
+
+  /* graph palette (kept in sync with GRAPH_PALETTES in lib/labels.ts) */
+  --edge-link: #1e6f63;
+  --edge-structural: #9b9384;
+  --edge-semantic: #a47527;
+  --edge-hypothesis: #b8432a;
+  --node-domain: #3d5a73;
+  --node-website: #2c7480;
+  --node-page: #8d8b7f;
+  --node-project: #a47527;
+  --node-organization: #7b4a33;
+  --node-community: #58733f;
+  --node-topic: #1e6f63;
+  --node-person: #8e3b56;
+  --node-cluster: #2b3743;
+
+  /* typography */
+  --font-ui: 'Golos Text Variable', 'Golos Text', 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Literata Variable', 'Literata', Georgia, 'Times New Roman', serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Consolas,
+    monospace;
+
+  /* metrics */
+  --topbar-h: 62px;
+  --bottombar-h: 46px;
+  --panel-left-w: 326px;
+  --panel-right-w: 358px;
+  --radius-sm: 2px;
+  --radius: 4px;
+  --radius-lg: 7px;
+}
+
+html[data-theme='night'] {
+  color-scheme: dark;
+
+  --paper: #121a22;
+  --paper-deep: #0d141b;
+  --surface: #17212b;
+  --surface-2: #1c2833;
+  --surface-3: #243341;
+  --ink: #ece5d6;
+  --ink-hover: #f6f0e3;
+  --ink-2: #c5c1b3;
+  --ink-3: #9c9b8e;
+  --ink-inverse: #111920;
+  --line: #2b3a48;
+  --line-soft: #22303c;
+  --line-strong: #4c5f70;
+
+  --verdigris: #64c2b0;
+  --verdigris-ink: #8ad6c7;
+  --verdigris-wash: rgba(100, 194, 176, 0.13);
+  --oxide: #e9876f;
+  --oxide-ink: #f0a08c;
+  --oxide-wash: rgba(233, 135, 111, 0.13);
+  --ochre: #d7a755;
+  --ochre-ink: #e3bb77;
+  --ochre-wash: rgba(215, 167, 85, 0.13);
+  --slate: #8cb0d2;
+  --slate-ink: #a7c4e0;
+  --slate-wash: rgba(140, 176, 210, 0.13);
+  --accent-ink: #0f1a20;
+  --focus: #7fd3c2;
+
+  --shadow-panel: 0 12px 36px -20px rgba(0, 0, 0, 0.8);
+  --shadow-pop: 0 22px 48px -18px rgba(0, 0, 0, 0.8), 0 2px 6px rgba(0, 0, 0, 0.4);
+
+  --edge-link: #59b9a8;
+  --edge-structural: #6c7c8a;
+  --edge-semantic: #d3a052;
+  --edge-hypothesis: #e37760;
+  --node-domain: #7ea3c4;
+  --node-website: #62b3bf;
+  --node-page: #a3a498;
+  --node-project: #d3a052;
+  --node-organization: #bd866c;
+  --node-community: #94b377;
+  --node-topic: #4fb3a3;
+  --node-person: #d07d97;
+  --node-cluster: #d7cfbf;
+}

@@ -1,0 +1,220 @@
+"""FastAPI application entrypoint for DEEP WEB ATLAS."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy import func, select
+
+from .api import ai as ai_router
+from .api import crawl as crawl_router
+from .api import graph as graph_router
+from .api import search as search_router
+from .api import system as system_router
+from .api import workspaces as workspaces_router
+from .config import Settings, get_settings
+from .db import create_engine, create_session_factory, init_database
+from .models import Workspace
+from .services.ai import AIService
+from .services.crawler import CrawlManager, recover_interrupted_jobs
+from .services.demo import seed_demo
+from .services.network import SafeFetcher
+from .services.redis_bridge import RedisBridge
+
+logger = logging.getLogger("atlas")
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+# The SPA is same-origin and self-contained (fonts and assets are bundled). Inline styles
+# are allowed because React sets style attributes for meters/progress bars/swatches.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+)
+
+_VALIDATION_MESSAGES = {
+    "missing": "Обязательное поле",
+    "string_too_short": "Слишком короткое значение",
+    "string_too_long": "Слишком длинное значение",
+    "too_long": "Слишком много элементов",
+    "too_short": "Слишком мало элементов",
+    "greater_than_equal": "Значение меньше допустимого",
+    "less_than_equal": "Значение больше допустимого",
+    "greater_than": "Значение должно быть больше",
+    "less_than": "Значение должно быть меньше",
+    "int_parsing": "Ожидается целое число",
+    "int_type": "Ожидается целое число",
+    "float_parsing": "Ожидается число",
+    "bool_parsing": "Ожидается логическое значение",
+    "enum": "Недопустимое значение",
+    "literal_error": "Недопустимое значение",
+    "string_type": "Ожидается строка",
+    "json_invalid": "Некорректный JSON",
+}
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    fetcher: SafeFetcher | None = None,
+    ai_transport: httpx.AsyncBaseTransport | None = None,
+    frontend_dist: Path | None = None,
+    redis_bridge: RedisBridge | None = None,
+) -> FastAPI:
+    app_settings = settings or get_settings()
+    engine = create_engine(app_settings.database_url)
+    session_factory = create_session_factory(engine)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if app_settings.auto_create_tables:
+            await init_database(engine)
+        async with session_factory() as session:
+            if app_settings.demo_auto_seed:
+                count = await session.scalar(select(func.count()).select_from(Workspace))
+                if not count:
+                    await seed_demo(session)
+        bridge = redis_bridge if redis_bridge is not None else RedisBridge(app_settings)
+        await bridge.connect()
+        app.state.redis = bridge
+        manager = CrawlManager(app_settings, session_factory, fetcher=fetcher, redis_bridge=bridge)
+        app.state.crawl_manager = manager
+        redis_queue_mode = app_settings.crawler_mode == "redis" and bridge.connected
+        if redis_queue_mode:
+            logger.info("Crawler queue: Redis; background jobs run in the standalone worker process")
+        else:
+            await recover_interrupted_jobs(session_factory)
+        logger.info(
+            "DEEP WEB ATLAS %s started (db=%s, crawler=%s, redis=%s)",
+            app_settings.app_version,
+            "sqlite" if app_settings.is_sqlite else "postgresql",
+            app_settings.crawler_mode,
+            "connected" if bridge.connected else "off",
+        )
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+            await bridge.close()
+            await engine.dispose()
+
+    app = FastAPI(
+        title=app_settings.app_name,
+        version=app_settings.app_version,
+        description=(
+            "Local-first research platform: controlled public-web crawling, evidence-backed "
+            "graph storage and an interactive map."
+        ),
+        lifespan=lifespan,
+    )
+    app.state.settings = app_settings
+    app.state.engine = engine
+    app.state.session_factory = session_factory
+    app.state.crawl_manager = None
+    app.state.redis = None
+    app.state.ai = AIService(app_settings, transport=ai_transport)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=app_settings.cors_origin_list,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        path = request.url.path
+        # Swagger/ReDoc load their own assets from a CDN; the product UI does not need them.
+        if not (path.startswith("/docs") or path.startswith("/redoc") or path == "/openapi.json"):
+            response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        return response
+
+    app.include_router(system_router.router)
+    app.include_router(workspaces_router.router)
+    app.include_router(crawl_router.router)
+    app.include_router(graph_router.router)
+    app.include_router(search_router.router)
+    app.include_router(ai_router.router)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors: list[dict[str, str]] = []
+        for error in exc.errors():
+            location = [str(part) for part in error.get("loc", ()) if part not in {"body", "query", "path"}]
+            field = ".".join(location) or "запрос"
+            raw_type = str(error.get("type", ""))
+            message = _VALIDATION_MESSAGES.get(raw_type)
+            if message is None:
+                if raw_type.startswith("value_error"):
+                    raw_msg = str(error.get("msg", ""))
+                    message = (
+                        raw_msg.split("Value error, ", 1)[-1]
+                        if "Value error, " in raw_msg
+                        else "Некорректное значение"
+                    )
+                else:
+                    message = "Некорректное значение"
+            errors.append({"field": field, "message": message})
+        first = errors[0] if errors else {"field": "запрос", "message": "Некорректные параметры"}
+        detail = f"Некорректные параметры запроса: {first['field']} — {first['message']}"
+        return JSONResponse(status_code=422, content={"detail": detail, "errors": errors})
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера"})
+
+    dist_dir = frontend_dist or FRONTEND_DIST
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_frontend(full_path: str) -> Any:
+        if full_path.startswith("api/") or full_path == "api":
+            return JSONResponse(status_code=404, content={"detail": "Маршрут API не найден"})
+        index_file = dist_dir / "index.html"
+        if not index_file.is_file():
+            if full_path in {"", "index.html"}:
+                return JSONResponse(
+                    {
+                        "name": app_settings.app_name,
+                        "version": app_settings.app_version,
+                        "message": "API работает. Соберите фронтенд (npm run build) или запустите Vite dev-сервер.",
+                        "docs": "/docs",
+                    }
+                )
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Интерфейс не собран. Запустите npm run build во frontend."},
+            )
+        if full_path:
+            candidate = (dist_dir / full_path).resolve()
+            try:
+                candidate.relative_to(dist_dir.resolve())
+            except ValueError:
+                return JSONResponse(status_code=404, content={"detail": "Файл не найден"})
+            if candidate.is_file():
+                return FileResponse(candidate)
+            if full_path.startswith("assets/"):
+                return JSONResponse(status_code=404, content={"detail": "Файл не найден"})
+        return FileResponse(index_file)
+
+    return app
+
+
+app = create_app()

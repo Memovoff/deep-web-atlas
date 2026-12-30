@@ -1,0 +1,94 @@
+name: deep-web-atlas
+
+# Production-shaped topology:
+#   postgres  — primary graph/research database
+#   redis     — crawl job queue (API -> worker) and short-lived web-search cache
+#   app       — FastAPI API + built React UI (runs Alembic migrations on start)
+#   worker    — standalone crawler process, consumes the Redis queue
+#
+# Local zero-config development does not need Docker: see README (SQLite + inline worker).
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-atlas}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-atlas}
+      POSTGRES_DB: ${POSTGRES_DB:-atlas}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  app:
+    build: .
+    environment: &backend-env
+      APP_ENV: production
+      LOG_LEVEL: INFO
+      # --- PostgreSQL (primary database) ---
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-atlas}:${POSTGRES_PASSWORD:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}
+      AUTO_CREATE_TABLES: "false"
+      RUN_MIGRATIONS: "true"
+      DEMO_AUTO_SEED: "${DEMO_AUTO_SEED:-true}"
+      # --- Redis queue + caching (worker runs in its own container) ---
+      CRAWLER_MODE: redis
+      REDIS_ENABLED: "true"
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL_CRAWLER: INFO
+      # --- Optional integrations (empty = disabled, base product works) ---
+      CORS_ORIGINS: ""
+      AI_BASE_URL: "${AI_BASE_URL:-https://api.openai.com/v1}"
+      AI_MODEL: "${AI_MODEL:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      SEARCH_PROVIDER: "${SEARCH_PROVIDER:-}"
+      SEARCH_API_KEY: "${SEARCH_API_KEY:-}"
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *backend-env
+      # Migrations are owned by the `app` service; worker starts after it is healthy.
+      RUN_MIGRATIONS: "false"
+    depends_on:
+      app:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

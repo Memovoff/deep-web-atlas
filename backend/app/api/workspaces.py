@@ -1,0 +1,585 @@
+"""Workspaces, demo seed, notes, collections, manual graph edits and export."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Response, status
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..enums import EdgeType, NodeType, SourceKind, VerificationStatus
+from ..models import (
+    Collection,
+    CollectionItem,
+    CrawlJob,
+    Node,
+    Note,
+    Workspace,
+    WorkspaceNode,
+    utcnow,
+)
+from ..schemas import (
+    CollectionCreate,
+    CollectionItemAdd,
+    ManualEdgeCreate,
+    ManualNodeCreate,
+    NoteCreate,
+    NoteUpdate,
+    WorkspaceCreate,
+    WorkspaceUpdate,
+)
+from ..services import export as export_service
+from ..services.demo import seed_demo
+from ..services.graph import (
+    edge_public,
+    ensure_edge,
+    ensure_node,
+    ensure_source,
+    ensure_workspace_node,
+    iso_utc,
+    node_public,
+    safe_site,
+    workspace_stats,
+)
+from ..services.urls import InvalidURL, hostname_of, normalize_url, site_domain
+from .deps import SessionDep
+
+router = APIRouter(prefix="/api", tags=["workspaces"])
+
+MUTATION_BLOCKED_DEMO = (
+    "Демо-исследование доступно только для просмотра. Создайте новое исследование, чтобы добавлять данные."
+)
+
+
+async def get_workspace_or_404(session: AsyncSession, workspace_id: str) -> Workspace:
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None:
+        raise HTTPException(status_code=404, detail="Исследование не найдено")
+    return workspace
+
+
+def _reject_demo(workspace: Workspace) -> None:
+    if workspace.is_demo:
+        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+
+
+async def workspace_payload(session: AsyncSession, workspace: Workspace) -> dict[str, Any]:
+    stats = await workspace_stats(session, workspace.id)
+    last_job = await session.scalar(
+        select(CrawlJob)
+        .where(CrawlJob.workspace_id == workspace.id)
+        .order_by(CrawlJob.created_at.desc())
+        .limit(1)
+    )
+    return {
+        "id": workspace.id,
+        "title": workspace.title,
+        "query": workspace.query,
+        "description": workspace.description,
+        "seed_url": workspace.seed_url,
+        "status": workspace.status,
+        "is_demo": workspace.is_demo,
+        "tags": workspace.tags or [],
+        "created_at": iso_utc(workspace.created_at),
+        "updated_at": iso_utc(workspace.updated_at),
+        "stats": stats,
+        "last_job": (
+            {
+                "id": last_job.id,
+                "status": last_job.status,
+                "pages_fetched": last_job.pages_fetched,
+                "pages_failed": last_job.pages_failed,
+                "pages_skipped": last_job.pages_skipped,
+                "max_pages": last_job.max_pages,
+                "updated_at": iso_utc(last_job.updated_at),
+            }
+            if last_job
+            else None
+        ),
+    }
+
+
+@router.get("/workspaces")
+async def list_workspaces(session: SessionDep) -> list[dict[str, Any]]:
+    workspaces = (
+        await session.scalars(select(Workspace).order_by(Workspace.updated_at.desc(), Workspace.title.asc()))
+    ).all()
+    return [await workspace_payload(session, workspace) for workspace in workspaces]
+
+
+@router.post("/workspaces", status_code=status.HTTP_201_CREATED)
+async def create_workspace(body: WorkspaceCreate, session: SessionDep) -> dict[str, Any]:
+    now = utcnow()
+    workspace = Workspace(
+        title=body.title,
+        query=(body.query or "").strip() or None,
+        description=(body.description or "").strip() or None,
+        tags=body.tags,
+        status="active",
+        is_demo=False,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(workspace)
+    await session.flush()
+    session.add(
+        Collection(
+            workspace_id=workspace.id,
+            name="Избранное",
+            description="Сохранённые узлы исследования",
+            is_default=True,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    await session.commit()
+    await session.refresh(workspace)
+    return await workspace_payload(session, workspace)
+
+
+@router.get("/workspaces/{workspace_id}")
+async def get_workspace(workspace_id: str, session: SessionDep) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    return await workspace_payload(session, workspace)
+
+
+@router.patch("/workspaces/{workspace_id}")
+async def update_workspace(workspace_id: str, body: WorkspaceUpdate, session: SessionDep) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    _reject_demo(workspace)
+    fields = body.model_fields_set
+    if "title" in fields and body.title is not None:
+        workspace.title = body.title
+    if "query" in fields:
+        workspace.query = (body.query or "").strip() or None
+    if "description" in fields:
+        workspace.description = (body.description or "").strip() or None
+    if "tags" in fields and body.tags is not None:
+        workspace.tags = body.tags
+    workspace.updated_at = utcnow()
+    await session.commit()
+    await session.refresh(workspace)
+    return await workspace_payload(session, workspace)
+
+
+@router.delete("/workspaces/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_workspace(workspace_id: str, session: SessionDep) -> Response:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    await session.delete(workspace)
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/demo/seed")
+async def seed_demo_endpoint(session: SessionDep, reset: bool = False) -> dict[str, Any]:
+    workspace, created = await seed_demo(session, reset=reset)
+    return {
+        "created": created,
+        "reset": reset,
+        "workspace": await workspace_payload(session, workspace),
+    }
+
+
+# --------------------------------------------------------------------- notes
+def _note_payload(note: Note, node_title: str | None = None, node_url: str | None = None) -> dict[str, Any]:
+    return {
+        "id": note.id,
+        "workspace_id": note.workspace_id,
+        "node_id": note.node_id,
+        "node_title": node_title,
+        "node_url": node_url,
+        "body": note.body,
+        "created_at": iso_utc(note.created_at),
+        "updated_at": iso_utc(note.updated_at),
+    }
+
+
+@router.get("/workspaces/{workspace_id}/notes")
+async def list_notes(
+    workspace_id: str,
+    session: SessionDep,
+    node_id: str | None = None,
+) -> list[dict[str, Any]]:
+    await get_workspace_or_404(session, workspace_id)
+    stmt = (
+        select(Note, Node.title, Node.url)
+        .outerjoin(Node, Node.id == Note.node_id)
+        .where(Note.workspace_id == workspace_id)
+    )
+    if node_id:
+        stmt = stmt.where(Note.node_id == node_id)
+    rows = (await session.execute(stmt.order_by(Note.updated_at.desc(), Note.id.asc()))).all()
+    return [_note_payload(note, title, url) for note, title, url in rows]
+
+
+@router.post("/workspaces/{workspace_id}/notes", status_code=status.HTTP_201_CREATED)
+async def create_note(workspace_id: str, body: NoteCreate, session: SessionDep) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    _reject_demo(workspace)
+    node: Node | None = None
+    if body.node_id:
+        membership = await session.get(WorkspaceNode, (workspace_id, body.node_id))
+        if membership is None:
+            raise HTTPException(status_code=404, detail="Узел не найден в этом исследовании")
+        node = await session.get(Node, body.node_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail="Узел не найден")
+    now = utcnow()
+    note = Note(
+        workspace_id=workspace_id,
+        node_id=body.node_id,
+        body=body.body,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(note)
+    workspace.updated_at = now
+    await session.commit()
+    await session.refresh(note)
+    return _note_payload(note, node.title if node else None, node.url if node else None)
+
+
+async def _get_note_or_404(session: AsyncSession, note_id: str) -> Note:
+    note = await session.get(Note, note_id)
+    if note is None:
+        raise HTTPException(status_code=404, detail="Заметка не найдена")
+    return note
+
+
+@router.patch("/notes/{note_id}")
+async def update_note(note_id: str, body: NoteUpdate, session: SessionDep) -> dict[str, Any]:
+    note = await _get_note_or_404(session, note_id)
+    workspace = await get_workspace_or_404(session, note.workspace_id)
+    _reject_demo(workspace)
+    note.body = body.body
+    note.updated_at = utcnow()
+    await session.commit()
+    await session.refresh(note)
+    node = await session.get(Node, note.node_id) if note.node_id else None
+    return _note_payload(note, node.title if node else None, node.url if node else None)
+
+
+@router.delete("/notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_note(note_id: str, session: SessionDep) -> Response:
+    note = await _get_note_or_404(session, note_id)
+    workspace = await get_workspace_or_404(session, note.workspace_id)
+    _reject_demo(workspace)
+    await session.delete(note)
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ------------------------------------------------------------------ collections
+async def _collection_payload(session: AsyncSession, collection: Collection) -> dict[str, Any]:
+    rows = (
+        await session.execute(
+            select(CollectionItem, Node)
+            .join(Node, Node.id == CollectionItem.node_id)
+            .where(CollectionItem.collection_id == collection.id)
+            .order_by(CollectionItem.added_at.desc())
+        )
+    ).all()
+    return {
+        "id": collection.id,
+        "workspace_id": collection.workspace_id,
+        "name": collection.name,
+        "description": collection.description,
+        "is_default": collection.is_default,
+        "created_at": iso_utc(collection.created_at),
+        "updated_at": iso_utc(collection.updated_at),
+        "items": [
+            {
+                "node_id": item.node_id,
+                "title": node.title,
+                "type": node.type,
+                "url": node.url,
+                "is_demo": node.is_demo,
+                "verification_status": node.verification_status,
+                "note": item.note,
+                "added_at": iso_utc(item.added_at),
+            }
+            for item, node in rows
+        ],
+    }
+
+
+@router.get("/workspaces/{workspace_id}/collections")
+async def list_collections(workspace_id: str, session: SessionDep) -> list[dict[str, Any]]:
+    await get_workspace_or_404(session, workspace_id)
+    collections = (
+        await session.scalars(
+            select(Collection)
+            .where(Collection.workspace_id == workspace_id)
+            .order_by(Collection.is_default.desc(), Collection.name.asc())
+        )
+    ).all()
+    return [await _collection_payload(session, collection) for collection in collections]
+
+
+@router.post("/workspaces/{workspace_id}/collections", status_code=status.HTTP_201_CREATED)
+async def create_collection(workspace_id: str, body: CollectionCreate, session: SessionDep) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    _reject_demo(workspace)
+    now = utcnow()
+    collection = Collection(
+        workspace_id=workspace_id,
+        name=body.name,
+        description=(body.description or "").strip() or None,
+        is_default=False,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(collection)
+    workspace.updated_at = now
+    await session.commit()
+    await session.refresh(collection)
+    return await _collection_payload(session, collection)
+
+
+async def _get_collection_or_404(session: AsyncSession, collection_id: str) -> Collection:
+    collection = await session.get(Collection, collection_id)
+    if collection is None:
+        raise HTTPException(status_code=404, detail="Коллекция не найдена")
+    return collection
+
+
+@router.delete("/collections/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_collection(collection_id: str, session: SessionDep) -> Response:
+    collection = await _get_collection_or_404(session, collection_id)
+    if collection.workspace_id:
+        workspace = await get_workspace_or_404(session, collection.workspace_id)
+        _reject_demo(workspace)
+    await session.delete(collection)
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/collections/{collection_id}/items", status_code=status.HTTP_201_CREATED)
+async def add_collection_item(
+    collection_id: str, body: CollectionItemAdd, session: SessionDep
+) -> dict[str, Any]:
+    collection = await _get_collection_or_404(session, collection_id)
+    if not collection.workspace_id:
+        raise HTTPException(status_code=409, detail="Коллекция без исследования")
+    workspace = await get_workspace_or_404(session, collection.workspace_id)
+    _reject_demo(workspace)
+    membership = await session.get(WorkspaceNode, (workspace.id, body.node_id))
+    if membership is None:
+        raise HTTPException(status_code=422, detail="Узел не принадлежит этому исследованию")
+    item = await session.get(CollectionItem, (collection.id, body.node_id))
+    now = utcnow()
+    if item is None:
+        item = CollectionItem(
+            collection_id=collection.id,
+            node_id=body.node_id,
+            note=(body.note or "").strip() or None,
+            added_at=now,
+        )
+        session.add(item)
+    elif body.note is not None:
+        item.note = body.note.strip() or None
+    collection.updated_at = now
+    await session.commit()
+    return {
+        "collection_id": collection.id,
+        "node_id": body.node_id,
+        "note": item.note,
+        "collection": await _collection_payload(session, collection),
+    }
+
+
+@router.delete("/collections/{collection_id}/items/{node_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_collection_item(collection_id: str, node_id: str, session: SessionDep) -> Response:
+    collection = await _get_collection_or_404(session, collection_id)
+    if collection.workspace_id:
+        workspace = await get_workspace_or_404(session, collection.workspace_id)
+        _reject_demo(workspace)
+    item = await session.get(CollectionItem, (collection_id, node_id))
+    if item is None:
+        raise HTTPException(status_code=404, detail="Узел не найден в коллекции")
+    await session.delete(item)
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ------------------------------------------------------------- manual graph
+@router.post("/workspaces/{workspace_id}/nodes", status_code=status.HTTP_201_CREATED)
+async def create_manual_node(
+    workspace_id: str, body: ManualNodeCreate, session: SessionDep
+) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    _reject_demo(workspace)
+    if body.type == NodeType.CLUSTER:
+        raise HTTPException(
+            status_code=422, detail="Тип CLUSTER существует только в агрегированном представлении"
+        )
+    node_type = body.type
+    raw_url = (body.url or "").strip() or None
+    normalized_url: str | None = None
+    domain: str | None = None
+    if node_type == NodeType.PAGE:
+        if not raw_url:
+            raise HTTPException(status_code=422, detail="Для типа PAGE необходим URL")
+        try:
+            normalized_url = normalize_url(raw_url)
+            domain = safe_site(normalized_url)
+        except InvalidURL as exc:
+            raise HTTPException(status_code=422, detail=exc.message) from exc
+        if not domain:
+            raise HTTPException(status_code=422, detail="Не удалось определить домен URL")
+        canonical_key = normalized_url
+    elif node_type == NodeType.DOMAIN:
+        try:
+            if raw_url:
+                normalized_url = normalize_url(raw_url)
+                host = hostname_of(normalized_url)
+            else:
+                host = body.title.strip().lower()
+            if not host or " " in host:
+                raise InvalidURL("invalid_url", "Укажите домен, например example.com")
+            domain = site_domain(host)
+        except InvalidURL as exc:
+            raise HTTPException(status_code=422, detail=exc.message) from exc
+        canonical_key = f"domain:{domain}"
+        if not normalized_url:
+            try:
+                normalized_url = normalize_url(f"https://{domain}/")
+            except InvalidURL:
+                normalized_url = None
+    else:
+        if raw_url:
+            try:
+                normalized_url = normalize_url(raw_url)
+            except InvalidURL as exc:
+                raise HTTPException(status_code=422, detail=exc.message) from exc
+            domain = safe_site(normalized_url)
+        canonical_key = f"{node_type.value.lower()}:{body.title.strip().casefold()}"
+
+    node, created = await ensure_node(
+        session,
+        type=node_type,
+        canonical_key=canonical_key,
+        title=body.title,
+        url=normalized_url,
+        domain=domain,
+        description=(body.description or "").strip() or None,
+        confidence=0.7,
+        verification_status=VerificationStatus.UNVERIFIED,
+        is_demo=False,
+        meta={"manual": True, **({"crawled": False} if node_type == NodeType.PAGE else {})},
+    )
+    if not created:
+        if node.is_demo:
+            raise HTTPException(status_code=409, detail="Нельзя изменять демо-узел")
+        if body.description and not node.description:
+            node.description = body.description.strip()
+        # An existing node keeps its established title/description: re-adding the
+        # same canonical URL or topic simply attaches it to the workspace.
+        if node_type == NodeType.DOMAIN and not node.url and normalized_url:
+            node.url = normalized_url
+        node.updated_at = utcnow()
+    role = "discovered" if node_type == NodeType.PAGE else "manual"
+    membership, _ = await ensure_workspace_node(session, workspace.id, node.id, role=role)
+    if normalized_url:
+        source = await ensure_source(
+            session,
+            workspace_id=workspace.id,
+            node_id=node.id,
+            kind=SourceKind.MANUAL_URL,
+            url=normalized_url,
+            title=node.title,
+            status="manual",
+            http_status=None,
+            content_type=None,
+            meta={"manual": True},
+        )
+        if not node.source_id:
+            node.source_id = source.id
+    workspace.updated_at = utcnow()
+    await session.commit()
+    await session.refresh(node)
+    return {"node": node_public(node), "created": created, "role": membership.role}
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/attach")
+async def attach_node(workspace_id: str, node_id: str, session: SessionDep) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    _reject_demo(workspace)
+    node = await session.get(Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="Узел не найден")
+    membership, created = await ensure_workspace_node(session, workspace.id, node.id, role="saved")
+    workspace.updated_at = utcnow()
+    await session.commit()
+    return {
+        "workspace_id": workspace.id,
+        "node_id": node.id,
+        "attached": created,
+        "role": membership.role,
+    }
+
+
+@router.post("/workspaces/{workspace_id}/edges", status_code=status.HTTP_201_CREATED)
+async def create_manual_edge(
+    workspace_id: str, body: ManualEdgeCreate, session: SessionDep
+) -> dict[str, Any]:
+    workspace = await get_workspace_or_404(session, workspace_id)
+    _reject_demo(workspace)
+    if body.type in {EdgeType.LINKS_TO, EdgeType.SAME_DOMAIN}:
+        raise HTTPException(
+            status_code=422,
+            detail="Связи LINKS_TO и SAME_DOMAIN добавляются только обходом по первоисточнику",
+        )
+    if body.from_node_id == body.to_node_id:
+        raise HTTPException(status_code=422, detail="Связь узла с самим собой недопустима")
+    for node_id in (body.from_node_id, body.to_node_id):
+        if await session.get(WorkspaceNode, (workspace.id, node_id)) is None:
+            raise HTTPException(status_code=422, detail="Оба узла должны принадлежать исследованию")
+    try:
+        evidence_url = normalize_url(body.evidence_url)
+    except InvalidURL as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
+    is_hypothesis = body.type == EdgeType.HYPOTHESIS
+    default_confidence = 0.3 if is_hypothesis else 0.5
+    edge, created = await ensure_edge(
+        session,
+        workspace_id=workspace.id,
+        from_node_id=body.from_node_id,
+        to_node_id=body.to_node_id,
+        type=body.type,
+        evidence_url=evidence_url,
+        evidence_snippet=(body.evidence_snippet or "").strip() or None,
+        detection_method="manual",
+        confidence=body.confidence if body.confidence is not None else default_confidence,
+        verification_status=(
+            VerificationStatus.HYPOTHESIS if is_hypothesis else VerificationStatus.UNVERIFIED
+        ),
+        meta={"created_by": "user", "manual": True},
+    )
+    workspace.updated_at = utcnow()
+    await session.commit()
+    await session.refresh(edge)
+    return {"edge": edge_public(edge), "created": created}
+
+
+# --------------------------------------------------------------------- export
+@router.get("/workspaces/{workspace_id}/export")
+async def export_workspace(workspace_id: str, session: SessionDep, format: str = "json") -> Response:
+    await get_workspace_or_404(session, workspace_id)
+    if format not in {"json", "markdown"}:
+        raise HTTPException(status_code=422, detail="Доступны форматы json и markdown")
+    payload = await export_service.build_export(session, workspace_id)
+    short = workspace_id[:8]
+    if format == "markdown":
+        markdown = export_service.export_to_markdown(payload)
+        return Response(
+            content=markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="atlas-{short}.md"'},
+        )
+    return JSONResponse(
+        content=payload,
+        headers={"Content-Disposition": f'attachment; filename="atlas-{short}.json"'},
+    )

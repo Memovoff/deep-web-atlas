@@ -1,0 +1,1012 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type ReactNode,
+} from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { ApiError, api } from '../api/client';
+import type {
+  Collection,
+  CrawlCreate,
+  CrawlJob,
+  EdgeDetail,
+  EdgeStyle,
+  GraphResponse,
+  ManualEdgeCreate,
+  ManualNodeCreate,
+  Mode,
+  NodeDetail,
+  Note,
+  SystemInfo,
+  Theme,
+  Workspace,
+} from '../api/types';
+import { edgeKey } from '../lib/keys';
+import { STYLE_TO_EDGE_TYPES } from '../lib/labels';
+import type { GraphViewApi } from '../lib/viewApi';
+import type { GraphEdge, NodeType } from '../api/types';
+
+export type LeftTab = 'research' | 'layers' | 'journal';
+
+export const DEFAULT_FILTERS: GraphFilters = {
+  nodeTypes: [],
+  edgeStyles: [],
+  q: '',
+  includeRejected: false,
+};
+
+export function hasActiveFilters(filters: GraphFilters, groupByDomain: boolean): boolean {
+  return (
+    filters.nodeTypes.length > 0 ||
+    filters.edgeStyles.length > 0 ||
+    filters.q.trim().length > 0 ||
+    filters.includeRejected ||
+    groupByDomain
+  );
+}
+
+export type Selection =
+  | { kind: 'node'; id: string }
+  | { kind: 'edge'; id: string; edgeKey: string }
+  | { kind: 'cluster'; id: string };
+
+export interface GraphFilters {
+  nodeTypes: NodeType[];
+  edgeStyles: EdgeStyle[];
+  q: string;
+  includeRejected: boolean;
+}
+
+export interface ToastMessage {
+  id: number;
+  tone: 'info' | 'success' | 'error';
+  message: string;
+}
+
+interface AtlasContextValue {
+  // system & navigation
+  system: SystemInfo | null;
+  systemError: string | null;
+  workspaces: Workspace[];
+  workspacesLoading: boolean;
+  refreshSystem: () => Promise<void>;
+  refreshWorkspaces: () => Promise<void>;
+  createWorkspace: (input: { title: string; query?: string; description?: string }) => Promise<Workspace>;
+  deleteWorkspace: (id: string) => Promise<void>;
+  openWorkspace: (id: string) => void;
+  openGlobal: () => void;
+  openLastLocal: () => void;
+  lastWorkspaceId: string | null;
+  // graph
+  mode: Mode;
+  workspaceId: string | null;
+  workspace: Workspace | null;
+  graph: GraphResponse | null;
+  graphLoading: boolean;
+  graphError: string | null;
+  refreshGraph: () => void;
+  filters: GraphFilters;
+  toggleNodeType: (type: NodeType) => void;
+  toggleEdgeStyle: (style: EdgeStyle) => void;
+  setGraphQuery: (q: string) => void;
+  setIncludeRejected: (value: boolean) => void;
+  resetFilters: () => void;
+  activeFilterCount: number;
+  groupByDomain: boolean;
+  setGroupByDomain: (value: boolean) => void;
+  viewRef: MutableRefObject<GraphViewApi | null>;
+  // selection & inspector
+  selection: Selection | null;
+  nodeDetail: NodeDetail | null;
+  edgeDetail: EdgeDetail | null;
+  detailLoading: boolean;
+  detailError: string | null;
+  selectNode: (id: string) => void;
+  selectEdge: (edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'>) => void;
+  selectCluster: (id: string) => void;
+  clearSelection: () => void;
+  goBack: () => void;
+  canGoBack: boolean;
+  focusMode: boolean;
+  setFocusMode: (value: boolean) => void;
+  reloadDetail: () => void;
+  // panels & theme
+  leftOpen: boolean;
+  rightOpen: boolean;
+  leftTab: LeftTab;
+  setLeftTab: (tab: LeftTab) => void;
+  openLeftTab: (tab: LeftTab) => void;
+  toggleLeft: () => void;
+  toggleRight: () => void;
+  closeLeft: () => void;
+  closeRight: () => void;
+  theme: Theme;
+  toggleTheme: () => void;
+  // toasts
+  toasts: ToastMessage[];
+  notify: (message: string, tone?: ToastMessage['tone']) => void;
+  dismissToast: (id: number) => void;
+  // crawl
+  jobs: CrawlJob[];
+  activeJob: CrawlJob | null;
+  crawlStarting: boolean;
+  crawlPrefill: { url: string; nonce: number } | null;
+  prefillCrawl: (url: string) => void;
+  consumeCrawlPrefill: () => void;
+  startCrawl: (input: CrawlCreate) => Promise<void>;
+  pauseCrawl: () => Promise<void>;
+  resumeCrawl: () => Promise<void>;
+  cancelCrawl: () => Promise<void>;
+  // workspace data
+  notes: Note[];
+  collections: Collection[];
+  addNote: (body: string, nodeId?: string | null) => Promise<Note>;
+  deleteNote: (id: string) => Promise<void>;
+  addCollection: (name: string) => Promise<Collection>;
+  deleteCollection: (id: string) => Promise<void>;
+  addToCollection: (collectionId: string, nodeId: string) => Promise<void>;
+  removeFromCollection: (collectionId: string, nodeId: string) => Promise<void>;
+  // graph mutations
+  createNode: (input: ManualNodeCreate) => Promise<void>;
+  createEdge: (input: ManualEdgeCreate) => Promise<void>;
+  attachNode: (nodeId: string) => Promise<void>;
+  verifyEdge: (edgeId: string, status: string, note?: string | null) => Promise<void>;
+}
+
+const AtlasContext = createContext<AtlasContextValue | null>(null);
+
+const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'paused']);
+
+function errorMessage(error: unknown, fallback = 'Не удалось выполнить запрос'): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
+
+function initialTheme(): Theme {
+  if (typeof window === 'undefined') return 'day';
+  const stored = window.localStorage.getItem('atlas.theme');
+  return stored === 'night' ? 'night' : 'day';
+}
+
+function readViewport() {
+  if (typeof window === 'undefined') return { isMobile: false, isTablet: false };
+  const width = window.innerWidth;
+  return { isMobile: width < 900, isTablet: width < 1240 };
+}
+
+export function AtlasProvider({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  // Mode derived from the URL: "/" is the global atlas, "/w/:id" is a local research.
+  const match = /^\/w\/([^/]+)\/?$/.exec(location.pathname);
+  const workspaceId = match ? decodeURIComponent(match[1]) : null;
+  const mode: Mode = workspaceId ? 'local' : 'global';
+
+  const [system, setSystem] = useState<SystemInfo | null>(null);
+  const [systemError, setSystemError] = useState<string | null>(null);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspacesLoading, setWorkspacesLoading] = useState(true);
+
+  const [graph, setGraph] = useState<GraphResponse | null>(null);
+  const [graphLoading, setGraphLoading] = useState(false);
+  const [graphError, setGraphError] = useState<string | null>(null);
+  const [graphVersion, setGraphVersion] = useState(0);
+  const graphSeq = useRef(0);
+
+  const [filters, setFilters] = useState<GraphFilters>(DEFAULT_FILTERS);
+  const [groupByDomain, setGroupByDomain] = useState(false);
+  const viewRef = useRef<GraphViewApi | null>(null);
+
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [history, setHistory] = useState<Selection[]>([]);
+  const [nodeDetail, setNodeDetail] = useState<NodeDetail | null>(null);
+  const [edgeDetail, setEdgeDetail] = useState<EdgeDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailVersion, setDetailVersion] = useState(0);
+  const detailSeq = useRef(0);
+  const [focusMode, setFocusMode] = useState(true);
+
+  const [leftOpen, setLeftOpen] = useState(() => {
+    const { isTablet } = readViewport();
+    return !isTablet;
+  });
+  const [rightOpen, setRightOpen] = useState(() => {
+    const { isTablet } = readViewport();
+    return !isTablet;
+  });
+  const [leftTab, setLeftTab] = useState<LeftTab>('research');
+  const [lastWorkspaceId, setLastWorkspaceId] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('atlas.lastWorkspace') || null;
+    } catch {
+      return null;
+    }
+  });
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastSeq = useRef(0);
+
+  const [jobs, setJobs] = useState<CrawlJob[]>([]);
+  const [activeJob, setActiveJob] = useState<CrawlJob | null>(null);
+  const [crawlStarting, setCrawlStarting] = useState(false);
+  const [crawlPrefill, setCrawlPrefill] = useState<{ url: string; nonce: number } | null>(null);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [collections, setCollections] = useState<Collection[]>([]);
+
+  const workspace = useMemo(
+    () => (workspaceId ? workspaces.find((item) => item.id === workspaceId) ?? null : null),
+    [workspaces, workspaceId],
+  );
+
+  // ---------------------------------------------------------------- utilities
+  const notify = useCallback((message: string, tone: ToastMessage['tone'] = 'info') => {
+    const id = ++toastSeq.current;
+    setToasts((list) => [...list.slice(-3), { id, tone, message }]);
+    window.setTimeout(
+      () => setToasts((list) => list.filter((toast) => toast.id !== id)),
+      tone === 'error' ? 8000 : 4500,
+    );
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((list) => list.filter((toast) => toast.id !== id));
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme === 'night' ? 'dark' : 'light';
+    try {
+      window.localStorage.setItem('atlas.theme', theme);
+    } catch {
+      // Storage may be unavailable (private mode); theme still applies for this session.
+    }
+  }, [theme]);
+
+  const refreshSystem = useCallback(async () => {
+    try {
+      const info = await api.system();
+      setSystem(info);
+      setSystemError(null);
+    } catch (error) {
+      setSystemError(errorMessage(error, 'Не удалось получить состояние системы'));
+    }
+  }, []);
+
+  const refreshWorkspaces = useCallback(async () => {
+    setWorkspacesLoading(true);
+    try {
+      const list = await api.workspaces();
+      setWorkspaces(list);
+    } catch (error) {
+      notify(errorMessage(error, 'Не удалось загрузить список исследований'), 'error');
+    } finally {
+      setWorkspacesLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void refreshSystem();
+    void refreshWorkspaces();
+  }, [refreshSystem, refreshWorkspaces]);
+
+  const refreshGraph = useCallback(() => setGraphVersion((value) => value + 1), []);
+
+  // ------------------------------------------------------------- graph loading
+  useEffect(() => {
+    const seq = ++graphSeq.current;
+    setGraphLoading(true);
+    setGraphError(null);
+    const edgeTypes = filters.edgeStyles.length
+      ? filters.edgeStyles.flatMap((style) => STYLE_TO_EDGE_TYPES[style] ?? [])
+      : undefined;
+    api
+      .graph({
+        mode,
+        workspaceId,
+        nodeTypes: filters.nodeTypes,
+        edgeTypes,
+        q: filters.q,
+        group: groupByDomain,
+        includeRejected: filters.includeRejected,
+      })
+      .then((result) => {
+        if (seq !== graphSeq.current) return;
+        setGraph(result);
+      })
+      .catch((error) => {
+        if (seq !== graphSeq.current) return;
+        setGraph(null);
+        setGraphError(errorMessage(error, 'Не удалось построить граф'));
+      })
+      .finally(() => {
+        if (seq === graphSeq.current) setGraphLoading(false);
+      });
+  }, [mode, workspaceId, filters, groupByDomain, graphVersion]);
+
+  // Reset selection & panels when the research scope changes.
+  const previousScope = useRef<string>('');
+  useEffect(() => {
+    const scope = `${mode}:${workspaceId ?? ''}`;
+    if (previousScope.current === scope) return;
+    previousScope.current = scope;
+    setSelection(null);
+    setHistory([]);
+    setNodeDetail(null);
+    setEdgeDetail(null);
+    setActiveJob(null);
+    setJobs([]);
+    setNotes([]);
+    setCollections([]);
+    setFilters(DEFAULT_FILTERS);
+    setGroupByDomain(false);
+    const { isTablet } = readViewport();
+    if (isTablet) {
+      setLeftOpen(false);
+      setRightOpen(false);
+    }
+    if (workspaceId) {
+      setLastWorkspaceId(workspaceId);
+      try {
+        window.localStorage.setItem('atlas.lastWorkspace', workspaceId);
+      } catch {
+        // ignore
+      }
+    }
+  }, [mode, workspaceId]);
+
+  // ------------------------------------------------------------ workspace data
+  const workspaceSeq = useRef(0);
+  useEffect(() => {
+    if (mode !== 'local' || !workspaceId) return;
+    const seq = ++workspaceSeq.current;
+    (async () => {
+      try {
+        const [jobList, noteList, collectionList] = await Promise.all([
+          api.listJobs(workspaceId),
+          api.notes(workspaceId),
+          api.collections(workspaceId),
+        ]);
+        if (seq !== workspaceSeq.current) return;
+        setJobs(jobList);
+        setNotes(noteList);
+        setCollections(collectionList);
+        const active = jobList.find((job) => ACTIVE_JOB_STATUSES.has(job.status));
+        if (active) {
+          try {
+            const full = await api.job(active.id);
+            if (seq === workspaceSeq.current) setActiveJob(full);
+          } catch {
+            // Job monitor is optional; the list remains visible.
+          }
+        }
+      } catch {
+        // Workspace may not exist yet (404); the graph error state explains it.
+      }
+    })();
+  }, [mode, workspaceId, graphVersion]);
+
+  // ------------------------------------------------------------------ crawling
+  const finishedJobsHandled = useRef<Set<string>>(new Set());
+  const activeJobId =
+    activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status) ? activeJob.id : null;
+
+  useEffect(() => {
+    if (!activeJobId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const job = await api.job(activeJobId);
+        if (cancelled) return;
+        setActiveJob(job);
+        setJobs((list) => {
+          const summary = { ...job };
+          const index = list.findIndex((item) => item.id === job.id);
+          if (index === -1) return [summary, ...list];
+          const next = [...list];
+          next[index] = { ...next[index], ...summary };
+          return next;
+        });
+        if (!ACTIVE_JOB_STATUSES.has(job.status) && !finishedJobsHandled.current.has(job.id)) {
+          finishedJobsHandled.current.add(job.id);
+          setGraphVersion((value) => value + 1);
+          void refreshWorkspaces();
+          if (job.status === 'completed') {
+            notify(
+              `Обход завершён: загружено ${job.pages_fetched} стр., ошибок ${job.pages_failed}, пропущено ${job.pages_skipped}.`,
+              'success',
+            );
+          } else if (job.status === 'failed') {
+            notify(job.error || 'Обход завершился ошибкой', 'error');
+          }
+        }
+      } catch {
+        // Polling errors are transient; the next tick retries.
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeJobId, notify, refreshWorkspaces]);
+
+  const startCrawl = useCallback(
+    async (input: CrawlCreate) => {
+      if (!workspaceId) return;
+      setCrawlStarting(true);
+      try {
+        const created = await api.startCrawl(workspaceId, input);
+        finishedJobsHandled.current.delete(created.id);
+        let full = created;
+        try {
+          full = await api.job(created.id);
+        } catch {
+          // Keep the creation payload if the follow-up request fails.
+        }
+        setActiveJob(full);
+        setJobs((list) => [full, ...list.filter((item) => item.id !== full.id)]);
+        notify(
+          created.queue === 'redis'
+            ? 'Обход поставлен в очередь Redis — его выполнит отдельный обработчик.'
+            : 'Обход запущен во встроенном обработчике. Карта обновится по завершении.',
+          'info',
+        );
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось запустить обход'), 'error');
+        throw error;
+      } finally {
+        setCrawlStarting(false);
+      }
+    },
+    [notify, workspaceId],
+  );
+
+  const prefillCrawl = useCallback(
+    (url: string) => {
+      setCrawlPrefill({ url, nonce: Date.now() });
+      setLeftTab('research');
+      setLeftOpen(true);
+      if (readViewport().isTablet) setRightOpen(false);
+    },
+    [],
+  );
+
+  const consumeCrawlPrefill = useCallback(() => setCrawlPrefill(null), []);
+
+  const pauseCrawl = useCallback(async () => {
+    if (!activeJob) return;
+    try {
+      await api.pauseJob(activeJob.id);
+      setActiveJob(await api.job(activeJob.id));
+      notify('Обход приостановлен. Уже загруженные страницы сохранены.', 'info');
+    } catch (error) {
+      notify(errorMessage(error, 'Не удалось приостановить обход'), 'error');
+    }
+  }, [activeJob, notify]);
+
+  const resumeCrawl = useCallback(async () => {
+    if (!activeJob) return;
+    try {
+      await api.resumeJob(activeJob.id);
+      setActiveJob(await api.job(activeJob.id));
+      notify('Обход продолжен.', 'info');
+    } catch (error) {
+      notify(errorMessage(error, 'Не удалось продолжить обход'), 'error');
+    }
+  }, [activeJob, notify]);
+
+  const cancelCrawl = useCallback(async () => {
+    if (!activeJob) return;
+    try {
+      await api.cancelJob(activeJob.id);
+      const job = await api.job(activeJob.id);
+      setActiveJob(job);
+      notify('Обход отменён.', 'info');
+      setGraphVersion((value) => value + 1);
+      void refreshWorkspaces();
+    } catch (error) {
+      notify(errorMessage(error, 'Не удалось отменить обход'), 'error');
+    }
+  }, [activeJob, notify, refreshWorkspaces]);
+
+  // -------------------------------------------------------- selection & detail
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
+
+  const applySelection = useCallback(
+    (next: Selection | null, recordHistory = true) => {
+      if (selection && next && selection.kind === next.kind && selection.id === next.id) {
+        setRightOpen(true);
+        if (readViewport().isTablet) setLeftOpen(false);
+        return;
+      }
+      if (recordHistory && selection) {
+        setHistory((stack) => [...stack.slice(-29), selection]);
+      }
+      setSelection(next);
+      if (next) {
+        setRightOpen(true);
+        if (readViewport().isTablet) setLeftOpen(false);
+      }
+    },
+    [selection],
+  );
+
+  const selectNode = useCallback(
+    (id: string) => {
+      applySelection({ kind: 'node', id });
+      // Leaving grouped view when the exact node is not on the sheet is handled by the dossier.
+      if (focusModeRef.current) viewRef.current?.focusNode(id);
+    },
+    [applySelection],
+  );
+  const selectEdge = useCallback(
+    (edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'>) => {
+      applySelection({ kind: 'edge', id: edge.id, edgeKey: edgeKey(edge) });
+      if (focusModeRef.current) viewRef.current?.focusPair(edge.from_node_id, edge.to_node_id);
+    },
+    [applySelection],
+  );
+  const selectCluster = useCallback(
+    (id: string) => {
+      applySelection({ kind: 'cluster', id });
+      if (focusModeRef.current) viewRef.current?.focusNode(id);
+    },
+    [applySelection],
+  );
+  const clearSelection = useCallback(() => applySelection(null, false), [applySelection]);
+  const goBack = useCallback(() => {
+    setHistory((stack) => {
+      if (!stack.length) return stack;
+      const previous = stack[stack.length - 1];
+      setSelection(previous);
+      if (readViewport().isTablet) setLeftOpen(false);
+      return stack.slice(0, -1);
+    });
+  }, []);
+  const reloadDetail = useCallback(() => setDetailVersion((value) => value + 1), []);
+
+  useEffect(() => {
+    setDetailError(null);
+    if (!selection) {
+      detailSeq.current += 1;
+      setNodeDetail(null);
+      setEdgeDetail(null);
+      setDetailLoading(false);
+      return;
+    }
+    if (selection.kind === 'cluster') {
+      detailSeq.current += 1;
+      setNodeDetail(null);
+      setEdgeDetail(null);
+      setDetailLoading(false);
+      return;
+    }
+    const seq = ++detailSeq.current;
+    setDetailLoading(true);
+    const request =
+      selection.kind === 'node'
+        ? api.nodeDetail(selection.id, mode === 'local' ? workspaceId : null).then((detail) => {
+            if (seq !== detailSeq.current) return;
+            setNodeDetail(detail);
+            setEdgeDetail(null);
+          })
+        : api.edgeDetail(selection.id).then((detail) => {
+            if (seq !== detailSeq.current) return;
+            setEdgeDetail(detail);
+            setNodeDetail(null);
+          });
+    request
+      .catch((error) => {
+        if (seq !== detailSeq.current) return;
+        setDetailError(errorMessage(error, 'Не удалось загрузить объект'));
+      })
+      .finally(() => {
+        if (seq === detailSeq.current) setDetailLoading(false);
+      });
+  }, [selection, mode, workspaceId, detailVersion]);
+
+  // ----------------------------------------------------------------- workspace
+  const createWorkspace = useCallback(
+    async (input: { title: string; query?: string; description?: string }) => {
+      const created = await api.createWorkspace(input);
+      await refreshWorkspaces();
+      navigate(`/w/${encodeURIComponent(created.id)}`);
+      notify('Исследование создано. Добавьте стартовый URL и запустите обход.', 'success');
+      return created;
+    },
+    [navigate, notify, refreshWorkspaces],
+  );
+
+  const deleteWorkspace = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteWorkspace(id);
+        await refreshWorkspaces();
+        if (workspaceId === id) navigate('/');
+        notify('Исследование удалено.', 'success');
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось удалить исследование'), 'error');
+      }
+    },
+    [navigate, notify, refreshWorkspaces, workspaceId],
+  );
+
+  const openWorkspace = useCallback(
+    (id: string) => {
+      navigate(`/w/${encodeURIComponent(id)}`);
+      if (readViewport().isTablet) {
+        setLeftOpen(false);
+        setRightOpen(false);
+      }
+    },
+    [navigate],
+  );
+
+  const openGlobal = useCallback(() => {
+    navigate('/');
+    if (readViewport().isTablet) {
+      setLeftOpen(false);
+      setRightOpen(false);
+    }
+  }, [navigate]);
+
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+
+  const openLastLocal = useCallback(() => {
+    const list = workspacesRef.current;
+    const preferred = lastWorkspaceId ? list.find((item) => item.id === lastWorkspaceId) : undefined;
+    const fallback =
+      preferred ?? list.find((item) => !item.is_demo) ?? list.find((item) => item.is_demo);
+    if (fallback) {
+      navigate(`/w/${encodeURIComponent(fallback.id)}`);
+      return;
+    }
+    setLeftOpen(true);
+    setLeftTab('research');
+    notify('Локальных исследований пока нет — создайте первое в журнале слева.', 'info');
+  }, [lastWorkspaceId, navigate, notify]);
+
+  // --------------------------------------------------------------------- notes
+  const addNote = useCallback(
+    async (body: string, nodeId?: string | null) => {
+      if (!workspaceId) throw new Error('Не выбрано исследование');
+      const note = await api.createNote(workspaceId, { body, node_id: nodeId ?? null });
+      setNotes((list) => [note, ...list]);
+      if (nodeId && selection?.kind === 'node' && selection.id === nodeId) reloadDetail();
+      setGraphVersion((value) => value + 1);
+      void refreshWorkspaces();
+      notify('Заметка сохранена.', 'success');
+      return note;
+    },
+    [notify, refreshWorkspaces, reloadDetail, selection, workspaceId],
+  );
+
+  const deleteNote = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteNote(id);
+        const removed = notes.find((note) => note.id === id);
+        setNotes((list) => list.filter((note) => note.id !== id));
+        if (removed?.node_id && selection?.kind === 'node' && selection.id === removed.node_id) {
+          reloadDetail();
+        }
+        void refreshWorkspaces();
+        notify('Заметка удалена.', 'info');
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось удалить заметку'), 'error');
+      }
+    },
+    [notes, notify, refreshWorkspaces, reloadDetail, selection],
+  );
+
+  // --------------------------------------------------------------- collections
+  const addCollection = useCallback(
+    async (name: string) => {
+      if (!workspaceId) throw new Error('Не выбрано исследование');
+      const collection = await api.createCollection(workspaceId, { name });
+      setCollections((list) => [...list, collection]);
+      void refreshWorkspaces();
+      notify(`Коллекция «${collection.name}» создана.`, 'success');
+      return collection;
+    },
+    [notify, refreshWorkspaces, workspaceId],
+  );
+
+  const deleteCollection = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteCollection(id);
+        setCollections((list) => list.filter((item) => item.id !== id));
+        if (selection?.kind === 'node') reloadDetail();
+        void refreshWorkspaces();
+        notify('Коллекция удалена.', 'info');
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось удалить коллекцию'), 'error');
+      }
+    },
+    [notify, refreshWorkspaces, reloadDetail, selection],
+  );
+
+  const addToCollection = useCallback(
+    async (collectionId: string, nodeId: string) => {
+      try {
+        const result = await api.addCollectionItem(collectionId, nodeId);
+        setCollections((list) =>
+          list.map((item) => (item.id === collectionId ? result.collection : item)),
+        );
+        if (selection?.kind === 'node' && selection.id === nodeId) reloadDetail();
+        notify('Узел добавлен в коллекцию.', 'success');
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось добавить узел в коллекцию'), 'error');
+      }
+    },
+    [notify, reloadDetail, selection],
+  );
+
+  const removeFromCollection = useCallback(
+    async (collectionId: string, nodeId: string) => {
+      try {
+        await api.removeCollectionItem(collectionId, nodeId);
+        setCollections((list) =>
+          list.map((item) =>
+            item.id === collectionId
+              ? { ...item, items: item.items.filter((entry) => entry.node_id !== nodeId) }
+              : item,
+          ),
+        );
+        if (selection?.kind === 'node' && selection.id === nodeId) reloadDetail();
+        notify('Узел удалён из коллекции.', 'info');
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось удалить узел из коллекции'), 'error');
+      }
+    },
+    [notify, reloadDetail, selection],
+  );
+
+  // ------------------------------------------------------------ graph mutations
+  const createNode = useCallback(
+    async (input: ManualNodeCreate) => {
+      if (!workspaceId) return;
+      try {
+        const result = await api.createNode(workspaceId, input);
+        setGraphVersion((value) => value + 1);
+        void refreshWorkspaces();
+        selectNode(result.node.id);
+        notify(
+          result.created
+            ? `Узел «${result.node.title}» добавлен в исследование.`
+            : `Узел «${result.node.title}» уже существовал и привязан к исследованию.`,
+          'success',
+        );
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось создать узел'), 'error');
+        throw error;
+      }
+    },
+    [notify, refreshWorkspaces, selectNode, workspaceId],
+  );
+
+  const createEdge = useCallback(
+    async (input: ManualEdgeCreate) => {
+      if (!workspaceId) return;
+      try {
+        const result = await api.createEdge(workspaceId, input);
+        setGraphVersion((value) => value + 1);
+        void refreshWorkspaces();
+        selectEdge(result.edge);
+        notify(
+          result.created
+            ? 'Связь добавлена. У неё есть источник и метод «вручную».'
+            : 'Такая связь с тем же источником уже существует.',
+          result.created ? 'success' : 'info',
+        );
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось создать связь'), 'error');
+        throw error;
+      }
+    },
+    [notify, refreshWorkspaces, selectEdge, workspaceId],
+  );
+
+  const attachNode = useCallback(
+    async (nodeId: string) => {
+      if (!workspaceId) return;
+      try {
+        const result = await api.attachNode(workspaceId, nodeId);
+        setGraphVersion((value) => value + 1);
+        void refreshWorkspaces();
+        notify(
+          result.attached
+            ? 'Узел добавлен в исследование — теперь его можно связать с другими.'
+            : 'Узел уже присутствует в этом исследовании.',
+          result.attached ? 'success' : 'info',
+        );
+        selectNode(nodeId);
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось добавить узел из атласа'), 'error');
+      }
+    },
+    [notify, refreshWorkspaces, selectNode, workspaceId],
+  );
+
+  const verifyEdge = useCallback(
+    async (edgeId: string, status: string, note?: string | null) => {
+      try {
+        await api.updateEdge(edgeId, { verification_status: status, note: note || undefined });
+        setGraphVersion((value) => value + 1);
+        reloadDetail();
+        void refreshWorkspaces();
+        notify('Статус проверки связи обновлён.', 'success');
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось изменить статус связи'), 'error');
+        throw error;
+      }
+    },
+    [notify, refreshWorkspaces, reloadDetail],
+  );
+
+  // ------------------------------------------------------------------ filters
+  const toggleNodeType = useCallback((type: NodeType) => {
+    setFilters((current) => {
+      const exists = current.nodeTypes.includes(type);
+      return {
+        ...current,
+        nodeTypes: exists
+          ? current.nodeTypes.filter((item) => item !== type)
+          : [...current.nodeTypes, type],
+      };
+    });
+  }, []);
+
+  const toggleEdgeStyle = useCallback((style: EdgeStyle) => {
+    setFilters((current) => {
+      const exists = current.edgeStyles.includes(style);
+      return {
+        ...current,
+        edgeStyles: exists
+          ? current.edgeStyles.filter((item) => item !== style)
+          : [...current.edgeStyles, style],
+      };
+    });
+  }, []);
+
+  const setGraphQuery = useCallback((q: string) => {
+    setFilters((current) => ({ ...current, q }));
+  }, []);
+
+  const setIncludeRejected = useCallback((value: boolean) => {
+    setFilters((current) => ({ ...current, includeRejected: value }));
+  }, []);
+
+  const resetFilters = useCallback(() => {
+    setFilters(DEFAULT_FILTERS);
+    setGroupByDomain(false);
+  }, []);
+
+  const activeFilterCount = hasActiveFilters(filters, groupByDomain) ? 1 : 0;
+
+  const toggleLeft = useCallback(() => {
+    setLeftOpen((value) => {
+      const next = !value;
+      if (next && readViewport().isTablet) setRightOpen(false);
+      return next;
+    });
+  }, []);
+  const toggleRight = useCallback(() => {
+    setRightOpen((value) => {
+      const next = !value;
+      if (next && readViewport().isTablet) setLeftOpen(false);
+      return next;
+    });
+  }, []);
+  const closeLeft = useCallback(() => setLeftOpen(false), []);
+  const closeRight = useCallback(() => setRightOpen(false), []);
+  const openLeftTab = useCallback((tab: LeftTab) => {
+    setLeftTab(tab);
+    setLeftOpen(true);
+    if (readViewport().isTablet) setRightOpen(false);
+  }, []);
+  const toggleTheme = useCallback(() => setTheme((value) => (value === 'day' ? 'night' : 'day')), []);
+
+  const value: AtlasContextValue = {
+    system,
+    systemError,
+    workspaces,
+    workspacesLoading,
+    refreshSystem,
+    refreshWorkspaces,
+    createWorkspace,
+    deleteWorkspace,
+    openWorkspace,
+    openGlobal,
+    openLastLocal,
+    lastWorkspaceId,
+    mode,
+    workspaceId,
+    workspace,
+    graph,
+    graphLoading,
+    graphError,
+    refreshGraph,
+    filters,
+    toggleNodeType,
+    toggleEdgeStyle,
+    setGraphQuery,
+    setIncludeRejected,
+    resetFilters,
+    activeFilterCount,
+    groupByDomain,
+    setGroupByDomain,
+    viewRef,
+    selection,
+    nodeDetail,
+    edgeDetail,
+    detailLoading,
+    detailError,
+    selectNode,
+    selectEdge,
+    selectCluster,
+    clearSelection,
+    goBack,
+    canGoBack: history.length > 0,
+    focusMode,
+    setFocusMode,
+    reloadDetail,
+    leftOpen,
+    rightOpen,
+    leftTab,
+    setLeftTab,
+    openLeftTab,
+    toggleLeft,
+    toggleRight,
+    closeLeft,
+    closeRight,
+    theme,
+    toggleTheme,
+    toasts,
+    notify,
+    dismissToast,
+    jobs,
+    activeJob,
+    crawlStarting,
+    crawlPrefill,
+    prefillCrawl,
+    consumeCrawlPrefill,
+    startCrawl,
+    pauseCrawl,
+    resumeCrawl,
+    cancelCrawl,
+    notes,
+    collections,
+    addNote,
+    deleteNote,
+    addCollection,
+    deleteCollection,
+    addToCollection,
+    removeFromCollection,
+    createNode,
+    createEdge,
+    attachNode,
+    verifyEdge,
+  };
+
+  return <AtlasContext.Provider value={value}>{children}</AtlasContext.Provider>;
+}
+
+export function useAtlas(): AtlasContextValue {
+  const context = useContext(AtlasContext);
+  if (!context) throw new Error('useAtlas must be used inside AtlasProvider');
+  return context;
+}

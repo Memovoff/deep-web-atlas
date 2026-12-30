@@ -1,0 +1,201 @@
+import type {
+  AIAnalyzeResult,
+  AIRelationsResult,
+  Collection,
+  CrawlCreate,
+  CrawlJob,
+  EdgeDetail,
+  GraphEdge,
+  GraphResponse,
+  ManualEdgeCreate,
+  ManualNodeCreate,
+  NodeDetail,
+  Note,
+  SearchResponse,
+  SystemInfo,
+  WebSearchResponse,
+  Workspace,
+} from './types';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+type QueryValue = string | number | boolean | null | undefined;
+
+function withQuery(path: string, params?: Record<string, QueryValue>): string {
+  if (!params) return path;
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue;
+    search.set(key, String(value));
+  }
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new ApiError(0, 'Сервер API недоступен. Проверьте, что backend запущен (порт 8000).');
+  }
+  if (response.status === 204) return undefined as T;
+  const raw = await response.text();
+  let data: unknown = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = null;
+    }
+  }
+  if (!response.ok) {
+    let detail = `Ошибка запроса (HTTP ${response.status})`;
+    if (data && typeof data === 'object' && 'detail' in data) {
+      const rawDetail = (data as { detail: unknown }).detail;
+      if (typeof rawDetail === 'string') detail = rawDetail;
+      else if (Array.isArray(rawDetail)) {
+        detail = rawDetail
+          .map((item) => (item && typeof item === 'object' && 'msg' in item ? String(item.msg) : String(item)))
+          .join('; ');
+      }
+    }
+    throw new ApiError(response.status, detail);
+  }
+  return data as T;
+}
+
+function jsonBody(payload: unknown): RequestInit {
+  return { method: 'POST', body: JSON.stringify(payload) };
+}
+
+export interface GraphQuery {
+  mode: 'global' | 'local';
+  workspaceId?: string | null;
+  nodeTypes?: string[];
+  edgeTypes?: string[];
+  q?: string;
+  group?: boolean;
+  includeRejected?: boolean;
+  limit?: number;
+}
+
+export const api = {
+  system: () => request<SystemInfo>('/api/system'),
+  workspaces: () => request<Workspace[]>('/api/workspaces'),
+  createWorkspace: (body: { title: string; query?: string; description?: string }) =>
+    request<Workspace>('/api/workspaces', jsonBody(body)),
+  updateWorkspace: (id: string, body: { title?: string; query?: string | null; description?: string | null }) =>
+    request<Workspace>(`/api/workspaces/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteWorkspace: (id: string) =>
+    request<void>(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  seedDemo: () => request<{ created: boolean; workspace: Workspace }>('/api/demo/seed', { method: 'POST' }),
+
+  graph: (query: GraphQuery) =>
+    request<GraphResponse>(
+      withQuery('/api/graph', {
+        mode: query.mode,
+        workspace_id: query.mode === 'local' ? query.workspaceId : undefined,
+        node_types: query.nodeTypes?.length ? query.nodeTypes.join(',') : undefined,
+        edge_types: query.edgeTypes?.length ? query.edgeTypes.join(',') : undefined,
+        q: query.q?.trim() || undefined,
+        group: query.group ? true : undefined,
+        include_rejected: query.includeRejected ? true : undefined,
+        limit: query.limit,
+      }),
+    ),
+  nodeDetail: (nodeId: string, workspaceId?: string | null) =>
+    request<NodeDetail>(
+      withQuery(`/api/nodes/${encodeURIComponent(nodeId)}`, { workspace_id: workspaceId || undefined }),
+    ),
+  edgeDetail: (edgeId: string) => request<EdgeDetail>(`/api/edges/${encodeURIComponent(edgeId)}`),
+  updateEdge: (edgeId: string, body: { verification_status: string; note?: string | null }) =>
+    request<GraphEdge>(`/api/edges/${encodeURIComponent(edgeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  search: (params: { q: string; mode: 'global' | 'local'; workspaceId?: string | null }) =>
+    request<SearchResponse>(
+      withQuery('/api/search', {
+        q: params.q,
+        mode: params.mode,
+        workspace_id: params.mode === 'local' ? params.workspaceId : undefined,
+      }),
+    ),
+  searchWeb: (q: string) => request<WebSearchResponse>(withQuery('/api/search/web', { q, limit: 8 })),
+
+  startCrawl: (workspaceId: string, body: CrawlCreate) =>
+    request<CrawlJob>(`/api/workspaces/${encodeURIComponent(workspaceId)}/crawl`, jsonBody(body)),
+  listJobs: (workspaceId: string) =>
+    request<CrawlJob[]>(`/api/workspaces/${encodeURIComponent(workspaceId)}/jobs`),
+  job: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}`),
+  pauseJob: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/pause`, { method: 'POST' }),
+  resumeJob: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/resume`, { method: 'POST' }),
+  cancelJob: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
+
+  notes: (workspaceId: string) => request<Note[]>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`),
+  createNote: (workspaceId: string, body: { body: string; node_id?: string | null }) =>
+    request<Note>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`, jsonBody(body)),
+  updateNote: (noteId: string, body: { body: string }) =>
+    request<Note>(`/api/notes/${encodeURIComponent(noteId)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteNote: (noteId: string) => request<void>(`/api/notes/${encodeURIComponent(noteId)}`, { method: 'DELETE' }),
+
+  collections: (workspaceId: string) =>
+    request<Collection[]>(`/api/workspaces/${encodeURIComponent(workspaceId)}/collections`),
+  createCollection: (workspaceId: string, body: { name: string; description?: string }) =>
+    request<Collection>(`/api/workspaces/${encodeURIComponent(workspaceId)}/collections`, jsonBody(body)),
+  deleteCollection: (collectionId: string) =>
+    request<void>(`/api/collections/${encodeURIComponent(collectionId)}`, { method: 'DELETE' }),
+  addCollectionItem: (collectionId: string, nodeId: string, note?: string) =>
+    request<{ collection: Collection }>(
+      `/api/collections/${encodeURIComponent(collectionId)}/items`,
+      jsonBody({ node_id: nodeId, note }),
+    ),
+  removeCollectionItem: (collectionId: string, nodeId: string) =>
+    request<void>(
+      `/api/collections/${encodeURIComponent(collectionId)}/items/${encodeURIComponent(nodeId)}`,
+      { method: 'DELETE' },
+    ),
+
+  createNode: (workspaceId: string, body: ManualNodeCreate) =>
+    request<{ node: NodeDetail['node']; created: boolean; role: string }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/nodes`,
+      jsonBody(body),
+    ),
+  attachNode: (workspaceId: string, nodeId: string) =>
+    request<{ workspace_id: string; node_id: string; attached: boolean; role: string }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/nodes/${encodeURIComponent(nodeId)}/attach`,
+      { method: 'POST' },
+    ),
+  createEdge: (workspaceId: string, body: ManualEdgeCreate) =>
+    request<{ edge: GraphEdge; created: boolean }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/edges`,
+      jsonBody(body),
+    ),
+
+  aiAnalyze: (body: { workspace_id: string; node_id: string; save_note: boolean }) =>
+    request<AIAnalyzeResult>('/api/ai/analyze', jsonBody(body)),
+  aiRelations: (body: { workspace_id: string; node_id: string; apply: boolean }) =>
+    request<AIRelationsResult>('/api/ai/relations', jsonBody(body)),
+
+  exportUrl: (workspaceId: string, format: 'json' | 'markdown') =>
+    withQuery(`/api/workspaces/${encodeURIComponent(workspaceId)}/export`, { format }),
+};

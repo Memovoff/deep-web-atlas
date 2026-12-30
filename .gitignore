@@ -1,0 +1,48 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Python
+backend/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+backend/.cache/
+.mypy_cache/
+
+# Local data
+backend/data/
+data/*
+!data/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+*.tsbuildinfo
+
+# Tooling / OS
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/
+.idea/
+playwright-report/
+test-results/
+
+# Test/tool leftovers (some sandboxes redirect temp directories into the repo)
+pytest-of-*/
+backend/pytest-of-*/
+backend/tmp*/
+tmp*/
+.ruff_cache/
+.pytest_cache/
+backend/.cache/
+.cache/

@@ -1,0 +1,127 @@
+"""Application settings loaded from environment variables / .env."""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_name: str = "DEEP WEB ATLAS"
+    app_version: str = "0.1.0-mvp"
+    app_env: str = "development"
+    log_level: str = "INFO"
+
+    # SQLite is the zero-config local mode. PostgreSQL is the recommended shared mode:
+    # postgresql+asyncpg://atlas:atlas@localhost:5432/atlas
+    database_url: str = "sqlite+aiosqlite:///./data/atlas.db"
+    auto_create_tables: bool = True
+    data_dir: Path = Path("data")
+    # Seed a clearly-marked synthetic demo workspace into an empty database.
+    demo_auto_seed: bool = True
+
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    api_host: str = "127.0.0.1"
+    api_port: int = 8000
+
+    crawler_user_agent: str = "DeepWebAtlasBot/0.1 (+local-research; respects robots.txt)"
+    crawler_request_timeout_s: float = 15.0
+    crawler_max_response_bytes: int = 1_500_000
+    crawler_robots_max_bytes: int = 256_000
+    crawler_max_redirects: int = 5
+    crawler_max_links_per_page: int = 60
+    crawler_request_delay_ms: int = 750
+    crawler_robots_ttl_s: int = 3600
+    crawler_global_concurrency: int = 2
+
+    crawl_default_max_depth: int = 1
+    crawl_max_depth_cap: int = 3
+    crawl_default_max_pages: int = 12
+    crawl_max_pages_cap: int = 50
+    crawl_default_max_pages_per_domain: int = 8
+    crawl_max_pages_per_domain_cap: int = 20
+
+    graph_max_nodes: int = 600
+    graph_max_edges: int = 1200
+
+    # Redis: crawl queue for the standalone worker and short-lived cache.
+    # CRAWLER_MODE=redis is used in Docker Compose (API enqueues, worker consumes).
+    # CRAWLER_MODE=inline keeps zero-config local dev working without Redis.
+    redis_enabled: bool = True
+    redis_url: str = "redis://localhost:6379/0"
+    redis_connect_timeout_s: float = 1.5
+    crawler_mode: str = "inline"
+    search_cache_ttl_s: int = 300
+
+    # Optional web search provider: "brave" or "tavily".
+    search_provider: str = ""
+    search_api_key_env: str = "SEARCH_API_KEY"
+    search_max_results_cap: int = 10
+
+    # Optional AI provider (OpenAI-compatible chat completions).
+    ai_provider: str = "openai_compatible"
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_model: str = ""
+    ai_api_key_env: str = "OPENAI_API_KEY"
+    ai_timeout_s: float = 45.0
+    ai_max_output_tokens: int = 1200
+
+    max_upload_bytes: int = Field(default=2_000_000, ge=1_000)
+
+    @field_validator("database_url")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        value = value.strip()
+        if value.startswith("postgresql://"):
+            value = value.replace("postgresql://", "postgresql+asyncpg://", 1)
+        if value.startswith("postgres://"):
+            value = value.replace("postgres://", "postgresql+asyncpg://", 1)
+        return value
+
+    @field_validator("crawler_mode")
+    @classmethod
+    def _normalize_crawler_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        return normalized if normalized in {"inline", "redis"} else "inline"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def is_sqlite(self) -> bool:
+        return self.database_url.startswith("sqlite")
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self.ai_model.strip()) and bool(os.getenv(self.ai_api_key_env, "").strip())
+
+    @property
+    def ai_api_key(self) -> str:
+        return os.getenv(self.ai_api_key_env, "").strip()
+
+    @property
+    def search_configured(self) -> bool:
+        return self.search_provider.strip().lower() in {"brave", "tavily"} and bool(
+            os.getenv(self.search_api_key_env, "").strip()
+        )
+
+    @property
+    def search_api_key(self) -> str:
+        return os.getenv(self.search_api_key_env, "").strip()
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
