@@ -282,18 +282,35 @@ rate limiting (см. «Остаточные риски»).
   `last_error`) и job не создаётся. AI-эндпоинты с `save_note`/`apply` после ответа провайдера завершают
   read-транзакцию, берут блокировку, перепроверяют право записи и держат её до сохранения note/рёбер; при
   отзыве возвращается `403` без записи. Единый порядок блокировок — workspace → дочерние строки (members;
-  crawl_schedules/reservations/crawl_jobs; crawl_tasks/snapshots/pages; notes/edges). `create_reserved_crawl_job`
-  берёт workspace lock первой и под ней перепроверяет `created_by_user_id` (при отзыве во время DNS/SSRF
-  `validate_target` — `403` без job/резервации); `PUT /schedule` после `validate_target` также берёт lock,
-  перепроверяет право и перечитывает расписание перед записью; HTTP-обработчики, обновляющие workspace
-  вместе с заметками/коллекциями/ручными узлами и связями/проверкой связей/edge PATCH/сменой метаданных или
-  удалением workspace, берут тот же lock первым. Поэтому при отзыве, закоммиченном первым, фоновая операция
-  после получения блокировки видит новую роль и не сохраняет пользовательские данные; при сохранении
-  результата первым отзыв ждёт его commit. Детерминированные тесты проверяют это через отдельную DB-сессию и
-  события синхронизации (SQLite) и реальный PostgreSQL в `test_infra_integration.py`. Legacy-задания/расписания
-  без инициатора разрешены только если workspace ещё не имеет участников (legacy без инициатора) либо имеет
-  активного writer; workspace без активного writer блокируется. Redis хранит только job_id; авторизация всегда
-  перепроверяется по БД перед исполнением.
+  crawl_schedules/reservations/crawl_jobs; crawl_tasks/snapshots/pages; notes/collections/collection_items/edges).
+  `create_reserved_crawl_job` берёт workspace lock первой и под ней перепроверяет `created_by_user_id` (при
+  отзыве во время DNS/SSRF `validate_target` — `403` без job/резервации); `PUT /schedule` после
+  `validate_target` также берёт lock, перепроверяет право и перечитывает расписание перед записью;
+  `POST /schedule/run-now` создаёт job через `create_reserved_crawl_job`, перечитывает расписание под
+  блокировкой и откатывает job, если расписание успели удалить (`422`). Все синхронные workspace-scoped
+  write-маршруты — workspace update/delete, demo seed/reset, notes create/update/delete, collections
+  create/delete и add/remove item, manual nodes/attach/edges, crawl pause/resume/cancel, schedules put/delete,
+  review batch, edge PATCH, members add/update/remove и AI save/apply — берут тот же lock до финальной
+  проверки/изменения и держат его до commit. Для id-only маршрутов заметок, коллекций и crawl job
+  предварительное чтение используется только чтобы узнать `workspace_id`; после получения lock ресурс
+  перезагружается с `populate_existing=True`, проверяется его принадлежность залоченному workspace, затем
+  повторно проверяются существование, членство, активность пользователя и право. Резолверы `authz`
+  (`effective_workspace_role`, `resolve_workspace_access`, `require_resource_workspace`,
+  `authorize_workspace_actor`) обновляют Workspace/User из БД, чтобы `fresh_transaction`/`expire_on_commit=False`
+  не оставляли stale ORM-объекты. Ошибка/исключение после взятия lock закрывает сессию с rollback и
+  освобождает блокировку; это проверено отдельным тестом. Поэтому при отзыве, закоммиченном первым,
+  фоновая или API-операция после получения блокировки видит новую роль и не сохраняет пользовательские
+  данные; при сохранении результата первым отзыв ждёт его commit. Исключения среди изменяющих маршрутов:
+  auth `login/logout/logout-all/change-password/sessions` (уровень аккаунта/сессий, без workspace membership);
+  `POST /auth/register` создаёт аккаунт/сессию, а одноразовое принятие бесхозных workspace выполняет после
+  атомарного `instance_state` claim под workspace lock каждого workspace с повторной проверкой отсутствия
+  участников; `POST /workspaces` (новая работа, у которой ещё нет членства для отзыва; workspace, owner и
+  стартовая коллекция создаются одной транзакцией) и `GET /auth/me` (обновляет только `last_seen_at`).
+  AI-анализ без `save_note` и AI-связи без `apply` ничего не записывают. Детерминированные тесты проверяют
+  оба порядка через отдельные DB-сессии и события синхронизации (SQLite) и реальный PostgreSQL в
+  `test_infra_integration.py`. Legacy-задания/расписания без инициатора разрешены только если workspace ещё
+  не имеет участников (legacy без инициатора) либо имеет активного writer; workspace без активного writer
+  блокируется. Redis хранит только job_id; авторизация всегда перепроверяется по БД перед исполнением.
 - **Миграция и наследование 0.2.x.** `0005_security_multiuser_isolation` создаёт `users`, `sessions`,
   `workspace_members`, `instance_state` и добавляет `created_by_user_id` (nullable FK SET NULL) в `crawl_jobs` и
   `crawl_schedules`; существующие строки сохраняются. Первый зарегистрированный пользователь однократно

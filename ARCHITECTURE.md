@@ -271,9 +271,25 @@ HttpOnly/SameSite=Lax cookie (`atlas_session`), в БД только SHA-256-х�
 uniform 404, нехватка прав → 403, demo-мутация → 409. Глобальные граф/поиск/досье строятся только по
 доступным пользователю не-демо workspace; `attach` разрешён только для уже видимого узла; коллекции
 фильтруют узлы по членству; legacy `workspace_id = NULL` не отдаются. `worker.py`/`CrawlManager`
-(`_prepare_worker`, `_claim_next`) и `scheduler.py` повторно проверяют инициатора (`created_by_user_id`) и
-активного writer; при отзыве job → `failed` + `job_authorization_revoked` + очистка резервации, расписание →
-`disabled`. Redis несёт только job_id и не является источником прав.
+(`_prepare_worker`, `_claim_next`, `_apply_outcome`) и `scheduler.py` повторно проверяют инициатора
+(`created_by_user_id`) и активного writer; при отзыве job → `failed` + `job_authorization_revoked` + очистка
+резервации, расписание → `disabled`. Redis несёт только job_id и не является источником прав.
+
+**Сериализация прав и записи (0.3.0).** Общий `lock_workspace_for_authorization` берёт строку workspace
+(PostgreSQL `SELECT ... FOR UPDATE`, SQLite write lock через `UPDATE workspaces`) и удерживается до commit;
+порядок блокировок — workspace → дочерние строки. `fresh_transaction=True` закрывает предварительную
+read-транзакцию (важно для SQLite WAL), после чего ресурс перезагружается с `populate_existing=True`, а
+резолверы `authz` обновляют Workspace/User из БД. Все синхронные workspace-scoped write-маршруты
+(workspace update/delete, demo seed/reset, notes create/update/delete, collections create/delete/items,
+manual nodes/attach/edges, crawl start/rerun/pause/resume/cancel, schedules put/delete/run-now, review batch,
+edge PATCH, members add/update/remove, AI save/apply) проходят этот протокол; id-only маршруты сначала
+читают только `workspace_id`, затем берут lock, перезагружают ресурс и повторно авторизуют. Ошибка после
+взятия lock закрывает сессию с rollback. Исключения — `login/logout/logout-all/change-password/sessions`
+(уровень аккаунта/сессий) и `POST /workspaces` (новая работа без существующего членства); `register`
+выполняет одноразовое принятие бесхозных workspace после `instance_state` claim под workspace lock каждого
+workspace, read-only запросы не пишут, а `GET /auth/me` обновляет только `last_seen_at`. `run_schedule_now`
+откатывает создание job, если расписание удалено под блокировкой.
+Подробности и остаточные риски — в [SECURITY.md](SECURITY.md).
 
 **Миграция `0005_security_multiuser_isolation`.** Создаёт `users`, `sessions`, `workspace_members`,
 `instance_state`, добавляет nullable `created_by_user_id` (FK SET NULL) в `crawl_jobs`/`crawl_schedules`;
