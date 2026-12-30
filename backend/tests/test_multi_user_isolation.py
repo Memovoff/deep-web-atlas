@@ -8,11 +8,12 @@ from typing import Any
 
 import httpx
 
-from app.models import Collection, Edge, Source, utcnow
+from app.models import Collection, CollectionItem, Edge, Source, utcnow
 from tests.conftest import (
     create_workspace,
     make_settings,
     register_user,
+    running_client,
     running_unsigned_client,
 )
 from tests.test_workspace_isolation import page_html
@@ -354,3 +355,44 @@ async def test_cross_user_routes_never_leak_or_mutate_foreign_resources(tmp_path
             ).status_code == 204
             assert (await bob.get(f"/api/workspaces/{a_id}")).status_code == 404
             assert (await bob.get(f"/api/edges/{edge_id}", params={"workspace_id": a_id})).status_code == 404
+
+
+async def test_export_ignores_collection_items_from_other_workspaces(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    async with running_client(settings) as (client, app):
+        ws_a = await create_workspace(client, "Export A")
+        ws_b = await create_workspace(client, "Export B")
+        a_id, b_id = ws_a["id"], ws_b["id"]
+        node_b = (
+            await client.post(
+                f"/api/workspaces/{b_id}/nodes",
+                json={
+                    "type": "TOPIC",
+                    "title": "B_ONLY_TOPIC",
+                    "description": "B_UNIQUE_DESCRIPTION",
+                },
+            )
+        ).json()["node"]
+        collections = (await client.get(f"/api/workspaces/{a_id}/collections")).json()
+        collection_id = next(item["id"] for item in collections if item["is_default"])
+        async with app.state.session_factory() as session:
+            session.add(
+                CollectionItem(
+                    collection_id=collection_id,
+                    node_id=node_b["id"],
+                    note="B_CROSS_SCOPE_ITEM",
+                    added_at=utcnow(),
+                )
+            )
+            await session.commit()
+
+        listed = (await client.get(f"/api/workspaces/{a_id}/collections")).json()
+        assert all(not collection["items"] for collection in listed)
+        export = await client.get(f"/api/workspaces/{a_id}/export", params={"format": "json"})
+        assert export.status_code == 200
+        dump = json.dumps(export.json(), ensure_ascii=False)
+        assert "B_ONLY_TOPIC" not in dump
+        assert "B_UNIQUE_DESCRIPTION" not in dump
+        assert "B_CROSS_SCOPE_ITEM" not in dump
+        export_b = await client.get(f"/api/workspaces/{b_id}/export", params={"format": "json"})
+        assert "B_ONLY_TOPIC" in export_b.text

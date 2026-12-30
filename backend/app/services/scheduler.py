@@ -31,6 +31,10 @@ from .reservations import (
 
 logger = logging.getLogger("atlas.scheduler")
 
+_SCHEDULE_AUTH_REVOKED_MESSAGE = (
+    "Расписание отключено: у инициатора больше нет прав на изменение исследования."
+)
+
 
 class ScheduleValidationError(ValueError):
     pass
@@ -119,9 +123,7 @@ async def run_due_schedules(
                     .values(
                         enabled=False,
                         status="disabled",
-                        last_error=(
-                            "Расписание отключено: у инициатора больше нет прав на изменение исследования."
-                        ),
+                        last_error=_SCHEDULE_AUTH_REVOKED_MESSAGE,
                         updated_at=moment,
                     )
                 )
@@ -194,6 +196,26 @@ async def run_due_schedules(
             workspace = await session.get(Workspace, workspace_id)
             if schedule is None or workspace is None or workspace.is_demo:
                 await session.rollback()
+                continue
+            # Revalidate after target validation: the initiator may have been
+            # demoted/removed while DNS/SSRF checks were in flight.
+            allowed, denied_reason = await authorize_schedule_execution(session, schedule, workspace)
+            if not allowed:
+                schedule.enabled = False
+                schedule.status = "disabled"
+                schedule.last_error = _SCHEDULE_AUTH_REVOKED_MESSAGE
+                schedule.updated_at = moment
+                await session.commit()
+                log_event(
+                    logger,
+                    "schedule_authorization_revoked",
+                    level=logging.WARNING,
+                    service="scheduler",
+                    crawl_schedule_id=schedule_id,
+                    workspace_id=workspace_id,
+                    result="disabled",
+                    reason=denied_reason,
+                )
                 continue
             try:
                 # Shared reservation mechanism with the manual API: unique per

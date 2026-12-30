@@ -241,18 +241,24 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
     login даёт uniform 401 для неверного пароля/неизвестного/неактивного email; logout/logout-all/смена пароля
     отзывают сессии; смена пароля ротирует cookie. Все небезопасные методы защищённых маршрутов требуют
     `X-CSRF-Token` (domain-separated SHA-256 от raw session token, constant-time); CORS — только allowlist с
-    credentials, без wildcard. Auth-эндпоинты имеют in-memory rate limit (`429` + `Retry-After`), все `/api/*`
+    credentials, без wildcard (валидатор `Settings` отклоняет `*` и не-HTTP origins). Auth-эндпоинты имеют
+    in-memory rate limit (`429` + `Retry-After`), все `/api/*`
     ответы — `Cache-Control: no-store`. Не логируйте пароли/токены/CSRF/cookie; санитайзер редактирует их.
 19. **RBAC и multi-user изоляция (0.3.0).** Роли workspace: `owner` (удаление workspace, назначение/снятие
     владельцев/админов, всё остальное), `admin` (запись, метаданные workspace, управление member/viewer),
     `member` (запись исследовательских данных), `viewer` (только чтение/экспорт). Централизованные резолверы —
     `services/authz.py`; каждый workspace/id-маршрут обязан проверять членство и право: не-член → uniform 404,
     недостаточно прав → 403, demo-мутация → 409 (demo — неявный read-only viewer; удаление/сброс только owner).
-    В workspace всегда ≥1 owner. Глобальный граф/поиск/досье/attach видят только доступные пользователю
-    не-демо работы; legacy NULL-workspace строки недоступны; коллекции фильтруют узлы по членству. Worker и
-    планировщик перед claim/тиком перепроверяют `created_by_user_id` (активный пользователь + право записи);
-    отозванный job → `failed` + событие `job_authorization_revoked` и удаление резервации, расписание →
-    `disabled`; legacy null-инициатор допустим только в workspace без участников или с активным writer.
+    В workspace всегда ≥1 owner; изменения состава/ролей сериализуются блокировкой строки workspace
+    (PostgreSQL `FOR UPDATE` / SQLite write lock) с перепроверкой роли актора и owner_count в той же транзакции.
+    Глобальный граф/поиск/досье/attach видят только доступные пользователю
+    не-демо работы; legacy NULL-workspace строки недоступны; коллекции и экспорт фильтруют узлы по членству.
+    Worker и планировщик перед claim/тиком перепроверяют `created_by_user_id` (активный пользователь + право
+    записи), worker дополнительно — после fetch перед сохранением результата, планировщик — после
+    `validate_target` внутри claim-транзакции, AI save/apply — после ответа провайдера перед записью;
+    отозванный job → `failed` + событие `job_authorization_revoked` и удаление резервации без записи
+    страниц/снимков, расписание → `disabled`, AI → `403` без записи; legacy null-инициатор допустим только
+    в workspace без участников или с активным writer.
     Первый зарегистрированный пользователь однократно принимает бесхозные workspace 0.2.x (включая demo)
     через `instance_state`; последующие — только по приглашению. История и старые данные сохраняются,
     `downgrade 0004` удаляет только auth-таблицы/поля инициаторов.
@@ -343,11 +349,12 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
   legacy NULL, global graph, batch/demo), регрессия resume-in-flight в `test_leases_and_state.py` и frontend
   `src/api/client.test.ts`. 0.3.0-тесты: `test_auth.py` (Argon2id, cookie flags, CSRF, logout/смена пароля/
   отзыв/expire, rate limit, uniform login, отсутствие секретов в логах), `test_membership_roles.py`
-  (owner/admin/member/viewer, последний owner, demo read-only/сброс), `test_multi_user_isolation.py`
-  (A/B на всех маршрутах и id-only, attach, global scope, NULL legacy, коллекции/узлы), `test_authz_background.py`
-  и Redis-тест в `test_infra_integration.py` (revalidation worker/scheduler), `test_migration_0005.py`,
-  обновлённые `test_security_headers.py` (CORS/credentials/cache-control) и frontend `Auth.test.tsx` /
-  `client.test.ts`. Все существующие тесты используют авто-аутентифицированный fixture `conftest.running_client`
+  (owner/admin/member/viewer, последний owner, demo read-only/сброс, конкурентные owner-операции SQLite),
+  `test_multi_user_isolation.py` (A/B на всех маршрутах и id-only, attach, global scope, NULL legacy,
+  коллекции/экспорт), `test_authz_background.py` и Redis-тест в `test_infra_integration.py` (revalidation
+  worker/scheduler, отзыв во время fetch/validate_target, реальный PostgreSQL-тест конкурентных owner-операций),
+  `test_migration_0005.py`, обновлённые `test_security_headers.py` (CORS/credentials/cache-control/валидатор CORS),
+  `test_ai.py` (revalidation после ответа провайдера) и frontend `Auth.test.tsx` / `client.test.ts`. Все существующие тесты используют авто-аутентифицированный fixture `conftest.running_client`
   (CSRF-заголовок выставляется автоматически); для негативных auth-тестов есть `running_unsigned_client`.
   CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis, Alembic downgrade
   0004/0003/0002, frontend, smoke с auth load_check.py и a11y-audit.mjs, docker compose с проверкой

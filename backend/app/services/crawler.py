@@ -1300,6 +1300,10 @@ class CrawlManager:
                 if job is None:
                     await session.rollback()
                     return False
+                allowed, reason = await authorize_job_execution(session, job)
+                if not allowed:
+                    await self._deny_unauthorized_job(session, job, reason)
+                    return False
                 await self._apply_outcome_in_session(session, job_id, task_id, outcome, job=job)
                 await session.commit()
                 return True
@@ -1324,6 +1328,10 @@ class CrawlManager:
                 )
                 if job is None:
                     await session.rollback()
+                    return False
+                allowed, reason = await authorize_job_execution(session, job)
+                if not allowed:
+                    await self._deny_unauthorized_job(session, job, reason)
                     return False
                 task = await session.get(CrawlTask, task_id)
                 if task is not None and job.status in {

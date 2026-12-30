@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import Settings
 from ..enums import EdgeType, VerificationStatus
 from ..models import Node, Note, Page, Workspace, WorkspaceNode, utcnow
+from .authz import authorize_workspace_actor
 from .graph import ensure_edge, node_public
 
 MAX_AI_RESPONSE_BYTES = 512_000
@@ -117,6 +118,27 @@ class AIService:
     def _ensure_configured(self) -> None:
         if not self.settings.ai_configured or not self.settings.ai_base_url.strip():
             raise AINotConfigured()
+
+    async def _ensure_actor_can_write(
+        self,
+        session: AsyncSession,
+        workspace_id: str,
+        actor_user_id: str,
+        *,
+        reset_transaction: bool = True,
+    ) -> None:
+        # Long provider calls happen outside the write transaction; ending the
+        # read transaction and rechecking here prevents persisting AI output
+        # after the initiator lost write access.
+        if reset_transaction:
+            await session.rollback()
+        allowed, _reason = await authorize_workspace_actor(session, workspace_id, actor_user_id)
+        if not allowed:
+            raise AIError(
+                "authorization_revoked",
+                "Доступ к исследованию отозван: сохранение результата остановлено.",
+                status_code=403,
+            )
 
     async def _complete_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         self._ensure_configured()
@@ -215,10 +237,12 @@ class AIService:
         workspace_id: str,
         node_id: str,
         *,
+        actor_user_id: str,
         save_note: bool = False,
     ) -> dict[str, Any]:
         self._ensure_configured()
         workspace, node, node_view, page_text = await self._load_node_context(session, workspace_id, node_id)
+        focus_id = node.id
         node_title = str(node_view["title"])
         node_url = node_view.get("url")
         node_description = node_view.get("description")
@@ -256,6 +280,7 @@ class AIService:
 
         note_id: str | None = None
         if save_note:
+            await self._ensure_actor_can_write(session, workspace_id, actor_user_id)
             lines = [f"AI-черновик (требует проверки, модель {self.settings.ai_model}):", summary]
             if key_points:
                 lines.append("Тезисы:")
@@ -264,8 +289,8 @@ class AIService:
                 lines.append("Гипотезы для проверки:")
                 lines.extend(f"— {item}" for item in hypotheses)
             note = Note(
-                workspace_id=workspace.id,
-                node_id=node.id,
+                workspace_id=workspace_id,
+                node_id=focus_id,
                 body="\n".join(lines)[:8000],
                 created_at=utcnow(),
                 updated_at=utcnow(),
@@ -275,7 +300,7 @@ class AIService:
             note_id = note.id
 
         return {
-            "node_id": node.id,
+            "node_id": focus_id,
             "model": self.settings.ai_model,
             "summary": summary,
             "key_points": key_points,
@@ -292,6 +317,7 @@ class AIService:
         workspace_id: str,
         node_id: str,
         *,
+        actor_user_id: str,
         apply: bool = False,
         max_candidates: int = 20,
     ) -> dict[str, Any]:
@@ -299,6 +325,7 @@ class AIService:
         workspace, focus, focus_view, page_text = await self._load_node_context(
             session, workspace_id, node_id
         )
+        focus_id = focus.id
         rows = (
             await session.execute(
                 select(Node, WorkspaceNode, Page)
@@ -425,6 +452,7 @@ class AIService:
         applied_count = 0
         created_count = 0
         if apply and accepted:
+            await self._ensure_actor_can_write(session, workspace_id, actor_user_id)
             unique_accepted: list[dict[str, Any]] = []
             seen_targets: set[str] = set()
             for item in accepted:
@@ -437,7 +465,7 @@ class AIService:
                 edge, edge_created = await ensure_edge(
                     session,
                     workspace_id=workspace_id,
-                    from_node_id=focus.id,
+                    from_node_id=focus_id,
                     to_node_id=item["candidate_id"],
                     type=EdgeType.HYPOTHESIS,
                     evidence_url=item["evidence_url"],
@@ -468,10 +496,11 @@ class AIService:
                 item["edge_created"] = edge_created
                 applied_count += 1
                 created_count += 1 if edge_created else 0
+            await self._ensure_actor_can_write(session, workspace_id, actor_user_id, reset_transaction=False)
             await session.commit()
 
         return {
-            "node_id": focus.id,
+            "node_id": focus_id,
             "model": self.settings.ai_model,
             "applied": bool(apply),
             "applied_count": applied_count,

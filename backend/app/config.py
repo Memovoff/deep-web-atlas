@@ -115,6 +115,16 @@ class Settings(BaseSettings):
             value = value.replace("postgres://", "postgresql+asyncpg://", 1)
         return value
 
+    @field_validator("cors_origins")
+    @classmethod
+    def _validate_cors_origins(cls, value: str) -> str:
+        origins = [item.strip() for item in value.split(",") if item.strip()]
+        if any("*" in item for item in origins):
+            raise ValueError("CORS_ORIGINS must be an explicit allowlist without wildcards")
+        if any(not item.startswith(("http://", "https://")) for item in origins):
+            raise ValueError("CORS_ORIGINS entries must be http:// or https:// origins")
+        return value
+
     @field_validator("crawler_mode")
     @classmethod
     def _normalize_crawler_mode(cls, value: str) -> str:

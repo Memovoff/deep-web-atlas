@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
+from sqlalchemy import func, select
 
+from app.models import Edge, Note
 from app.services.demo import DEMO_WORKSPACE_ID
-from tests.conftest import create_workspace, make_settings, running_client
+from tests.conftest import (
+    create_workspace,
+    make_settings,
+    register_user,
+    running_client,
+    running_unsigned_client,
+)
 
 
 def _ai_settings(tmp_path: Path, monkeypatch: Any, **overrides: Any):
@@ -385,3 +394,147 @@ async def test_ai_mutations_blocked_on_demo_and_missing_nodes(tmp_path: Path, mo
         missing = await client.post("/api/ai/analyze", json={"workspace_id": ws["id"], "node_id": "missing"})
         assert missing.status_code == 404
         assert called == []
+
+
+async def test_ai_persist_rechecks_write_access_after_provider_call(tmp_path: Path, monkeypatch: Any) -> None:
+    directory = tmp_path / "ai-revoke"
+    directory.mkdir()
+    analyze_started = asyncio.Event()
+    analyze_release = asyncio.Event()
+    relations_started = asyncio.Event()
+    relations_release = asyncio.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            analyze_started.set()
+            await asyncio.wait_for(analyze_release.wait(), timeout=10)
+            return _chat(
+                {
+                    "summary": "Проверяемый вывод AI о странице.",
+                    "key_points": [],
+                    "topics": [],
+                    "hypotheses": [],
+                }
+            )
+        relations_started.set()
+        await asyncio.wait_for(relations_release.wait(), timeout=10)
+        return _chat(
+            {
+                "suggestions": [
+                    {
+                        "candidate_index": 1,
+                        "relation_type": "ABOUT",
+                        "rationale": "Кандидат связан с фокусом по описанию.",
+                        "evidence_quote": "Кандидат: отчёт о качестве воздуха.",
+                        "confidence": 0.25,
+                    }
+                ]
+            }
+        )
+
+    settings = _ai_settings(
+        directory,
+        monkeypatch,
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+    )
+    async with running_unsigned_client(settings, ai_transport=httpx.MockTransport(handler)) as (owner, app):
+        await register_user(
+            owner,
+            email="ai-owner@example.test",
+            display_name="AI Owner",
+            password="OwnerPassw0rd!1",
+        )
+        ws = await create_workspace(owner, "AI revocation")
+        ws_id = ws["id"]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as member:
+            member_data = await register_user(
+                member,
+                email="ai-member@example.test",
+                display_name="AI Member",
+                password="MemberPassw0rd!1",
+            )
+            member_id = member_data["user"]["id"]
+            added = await owner.post(
+                f"/api/workspaces/{ws_id}/members",
+                json={"email": "ai-member@example.test", "role": "member"},
+            )
+            assert added.status_code == 201
+            focus = (
+                await owner.post(
+                    f"/api/workspaces/{ws_id}/nodes",
+                    json={
+                        "type": "TOPIC",
+                        "title": "Фокус",
+                        "url": "https://ai-revoke.test/focus",
+                        "description": "Фокус: проверяемая страница о качестве воздуха.",
+                    },
+                )
+            ).json()["node"]
+            candidate = (
+                await owner.post(
+                    f"/api/workspaces/{ws_id}/nodes",
+                    json={
+                        "type": "TOPIC",
+                        "title": "Кандидат",
+                        "description": "Кандидат: отчёт о качестве воздуха.",
+                    },
+                )
+            ).json()["node"]
+
+            analyze_task = asyncio.create_task(
+                member.post(
+                    "/api/ai/analyze",
+                    json={"workspace_id": ws_id, "node_id": focus["id"], "save_note": True},
+                )
+            )
+            await asyncio.wait_for(analyze_started.wait(), timeout=5)
+            demoted = await owner.patch(
+                f"/api/workspaces/{ws_id}/members/{member_id}", json={"role": "viewer"}
+            )
+            assert demoted.status_code == 200
+            analyze_release.set()
+            analyze_response = await asyncio.wait_for(analyze_task, timeout=5)
+            assert analyze_response.status_code == 403, analyze_response.text
+            assert "Доступ" in analyze_response.json()["detail"]
+            async with app.state.session_factory() as session:
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Note).where(Note.workspace_id == ws_id)
+                    )
+                    == 0
+                )
+
+            restored = await owner.patch(
+                f"/api/workspaces/{ws_id}/members/{member_id}", json={"role": "member"}
+            )
+            assert restored.status_code == 200
+            relations_task = asyncio.create_task(
+                member.post(
+                    "/api/ai/relations",
+                    json={"workspace_id": ws_id, "node_id": focus["id"], "apply": True},
+                )
+            )
+            await asyncio.wait_for(relations_started.wait(), timeout=5)
+            demoted_again = await owner.patch(
+                f"/api/workspaces/{ws_id}/members/{member_id}", json={"role": "viewer"}
+            )
+            assert demoted_again.status_code == 200
+            relations_release.set()
+            relations_response = await asyncio.wait_for(relations_task, timeout=5)
+            assert relations_response.status_code == 403, relations_response.text
+            assert "Доступ" in relations_response.json()["detail"]
+            async with app.state.session_factory() as session:
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Edge).where(Edge.workspace_id == ws_id)
+                    )
+                    == 0
+                )
+            assert calls == 2
+            assert candidate["id"] != focus["id"]

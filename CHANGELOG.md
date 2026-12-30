@@ -45,6 +45,14 @@
   `failed` с событием `job_authorization_revoked`, задачи — в `skipped`, резервация удаляется; расписание
   отключается (`disabled`, безопасный `last_error`). Legacy-задачи без инициатора допускаются только для
   workspace без участников или с активным writer. Redis хранит только job_id; права всегда проверяются по БД.
+- **Аудит безопасности и гонок (0.3.0).** Изменения состава/ролей workspace сериализуются блокировкой строки
+  workspace (PostgreSQL `FOR UPDATE`, SQLite write lock) с повторной проверкой роли актора и `owner_count` в
+  той же транзакции — одновременные удаление/понижение владельцев не могут оставить workspace без owner.
+  Worker перепроверяет писателя после сетевого fetch перед сохранением результата (включая ветку ошибки
+  persist), планировщик — после `validate_target` внутри claim-транзакции, AI с `save_note`/`apply` — после
+  ответа провайдера перед записью; при отзыве данные не сохраняются. Экспорт коллекций фильтрует элементы по
+  `WorkspaceNode`, `CORS_ORIGINS` отклоняет wildcard/не-HTTP origins. Добавлены детерминированные тесты на
+  отзыв прав во время fetch/validate_target/AI-вызова и реальный PostgreSQL-тест конкурентных owner-операций.
 - **Миграция `0005_security_multiuser_isolation`.** Таблицы `users`, `sessions`, `workspace_members`,
   `instance_state` (singleton) и колонки/индексы `created_by_user_id` в `crawl_jobs`/`crawl_schedules`.
   Первый зарегистрированный пользователь однократно (атомарный `UPDATE instance_state`) получает `owner` всех
@@ -65,12 +73,14 @@
 
 - Backend: `tests/test_auth.py` (Argon2id, cookie-флаги, CSRF, logout/смена пароля/отзыв/истечение, rate limit,
   uniform login, отсутствие секретов в логах), `tests/test_membership_roles.py` (матрица ролей, последний
-  owner, demo read-only/сброс), `tests/test_multi_user_isolation.py` (A/B на всех API/id-маршрутах, attach,
-  глобальные границы, NULL legacy, коллекции), `tests/test_authz_background.py` + Redis-тест в
-  `test_infra_integration.py` (revalidation worker/scheduler), `tests/test_migration_0005.py` (сохранение
-  0.2.x, первый пользователь, NULL legacy, downgrade/upgrade), обновлённые `test_security_headers.py`
-  (CORS/credentials/no-store). Существующие тесты переведены на авто-аутентифицированный fixture с CSRF;
-  добавлен `running_unsigned_client` для негативных проверок.
+  owner, demo read-only/сброс, конкурентные self-removal SQLite), `tests/test_multi_user_isolation.py`
+  (A/B на всех API/id-маршрутах, attach, глобальные границы, NULL legacy, коллекции/экспорт),
+  `tests/test_authz_background.py` + Redis-тест в `test_infra_integration.py` (revalidation worker/scheduler,
+  отзыв во время fetch/validate_target, реальный PostgreSQL-тест конкурентных owner-операций),
+  `tests/test_migration_0005.py` (сохранение 0.2.x, первый пользователь, NULL legacy, downgrade/upgrade),
+  обновлённые `test_security_headers.py` (CORS/credentials/no-store/валидатор CORS), `test_ai.py`
+  (revalidation после ответа провайдера). Существующие тесты переведены на авто-аутентифицированный fixture
+  с CSRF; добавлен `running_unsigned_client` для негативных проверок.
 - Frontend: `src/Auth.test.tsx` (вход/регистрация/ошибка входа/смена пароля/logout-all/очистка состояния между
   пользователями/401-истечение сессии), расширен `src/api/client.test.ts` (credentials, CSRF на мутациях,
   обработчик 401); обновлены `App.test.tsx` (auth/me mock и роли) и общие тесты.
@@ -86,7 +96,7 @@
 
 ### Проверено локально (0.3.0)
 
-- Backend: `pytest` — **148 passed, 5 skipped** (skip — реальные PostgreSQL/Redis тесты, выполняются в CI);
+- Backend: `pytest` — **154 passed, 6 skipped** (skip — реальные PostgreSQL/Redis тесты, выполняются в CI);
   `ruff check`, `ruff format --check`, `bandit`, `pip-audit` — без замечаний; SQLite Alembic
   `upgrade head`/`check`/`downgrade 0004`/`upgrade`/`downgrade 0003/0002`/`upgrade` — PASS.
 - Frontend: `npm run typecheck`, `vitest` — **52 passed**, `npm run build`, `npm audit --audit-level=high` —

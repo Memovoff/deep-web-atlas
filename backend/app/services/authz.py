@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..enums import WorkspaceRole
@@ -30,6 +30,36 @@ MUTATION_BLOCKED_DEMO = (
 )
 
 WRITE_ROLES = frozenset({WorkspaceRole.MEMBER.value, WorkspaceRole.ADMIN.value, WorkspaceRole.OWNER.value})
+
+
+async def lock_workspace_for_authorization(
+    session: AsyncSession,
+    workspace_id: str,
+    *,
+    fresh_transaction: bool = False,
+) -> None:
+    """Serialize authorization-sensitive workspace mutations across DBs.
+
+    PostgreSQL takes a row lock on the workspace row; SQLite ignores
+    SELECT ... FOR UPDATE, so we acquire its write lock with a real UPDATE.
+    With ``fresh_transaction`` the caller's preliminary read transaction is
+    closed first, so SQLite starts a write transaction instead of trying to
+    upgrade an old WAL snapshot. Membership handlers and demo seed/reset use
+    this before re-resolving roles and owner counts in the same transaction.
+    """
+    if fresh_transaction and session.in_transaction():
+        await session.commit()
+    dialect = session.get_bind().dialect.name
+    if dialect == "sqlite":
+        await session.execute(
+            update(Workspace)
+            .where(Workspace.id == workspace_id)
+            .values(updated_at=Workspace.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        await session.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
+
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     WorkspaceRole.VIEWER.value: frozenset({"read"}),
@@ -257,11 +287,12 @@ async def workspace_has_active_writer(session: AsyncSession, workspace_id: str) 
     return row is not None
 
 
-async def _authorize_actor(
+async def authorize_workspace_actor(
     session: AsyncSession,
     workspace_id: str,
     actor_user_id: str,
 ) -> tuple[bool, str]:
+    """Check that an actor is active and still has write access to the workspace."""
     workspace = await session.get(Workspace, workspace_id)
     if workspace is None:
         return False, "workspace_missing"
@@ -279,7 +310,7 @@ async def _authorize_actor(
 async def authorize_job_execution(session: AsyncSession, job: CrawlJob) -> tuple[bool, str]:
     """Revalidate a job's initiating user/workspace before worker execution."""
     if job.created_by_user_id:
-        return await _authorize_actor(session, job.workspace_id, job.created_by_user_id)
+        return await authorize_workspace_actor(session, job.workspace_id, job.created_by_user_id)
     workspace = await session.get(Workspace, job.workspace_id)
     if workspace is None:
         return False, "workspace_missing"
@@ -305,7 +336,7 @@ async def authorize_schedule_execution(
     if workspace.is_demo:
         return False, "demo_read_only"
     if schedule.created_by_user_id:
-        return await _authorize_actor(session, workspace.id, schedule.created_by_user_id)
+        return await authorize_workspace_actor(session, workspace.id, schedule.created_by_user_id)
     has_member = await session.scalar(
         select(WorkspaceMember.user_id).where(WorkspaceMember.workspace_id == workspace.id).limit(1)
     )

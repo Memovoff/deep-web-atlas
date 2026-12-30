@@ -40,12 +40,13 @@ from ..services.authz import (
     accessible_workspace_ids,
     accessible_workspaces,
     explicit_workspace_role,
+    lock_workspace_for_authorization,
     require_workspace_admin,
     require_workspace_owner,
     require_workspace_read,
     require_workspace_write,
 )
-from ..services.demo import seed_demo
+from ..services.demo import DEMO_WORKSPACE_ID, seed_demo
 from ..services.graph import (
     edge_public,
     ensure_edge,
@@ -189,7 +190,8 @@ async def delete_workspace(workspace_id: str, session: SessionDep, user: Current
 async def seed_demo_endpoint(
     session: SessionDep, user: CurrentUserDep, reset: bool = False
 ) -> dict[str, Any]:
-    existing = await session.get(Workspace, "demo-atlas-workspace")
+    await lock_workspace_for_authorization(session, DEMO_WORKSPACE_ID, fresh_transaction=True)
+    existing = await session.get(Workspace, DEMO_WORKSPACE_ID)
     existing_role: WorkspaceRole | None = None
     if existing is not None:
         existing_role = await explicit_workspace_role(session, existing.id, user.id)
@@ -812,6 +814,9 @@ async def add_member(
     session: SessionDep,
     user: CurrentUserDep,
 ) -> dict[str, Any]:
+    # Serialize membership changes on the workspace row before re-resolving the
+    # actor's role, checking duplicates, or mutating ownership (P0/P1 race).
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, actor_role = await require_workspace_admin(
         session, workspace_id, user, permission="manage_members"
     )
@@ -852,6 +857,7 @@ async def update_member(
     session: SessionDep,
     user: CurrentUserDep,
 ) -> dict[str, Any]:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, actor_role = await require_workspace_admin(
         session, workspace_id, user, permission="manage_members"
     )
@@ -892,6 +898,7 @@ async def remove_member(
     session: SessionDep,
     user: CurrentUserDep,
 ) -> Response:
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
     workspace, actor_role = await require_workspace_admin(
         session, workspace_id, user, permission="manage_members"
     )

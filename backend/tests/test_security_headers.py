@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import httpx
+import pytest
+from pydantic import ValidationError
 
+from app.config import Settings
 from app.main import CONTENT_SECURITY_POLICY
 
 
@@ -64,3 +67,11 @@ async def test_spa_root_gets_security_headers(client: httpx.AsyncClient) -> None
     root = await client.get("/")
     assert root.status_code == 200
     assert root.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
+
+
+def test_cors_origins_reject_wildcards_and_require_http_origins() -> None:
+    for value in ("*", "https://app.example,*", "null", "javascript:alert(1)"):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, cors_origins=value)
+    allowed = Settings(_env_file=None, cors_origins="https://app.example,http://localhost:5173")
+    assert allowed.cors_origin_list == ["https://app.example", "http://localhost:5173"]

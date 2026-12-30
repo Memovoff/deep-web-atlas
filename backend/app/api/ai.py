@@ -38,6 +38,7 @@ async def ai_analyze(
             session,
             body.workspace_id,
             body.node_id,
+            actor_user_id=user.id,
             save_note=body.save_note,
         )
     except AIError as exc:
@@ -57,6 +58,7 @@ async def ai_relations(
             session,
             body.workspace_id,
             body.node_id,
+            actor_user_id=user.id,
             apply=body.apply,
         )
     except AIError as exc:

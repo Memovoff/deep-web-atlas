@@ -11,10 +11,15 @@ import httpx
 from sqlalchemy import func, select
 
 from app.models import (
+    CrawlEvent,
     CrawlJob,
     CrawlReservation,
     CrawlSchedule,
     CrawlTask,
+    Edge,
+    Node,
+    Page,
+    PageSnapshot,
     Workspace,
     WorkspaceMember,
     utcnow,
@@ -261,3 +266,188 @@ async def test_workspace_without_active_writer_blocks_legacy_job(tmp_path: Path)
                 lambda item: item["status"] in {"failed", "cancelled", "completed"},
             )
             assert allowed_view["status"] == "completed"
+
+
+async def test_crawler_revocation_during_blocked_fetch_discards_result(tmp_path: Path) -> None:
+    """A mid-fetch demotion must prevent the fetched outcome from being persisted."""
+    directory = tmp_path / "inflight-revocation"
+    directory.mkdir()
+    url = "https://authz-bg.test/in-flight"
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    async def on_fetch(target: str, _fetcher: Any) -> None:
+        if target == url:
+            fetch_started.set()
+            await asyncio.wait_for(release_fetch.wait(), timeout=10)
+
+    fetcher = FakeCrawlerFetcher(
+        pages={url: {"html": page_html("In-flight", "In-flight desc", "In-flight content " * 20)}},
+        on_fetch=on_fetch,
+    )
+    settings = make_settings(directory, scheduler_enabled=False, queue_reconcile_interval_s=0)
+    async with running_unsigned_client(settings, fetcher=fetcher) as (owner, app):
+        await register_user(owner, **OWNER)
+        ws = await create_workspace(owner, "In-flight revocation")
+        ws_id = ws["id"]
+        async with await _new_client(app) as member:
+            member_data = await register_user(member, **MEMBER)
+            member_id = member_data["user"]["id"]
+            added = await owner.post(
+                f"/api/workspaces/{ws_id}/members",
+                json={"email": MEMBER["email"], "role": "member"},
+            )
+            assert added.status_code == 201
+            started = await member.post(
+                f"/api/workspaces/{ws_id}/crawl",
+                json={
+                    "url": url,
+                    "max_depth": 0,
+                    "max_pages": 1,
+                    "max_pages_per_domain": 1,
+                    "follow_external": False,
+                    "request_delay_ms": 250,
+                },
+            )
+            assert started.status_code == 201, started.text
+            job_id = started.json()["id"]
+            await asyncio.wait_for(fetch_started.wait(), timeout=5)
+            control = app.state.crawl_manager._controls.get(job_id)
+            assert control is not None and control.task is not None
+            worker_task = control.task
+            assert url in fetcher.calls
+            # The fetch is blocked in flight; revoke write access before releasing it.
+            demoted = await owner.patch(
+                f"/api/workspaces/{ws_id}/members/{member_id}", json={"role": "viewer"}
+            )
+            assert demoted.status_code == 200
+            release_fetch.set()
+            await asyncio.wait_for(worker_task, timeout=5)
+
+            async with app.state.session_factory() as session:
+                job = await session.get(CrawlJob, job_id)
+                assert job is not None
+                assert job.status == "failed"
+                assert job.error is not None and "Доступ" in job.error
+                assert job.finished_at is not None
+                assert job.worker_id is None and job.lease_until is None
+                assert (job.pages_fetched, job.pages_failed, job.pages_skipped) == (0, 0, 0)
+                assert await session.get(CrawlReservation, ws_id) is None
+                tasks = (await session.scalars(select(CrawlTask).where(CrawlTask.job_id == job_id))).all()
+                assert len(tasks) == 1
+                assert tasks[0].status == "skipped"
+                assert tasks[0].error == "authorization_revoked"
+                assert tasks[0].processed_at is not None
+                events = (await session.scalars(select(CrawlEvent).where(CrawlEvent.job_id == job_id))).all()
+                revoked = [e for e in events if e.event_type == "job_authorization_revoked"]
+                assert len(revoked) == 1
+                assert revoked[0].data.get("reason") == "initiator_no_write_access"
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Page).where(Page.workspace_id == ws_id)
+                    )
+                    == 0
+                )
+                assert (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(PageSnapshot)
+                        .where(PageSnapshot.workspace_id == ws_id)
+                    )
+                    == 0
+                )
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Edge).where(Edge.workspace_id == ws_id)
+                    )
+                    == 0
+                )
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(Node).where(Node.canonical_key == url)
+                    )
+                    == 0
+                )
+
+
+async def test_scheduler_rechecks_revocation_after_target_validation(tmp_path: Path) -> None:
+    """A demotion while the target is being validated must disable the schedule."""
+    directory = tmp_path / "scheduler-revocation"
+    directory.mkdir()
+    url = "https://schedule-authz.test/"
+    fetcher = FakeCrawlerFetcher(pages={url: {"html": page_html("Schedule", "desc", "content " * 20)}})
+    settings = make_settings(directory, scheduler_enabled=False, queue_reconcile_interval_s=0)
+    async with running_unsigned_client(settings, fetcher=fetcher) as (owner, app):
+        await register_user(owner, **OWNER)
+        ws = await create_workspace(owner, "Scheduler revocation")
+        ws_id = ws["id"]
+        async with await _new_client(app) as member:
+            member_data = await register_user(member, **MEMBER)
+            member_id = member_data["user"]["id"]
+            added = await owner.post(
+                f"/api/workspaces/{ws_id}/members",
+                json={"email": MEMBER["email"], "role": "member"},
+            )
+            assert added.status_code == 201
+            saved = await member.put(
+                f"/api/workspaces/{ws_id}/schedule",
+                json={
+                    "enabled": True,
+                    "root_url": url,
+                    "interval_minutes": 60,
+                    "timezone": "UTC",
+                    "max_depth": 0,
+                    "max_pages": 1,
+                    "max_pages_per_domain": 1,
+                    "follow_external": False,
+                    "request_delay_ms": 250,
+                },
+            )
+            assert saved.status_code == 200, saved.text
+            schedule_id = saved.json()["id"]
+            moment = utcnow().replace(microsecond=0) + timedelta(minutes=2)
+            async with app.state.session_factory() as session:
+                schedule = await session.get(CrawlSchedule, schedule_id)
+                assert schedule is not None
+                schedule.next_run_at = moment - timedelta(minutes=1)
+                await session.commit()
+
+            started_validation = asyncio.Event()
+            release_validation = asyncio.Event()
+            original_resolve = fetcher.resolve_public
+
+            async def resolve_public(host: str, port: int) -> list[str]:
+                if host == "schedule-authz.test":
+                    started_validation.set()
+                    await asyncio.wait_for(release_validation.wait(), timeout=10)
+                return await original_resolve(host, port)
+
+            fetcher.resolve_public = resolve_public  # type: ignore[method-assign]
+
+            tick = asyncio.create_task(
+                run_due_schedules(
+                    app.state.session_factory,
+                    settings,
+                    app.state.crawl_manager,
+                    now=moment,
+                )
+            )
+            await asyncio.wait_for(started_validation.wait(), timeout=5)
+            demoted = await owner.patch(
+                f"/api/workspaces/{ws_id}/members/{member_id}", json={"role": "viewer"}
+            )
+            assert demoted.status_code == 200
+            release_validation.set()
+            started_ids = await asyncio.wait_for(tick, timeout=5)
+            assert started_ids == []
+            async with app.state.session_factory() as session:
+                schedule = await session.get(CrawlSchedule, schedule_id)
+                assert schedule is not None
+                assert schedule.enabled is False
+                assert schedule.status == "disabled"
+                assert "прав" in (schedule.last_error or "")
+                job_count = await session.scalar(
+                    select(func.count()).select_from(CrawlJob).where(CrawlJob.workspace_id == ws_id)
+                )
+                assert job_count == 0
+                assert await session.get(CrawlReservation, ws_id) is None

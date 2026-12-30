@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 
+from app.models import WorkspaceMember
 from tests.conftest import (
     create_workspace,
     make_settings,
@@ -315,3 +318,55 @@ async def test_demo_is_shared_read_only_for_other_authenticated_users(tmp_path: 
             assert other_after_reset["role"] == "viewer"
             # Original owner can still manage/delete demo.
             assert (await owner.delete(f"/api/workspaces/{demo_id}")).status_code == 204
+
+
+async def test_concurrent_owner_removals_leave_one_owner_on_sqlite(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    async with running_unsigned_client(settings) as (first, app):
+        first_data = await register_user(
+            first,
+            email="race-owner1@example.test",
+            display_name="Race Owner One",
+            password="OwnerOnePassw0rd!1",
+        )
+        first_id = first_data["user"]["id"]
+        ws = await create_workspace(first, "Owner race")
+        ws_id = ws["id"]
+        async with await _new_client(app) as second:
+            second_data = await register_user(
+                second,
+                email="race-owner2@example.test",
+                display_name="Race Owner Two",
+                password="OwnerTwoPassw0rd!2",
+            )
+            second_id = second_data["user"]["id"]
+            added = await first.post(
+                f"/api/workspaces/{ws_id}/members",
+                json={"email": "race-owner2@example.test", "role": "owner"},
+            )
+            assert added.status_code == 201
+            first_response, second_response = await asyncio.gather(
+                first.delete(f"/api/workspaces/{ws_id}/members/{first_id}"),
+                second.delete(f"/api/workspaces/{ws_id}/members/{second_id}"),
+            )
+            statuses = {
+                first_id: first_response.status_code,
+                second_id: second_response.status_code,
+            }
+            assert sorted(statuses.values()) == [204, 409], statuses
+            remaining_id = next(user_id for user_id, code in statuses.items() if code == 409)
+            async with app.state.session_factory() as session:
+                members = (
+                    await session.scalars(
+                        select(WorkspaceMember).where(WorkspaceMember.workspace_id == ws_id)
+                    )
+                ).all()
+                assert len(members) == 1
+                assert members[0].user_id == remaining_id
+                assert members[0].role == "owner"
+            remaining = first if remaining_id == first_id else second
+            removed = second if remaining_id == first_id else first
+            remaining_view = await remaining.get(f"/api/workspaces/{ws_id}")
+            assert remaining_view.status_code == 200
+            assert remaining_view.json()["role"] == "owner"
+            assert (await removed.get(f"/api/workspaces/{ws_id}")).status_code == 404
