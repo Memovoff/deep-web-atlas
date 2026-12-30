@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import func, select
 
 from ..enums import JobStatus
-from ..models import CrawlJob, Node, PageSnapshot, PageSnapshotLink, utcnow
+from ..models import CrawlJob, Node, PageSnapshot, PageSnapshotLink, WorkspaceNode, utcnow
 from ..services.crawler import serialize_job
 from ..services.graph import iso_utc, load_node_contexts, node_public
 from .deps import SessionDep, SettingsDep
@@ -64,6 +64,16 @@ async def node_history(
     if not workspace_id:
         raise HTTPException(status_code=422, detail="Для истории страницы нужен workspace_id")
     workspace = await get_workspace_or_404(session, workspace_id)
+    # Workspace membership check: a node that exists in another workspace (or
+    # does not exist at all) gets the same uniform 404 without disclosure.
+    member = await session.scalar(
+        select(WorkspaceNode.node_id).where(
+            WorkspaceNode.workspace_id == workspace.id,
+            WorkspaceNode.node_id == node_id,
+        )
+    )
+    if member is None:
+        raise HTTPException(status_code=404, detail="Узел не найден")
     node = await session.get(Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="Узел не найден")
@@ -100,8 +110,17 @@ async def node_history(
 
 
 @router.get("/snapshots/{snapshot_id}")
-async def snapshot_detail(snapshot_id: str, session: SessionDep) -> dict[str, Any]:
-    snapshot = await session.get(PageSnapshot, snapshot_id)
+async def snapshot_detail(
+    snapshot_id: str, session: SessionDep, workspace_id: str | None = None
+) -> dict[str, Any]:
+    if not workspace_id:
+        raise HTTPException(status_code=422, detail="Для снимка нужен workspace_id")
+    snapshot = await session.scalar(
+        select(PageSnapshot).where(
+            PageSnapshot.id == snapshot_id,
+            PageSnapshot.workspace_id == workspace_id,
+        )
+    )
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Снимок не найден")
     links = (

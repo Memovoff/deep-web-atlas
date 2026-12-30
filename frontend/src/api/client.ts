@@ -187,8 +187,12 @@ export const api = {
         limit,
       }),
     ),
-  snapshot: (snapshotId: string) =>
-    request<PageSnapshot>(`/api/snapshots/${encodeURIComponent(snapshotId)}`),
+  snapshot: (snapshotId: string, workspaceId: string) =>
+    request<PageSnapshot>(
+      withQuery(`/api/snapshots/${encodeURIComponent(snapshotId)}`, {
+        workspace_id: workspaceId,
+      }),
+    ),
   compareCrawls: (workspaceId: string, baseJobId: string, headJobId: string) =>
     request<CompareResponse>(
       withQuery(`/api/workspaces/${encodeURIComponent(workspaceId)}/compare`, {

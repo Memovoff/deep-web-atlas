@@ -105,7 +105,9 @@ async def test_snapshots_conditional_get_304_failures_and_availability(tmp_path:
         assert first_snapshot["outcome"] == "fetched"
         assert first_snapshot["title"] == "TITLE_1"
         assert first_snapshot["links_count"] == 1
-        detail = (await client.get(f"/api/snapshots/{first_snapshot['id']}")).json()
+        detail = (
+            await client.get(f"/api/snapshots/{first_snapshot['id']}", params={"workspace_id": ws_id})
+        ).json()
         assert detail["links"][0]["normalized_url"] == "https://snap.test/next"
         assert detail["text_excerpt"]
         first_snapshot_id = first_snapshot["id"]
@@ -141,11 +143,15 @@ async def test_snapshots_conditional_get_304_failures_and_availability(tmp_path:
         assert snap_304["http_status"] == 304
         assert snap_304["content_hash"] == first_hash
         assert snap_304["links_count"] == 1
-        snap_304_detail = (await client.get(f"/api/snapshots/{snap_304['id']}")).json()
+        snap_304_detail = (
+            await client.get(f"/api/snapshots/{snap_304['id']}", params={"workspace_id": ws_id})
+        ).json()
         assert snap_304_detail["links"][0]["normalized_url"] == "https://snap.test/next"
         assert snap_304_detail["links"][0]["meta"].get("not_modified_check") is True
         # Old snapshot is immutable.
-        old_detail = (await client.get(f"/api/snapshots/{first_snapshot_id}")).json()
+        old_detail = (
+            await client.get(f"/api/snapshots/{first_snapshot_id}", params={"workspace_id": ws_id})
+        ).json()
         assert old_detail["title"] == "TITLE_1"
         assert old_detail["content_hash"] == first_snapshot_hash
         assert old_detail["outcome"] == "fetched"
@@ -167,9 +173,13 @@ async def test_snapshots_conditional_get_304_failures_and_availability(tmp_path:
         assert snap_changed["outcome"] == "fetched"
         assert snap_changed["title"] == "TITLE_2"
         assert snap_changed["content_hash"] != first_hash
-        detail3 = (await client.get(f"/api/snapshots/{snap_changed['id']}")).json()
+        detail3 = (
+            await client.get(f"/api/snapshots/{snap_changed['id']}", params={"workspace_id": ws_id})
+        ).json()
         assert [link["normalized_url"] for link in detail3["links"]] == ["https://snap.test/other"]
-        old_detail2 = (await client.get(f"/api/snapshots/{first_snapshot_id}")).json()
+        old_detail2 = (
+            await client.get(f"/api/snapshots/{first_snapshot_id}", params={"workspace_id": ws_id})
+        ).json()
         assert old_detail2["title"] == "TITLE_1"
 
         # Prepare a manual edge referencing this page for stale-observation checks.

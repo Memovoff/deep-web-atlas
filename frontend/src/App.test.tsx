@@ -982,8 +982,12 @@ function createFakeApi(options?: {
     }
     const snapshotMatch = /^\/api\/snapshots\/([^/]+)$/.exec(path);
     if (method === 'GET' && snapshotMatch) {
+      const snapshotWorkspace = url.searchParams.get('workspace_id');
+      if (!snapshotWorkspace) return json({ detail: 'Для снимка нужен workspace_id' }, 422);
       const snapshot = state.snapshotDetails[decodeURIComponent(snapshotMatch[1])];
-      return snapshot ? json(snapshot) : json({ detail: 'Снимок не найден' }, 404);
+      return snapshot && snapshot.workspace_id === snapshotWorkspace
+        ? json(snapshot)
+        : json({ detail: 'Снимок не найден' }, 404);
     }
 
     const reviewQueueMatch = /^\/api\/workspaces\/([^/]+)\/review-queue$/.exec(path);
@@ -1571,7 +1575,7 @@ describe('DEEP WEB ATLAS interface', () => {
 
   it('shows snapshot history with 304 and failure observations for a local page', async () => {
     const user = userEvent.setup();
-    createFakeApi();
+    const api = createFakeApi();
     renderAt('/w/ws-1');
 
     await screen.findByRole('heading', { name: 'Климатические данные', level: 1 });
@@ -1592,6 +1596,11 @@ describe('DEEP WEB ATLAS interface', () => {
       await within(dossier).findByText(/Текст из прошлого успешного снимка/),
     ).toBeInTheDocument();
     expect(within(dossier).getByText(/Ссылки снимка \(1\)/)).toBeInTheDocument();
+    expect(
+      api.state.calls.some(
+        (call) => call.method === 'GET' && call.url === '/api/snapshots/snap-304?workspace_id=ws-1',
+      ),
+    ).toBe(true);
   });
 
   it('validates, saves and runs a crawl schedule', async () => {

@@ -687,7 +687,13 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     [workspaceId],
   );
 
-  const fetchSnapshot = useCallback(async (snapshotId: string) => api.snapshot(snapshotId), []);
+  const fetchSnapshot = useCallback(
+    async (snapshotId: string) => {
+      if (!workspaceId) throw new Error('Снимок доступен в локальном исследовании');
+      return api.snapshot(snapshotId, workspaceId);
+    },
+    [workspaceId],
+  );
 
   const prefillCrawl = useCallback(
     (url: string) => {

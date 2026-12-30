@@ -377,6 +377,8 @@ export interface CrawlJob {
   error: string | null;
   config?: Record<string, unknown>;
   rerun_of?: string | null;
+  enqueued_at?: string | null;
+  queue_error?: string | null;
   created_at: string | null;
   started_at: string | null;
   finished_at: string | null;
