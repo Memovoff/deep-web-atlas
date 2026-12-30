@@ -36,23 +36,39 @@
 - **UI аутентификации.** `AuthScreen` (вход/регистрация, безопасные ошибки, тема, 390px), `AccountDialog`
   (профиль, смена пароля, выход, выход на всех устройствах), индикатор загрузки сессии и кнопка выхода в
   `TopBar`; `api/client.ts` использует `credentials: 'include'` и CSRF-токен из памяти (не localStorage);
-  глобальный обработчик 401 очищает состояние. Logout/смена пользователя/истёкшая сессия сбрасывают граф,
-  досье, заметки, коллекции, задания, фильтры, selection/history, sequence-счётчики и
+  глобальный обработчик 401 очищает состояние и показывает сообщение об истёкшей сессии. `logout`/`logoutAll`
+  возвращают результат (`server_revoked`/`session_expired`/`failed`): локальные данные и CSRF очищаются только
+  при подтверждённом ответе сервера или через обработчик истёкшей сессии; при сетевой ошибке, `403` CSRF или
+  `5xx` пользователь остаётся в системе, видит честную ошибку и может повторить запрос. `AccountDialog`
+  показывает pending/disabled/`aria-busy`, ошибку `role=alert` и кнопку повтора отдельно для выхода и выхода на
+  всех устройствах; `TopBar` показывает pending и error toast. Выход/смена пользователя/истёкшая сессия
+  сбрасывают граф, досье, заметки, коллекции, задания, фильтры, selection/history, sequence-счётчики и
   `localStorage.atlas.lastWorkspace`. Viewer/не-owner не видят удаление/обходы в UI (сервер всё равно проверяет).
-- **Worker/scheduler revalidation.** `crawl_jobs.created_by_user_id`/`crawl_schedules.created_by_user_id`
-  (nullable FK SET NULL) заполняются API; `CrawlManager` перед claim/подготовкой и `scheduler` перед тиком
-  проверяют активность пользователя, не-demo workspace и право записи. При отзыве доступа job переходит в
-  `failed` с событием `job_authorization_revoked`, задачи — в `skipped`, резервация удаляется; расписание
-  отключается (`disabled`, безопасный `last_error`). Legacy-задачи без инициатора допускаются только для
-  workspace без участников или с активным writer. Redis хранит только job_id; права всегда проверяются по БД.
-- **Аудит безопасности и гонок (0.3.0).** Изменения состава/ролей workspace сериализуются блокировкой строки
-  workspace (PostgreSQL `FOR UPDATE`, SQLite write lock) с повторной проверкой роли актора и `owner_count` в
-  той же транзакции — одновременные удаление/понижение владельцев не могут оставить workspace без owner.
-  Worker перепроверяет писателя после сетевого fetch перед сохранением результата (включая ветку ошибки
-  persist), планировщик — после `validate_target` внутри claim-транзакции, AI с `save_note`/`apply` — после
-  ответа провайдера перед записью; при отзыве данные не сохраняются. Экспорт коллекций фильтрует элементы по
-  `WorkspaceNode`, `CORS_ORIGINS` отклоняет wildcard/не-HTTP origins. Добавлены детерминированные тесты на
-  отзыв прав во время fetch/validate_target/AI-вызова и реальный PostgreSQL-тест конкурентных owner-операций.
+- **Worker/scheduler/AI revalidation и сериализация записи.** `crawl_jobs.created_by_user_id`/
+  `crawl_schedules.created_by_user_id` (nullable FK SET NULL) заполняются API; `CrawlManager` перед
+  prepare/claim и каждым task claim и `scheduler` перед тиком/claim проверяют активность пользователя, не-demo
+  workspace и право записи. Все фоновые проверки и последующая запись (worker prepare/claim/task claim, fetch
+  outcome и persist-ошибка; scheduler claim/disable/target-ошибка/job-create-ошибка; AI save/apply) сериализуются
+  общей блокировкой строки workspace `lock_workspace_for_authorization` (PostgreSQL `SELECT ... FOR UPDATE`,
+  SQLite write transaction; `fresh_transaction=True` закрывает предварительную read-транзакцию) с единым
+  порядком workspace → дочерние строки и удержанием до commit. `create_reserved_crawl_job` также берёт
+  workspace lock первой и перепроверяет `created_by_user_id` под ней (отзыв во время `validate_target` → `403`
+  без job/резервации); `PUT /schedule` после DNS-проверки берёт lock, перепроверяет право и перечитывает
+  расписание; HTTP-обработчики, обновляющие workspace с дочерними строками, берут тот же lock первым, что
+  исключает обратный порядок блокировок на PostgreSQL. При отзыве доступа job переходит в `failed` с событием
+  `job_authorization_revoked`, задачи — в `skipped`, резервация удаляется; расписание отключается (`disabled`,
+  безопасный `last_error`), AI возвращает `403` без записи; при persistence-first отзыв ждёт commit.
+  Legacy-задачи без инициатора допускаются только для workspace без участников или с активным writer. Redis
+  хранит только job_id; права всегда проверяются по БД.
+- **Аудит безопасности и гонок (0.3.0).** Изменения состава/ролей workspace и фоновые записи используют общую
+  блокировку строки workspace с повторной проверкой роли актора/инициатора и `owner_count` в той же
+  транзакции — одновременные удаление/понижение владельцев не могут оставить workspace без owner, а отзыв прав
+  не может разойтись с сохранением результата crawler/scheduler/AI. Экспорт коллекций фильтрует элементы по
+  `WorkspaceNode`, `CORS_ORIGINS` отклоняет wildcard/не-HTTP origins. Добавлены детерминированные lock-race
+  тесты (события и отдельная DB-сессия, без `sleep`-синхронизации) для claim/persistence crawler, scheduler
+  claim, AI analyze/relations и повторной проверки права при создании обхода после `validate_target`; они
+  проверяются на pre-fix (`ab616b7` — падают) и на исправлении; добавлен реальный PostgreSQL-тест сериализации
+  фоновых записей с membership lock.
 - **Миграция `0005_security_multiuser_isolation`.** Таблицы `users`, `sessions`, `workspace_members`,
   `instance_state` (singleton) и колонки/индексы `created_by_user_id` в `crawl_jobs`/`crawl_schedules`.
   Первый зарегистрированный пользователь однократно (атомарный `UPDATE instance_state`) получает `owner` всех
@@ -76,14 +92,18 @@
   owner, demo read-only/сброс, конкурентные self-removal SQLite), `tests/test_multi_user_isolation.py`
   (A/B на всех API/id-маршрутах, attach, глобальные границы, NULL legacy, коллекции/экспорт),
   `tests/test_authz_background.py` + Redis-тест в `test_infra_integration.py` (revalidation worker/scheduler,
-  отзыв во время fetch/validate_target, реальный PostgreSQL-тест конкурентных owner-операций),
+  отзыв во время fetch/validate_target, детерминированные lock-race тесты prepare/claim, final persistence,
+  scheduler claim, AI analyze/relations и повторной проверки при создании обхода; реальный PostgreSQL-тест
+  конкурентных owner-операций и сериализации фоновых записей с membership lock),
   `tests/test_migration_0005.py` (сохранение 0.2.x, первый пользователь, NULL legacy, downgrade/upgrade),
   обновлённые `test_security_headers.py` (CORS/credentials/no-store/валидатор CORS), `test_ai.py`
-  (revalidation после ответа провайдера). Существующие тесты переведены на авто-аутентифицированный fixture
-  с CSRF; добавлен `running_unsigned_client` для негативных проверок.
+  (revalidation после ответа провайдера и lock-race analyze/relations). Существующие тесты переведены на
+  авто-аутентифицированный fixture с CSRF; добавлен `running_unsigned_client` для негативных проверок.
 - Frontend: `src/Auth.test.tsx` (вход/регистрация/ошибка входа/смена пароля/logout-all/очистка состояния между
-  пользователями/401-истечение сессии), расширен `src/api/client.test.ts` (credentials, CSRF на мутациях,
-  обработчик 401); обновлены `App.test.tsx` (auth/me mock и роли) и общие тесты.
+  пользователями/401-истечение сессии; отдельно logout: network/CSRF/5xx error + retry, expired session, pending
+  state; отдельно logout-all: success, network/CSRF error + retry, expired 401), расширен
+  `src/api/client.test.ts` (credentials, CSRF на мутациях, обработчик 401); обновлены `App.test.tsx`
+  (auth/me mock и роли) и общие тесты.
 
 ### Остаточные ограничения
 
@@ -96,12 +116,12 @@
 
 ### Проверено локально (0.3.0)
 
-- Backend: `pytest` — **154 passed, 6 skipped** (skip — реальные PostgreSQL/Redis тесты, выполняются в CI);
+- Backend: `pytest` — **160 passed, 7 skipped** (skip — реальные PostgreSQL/Redis тесты, выполняются в CI);
   `ruff check`, `ruff format --check`, `bandit`, `pip-audit` — без замечаний; SQLite Alembic
   `upgrade head`/`check`/`downgrade 0004`/`upgrade`/`downgrade 0003/0002`/`upgrade` — PASS.
-- Frontend: `npm run typecheck`, `vitest` — **52 passed**, `npm run build`, `npm audit --audit-level=high` —
+- Frontend: `npm run typecheck`, `vitest` — **61 passed**, `npm run build`, `npm audit --audit-level=high` —
   0 уязвимостей.
-- Smoke: `load_check.py` с auth/CSRF (20 запросов, 0 ошибок), Chrome CDP axe-аудит под аутентификацией PASS
+- Smoke: `load_check.py` с auth/CSRF (4 запроса, 0 ошибок), Chrome CDP axe-аудит под аутентификацией PASS
   (1440/1024/390 + системный диалог, 0 нарушений/ошибок консоли), `docker compose config` только
   loopback-публикация `127.0.0.1`. Реальные PostgreSQL 17/Redis 8/Docker Compose и Redis-worker revalidation
   проверяются в CI workflow на PR (локальный Docker daemon недоступен).

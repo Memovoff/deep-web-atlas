@@ -249,16 +249,26 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
     `member` (запись исследовательских данных), `viewer` (только чтение/экспорт). Централизованные резолверы —
     `services/authz.py`; каждый workspace/id-маршрут обязан проверять членство и право: не-член → uniform 404,
     недостаточно прав → 403, demo-мутация → 409 (demo — неявный read-only viewer; удаление/сброс только owner).
-    В workspace всегда ≥1 owner; изменения состава/ролей сериализуются блокировкой строки workspace
-    (PostgreSQL `FOR UPDATE` / SQLite write lock) с перепроверкой роли актора и owner_count в той же транзакции.
+    В workspace всегда ≥1 owner; изменения состава/ролей сериализуются общей блокировкой строки workspace
+    `lock_workspace_for_authorization` (PostgreSQL `SELECT ... FOR UPDATE` / SQLite write lock через `UPDATE
+    workspaces`; `fresh_transaction=True` закрывает предварительную read-транзакцию, чтобы SQLite не апгрейдил
+    старый WAL-снимок) с перепроверкой роли актора и owner_count в той же транзакции.
     Глобальный граф/поиск/досье/attach видят только доступные пользователю
     не-демо работы; legacy NULL-workspace строки недоступны; коллекции и экспорт фильтруют узлы по членству.
-    Worker и планировщик перед claim/тиком перепроверяют `created_by_user_id` (активный пользователь + право
-    записи), worker дополнительно — после fetch перед сохранением результата, планировщик — после
-    `validate_target` внутри claim-транзакции, AI save/apply — после ответа провайдера перед записью;
-    отозванный job → `failed` + событие `job_authorization_revoked` и удаление резервации без записи
-    страниц/снимков, расписание → `disabled`, AI → `403` без записи; legacy null-инициатор допустим только
-    в workspace без участников или с активным writer.
+    Единый порядок блокировок — workspace → дочерние строки (members; crawl_schedules/reservations/crawl_jobs;
+    crawl_tasks/snapshots/pages; notes/edges), блокировка удерживается до commit; `create_reserved_crawl_job`
+    тоже берёт workspace lock первой и под ней перепроверяет `created_by_user_id` (отзыв во время DNS/SSRF
+    `validate_target` → `403` без job/резервации); `PUT /schedule` после `validate_target` берёт lock,
+    перепроверяет право и перечитывает расписание; HTTP-обработчики, меняющие workspace вместе с дочерними
+    строками (notes/collections/ручные узлы и связи/review batch/edge PATCH/метаданные/удаление), берут тот же
+    lock первым. Worker перед prepare/claim и каждым task claim, после fetch и в ветке
+    persist-ошибки; планировщик перед перепроверкой/отключением/claim/обновлением ошибки; AI save/apply после
+    ответа провайдера — все берут этот workspace lock до перечитывания `created_by_user_id` (активный
+    пользователь + право записи) и держат его до commit. При отзыве, закоммиченном первым, фоновая операция
+    видит новую роль и не пишет пользовательские данные: отозванный job → `failed` + событие
+    `job_authorization_revoked` и удаление резервации без страниц/снимков, расписание → `disabled` без нового
+    job, AI → `403` без note/рёбер; при persistence-first отзыв ждёт commit. Legacy null-инициатор допустим
+    только в workspace без участников или с активным writer.
     Первый зарегистрированный пользователь однократно принимает бесхозные workspace 0.2.x (включая demo)
     через `instance_state`; последующие — только по приглашению. История и старые данные сохраняются,
     `downgrade 0004` удаляет только auth-таблицы/поля инициаторов.
@@ -276,10 +286,13 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
   `X-CSRF-Token` из памяти на небезопасные методы, при 401 на защищённом запросе вызывает обработчик контекста;
   токен не хранится в localStorage. `AtlasContext` хранит `user/authLoading/authNotice/registrationEnabled`,
   методы `login/registerUser/logout/logoutAll/changePassword`, роли (`workspaceRole`, `canWrite`, `canAdmin`,
-  `canDeleteWorkspace`); logout/смена пользователя/истёкшая сессия очищают все данные, refs, sequence-счётчики
-  и `atlas.lastWorkspace`, а эффекты данных зависят от `activeUserId`. `AccountDialog` — смена пароля, выход,
-  выход на всех устройствах. UI скрывает удаление/обходы для viewer/не-owner, но серверная проверка всегда
-  обязательна.
+  `canDeleteWorkspace`); `logout`/`logoutAll` возвращают `LogoutResult` (`server_revoked`/`session_expired`/
+  `failed`): только подтверждённый серверный `204` или общий `401`-обработчик истёкшей сессии очищают все данные,
+  refs, sequence-счётчики, `authNotice` и `atlas.lastWorkspace`; при сетевой ошибке/`403` CSRF/`5xx` локальный
+  вход и данные сохраняются, показывается честная ошибка и доступен повтор. `AccountDialog` показывает
+  pending/disabled/`aria-busy`, ошибку `role=alert` и кнопку повтора для выхода и выхода на всех устройствах;
+  `TopBar` показывает pending и error toast. Эффекты данных зависят от `activeUserId`. `AccountDialog` также
+  меняет пароль; UI скрывает удаление/обходы для viewer/не-owner, но серверная проверка всегда обязательна.
 - Вкладки левой панели 0.2.0: «Исследования» (обход + расписание + повтор с параметрами), «Слои»
   (фильтры + доступный список того, что нарисовано на карте), «Проверка» (очередь, фильтры, пакетные
   действия), «Сравнение» (два обхода, группы различий, наложение на карту), «Журнал». На узких экранах
@@ -352,9 +365,14 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
   (owner/admin/member/viewer, последний owner, demo read-only/сброс, конкурентные owner-операции SQLite),
   `test_multi_user_isolation.py` (A/B на всех маршрутах и id-only, attach, global scope, NULL legacy,
   коллекции/экспорт), `test_authz_background.py` и Redis-тест в `test_infra_integration.py` (revalidation
-  worker/scheduler, отзыв во время fetch/validate_target, реальный PostgreSQL-тест конкурентных owner-операций),
+  worker/scheduler, отзыв во время fetch/validate_target, детерминированные lock-race тесты prepare/claim,
+  final persistence, scheduler claim и AI analyze/relations через события/отдельную DB-сессию; проверка
+  повторного `403` при отзыве во время `validate_target` для создания обхода; реальный PostgreSQL-тест
+  конкурентных owner-операций и сериализации фоновых записей с membership lock),
   `test_migration_0005.py`, обновлённые `test_security_headers.py` (CORS/credentials/cache-control/валидатор CORS),
-  `test_ai.py` (revalidation после ответа провайдера) и frontend `Auth.test.tsx` / `client.test.ts`. Все существующие тесты используют авто-аутентифицированный fixture `conftest.running_client`
+  `test_ai.py` (revalidation после ответа провайдера и lock-race analyze/relations), frontend `Auth.test.tsx`
+  (logout/logout-all success, network/CSRF/5xx error, retry, expired 401, pending states, axe) и
+  `client.test.ts`. Все существующие тесты используют авто-аутентифицированный fixture `conftest.running_client`
   (CSRF-заголовок выставляется автоматически); для негативных auth-тестов есть `running_unsigned_client`.
   CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis, Alembic downgrade
   0004/0003/0002, frontend, smoke с auth load_check.py и a11y-audit.mjs, docker compose с проверкой
