@@ -49,22 +49,46 @@
   `create_crawl_job` в уже захваченной транзакции расписания, а `create_reserved_crawl_job` — ручные API
   (`POST /crawl`, rerun, `schedule/run-now`).
 
+### Финальное pre-merge усиление (0.2.2)
+
+- **Безопасная публикация API в Docker Compose.** `app` теперь публикует порт только на loopback:
+  `127.0.0.1:${API_PORT:-8000}:8000` (переменная `API_PORT` сохранена). Внутри compose-сети `app` по-прежнему
+  слушает `0.0.0.0:8000`, поэтому worker, healthcheck и SPA работают без изменений. Добавлен
+  автотест `backend/tests/test_compose_config.py`, проверяющий итоговую конфигурацию через
+  `docker compose config --format json` для стандартного и переопределённого `API_PORT` (`host_ip=127.0.0.1`,
+  `target=8000`, `postgres/redis/worker` без публикации портов), и явный шаг проверки в docker-job CI.
+- **Leases documentation.** Docstring/комментарии `renew_worker_leases` приведены в соответствие с
+  намеренной семантикой: lease продлевается и для `RUNNING`, и для `PAUSED`-заданий, принадлежащих воркеру,
+  чтобы in-flight fetch, уже выполнявшийся на момент паузы, мог сохранить результат через
+  `guard_owned_lease(allow_paused=True)`; `recover_expired_jobs` по-прежнему восстанавливает только
+  `RUNNING`-строки с истёкшим lease. Поведение не менялось; добавлен тест
+  `test_paused_owned_lease_is_renewed_and_recovery_skips_paused`.
+- **Модель безопасности в `SECURITY.md`.** Явно зафиксировано: приложение локальное однопользовательское,
+  рассчитано на доверенную среду, без аутентификации/полноценной multi-user изоляции; `workspace_id` — это
+  семантическая изоляция данных, а не контроль доступа. Перечислены id-адресуемые маршруты без обязательного
+  `workspace_id` (`crawl/jobs/{id}` и pause/resume/cancel/rerun, `notes/{id}`, `collections/{id}` и элементы) и
+  их ограничение; полноценная API workspace isolation отнесена к отдельной задаче 0.3.0. Документация
+  Docker Compose обновлена под loopback-публикацию.
+
 ### Тесты
 
 - Новый `backend/tests/test_edge_workspace_isolation.py`: HTTP-сценарии A/B (своя связь/история/PATCH,
   missing workspace → 422, чужой/несуществующий id → одинаковый 404, одна связь не содержит событий другой,
   одинаковые глобальные узлы и пары узлов не смешивают контекст/историю, batch confirm/reject, очередь
   проверки, экспорт, глобальный граф, legacy NULL-edge, demo 409/404, испорченное cross-workspace событие).
-- `backend/tests/test_leases_and_state.py`: регрессия resume во время in-flight fetch и защита lease
-  `NULL` у строки с другим владельцем.
+- `backend/tests/test_leases_and_state.py`: регрессия resume во время in-flight fetch, защита lease
+  `NULL` у строки с другим владельцем и тест продления lease paused-задачи.
+- `backend/tests/test_compose_config.py`: итоговая `docker compose config --format json` для default и
+  `API_PORT=18080` (loopback host IP, target 8000, внутренние сервисы без ports).
 - Frontend: новый `src/api/client.test.ts` (workspace_id в URL detail/history/PATCH, обработка 404/422);
   `App.test.tsx` проверяет `?workspace_id=` в detail/PATCH, переключение ws-1 → ws-2 без старого досье,
   отображение истории после batch confirm/comment/reject. Всего **45 frontend-тестов**.
-- Локально: backend **130 passed, 4 skipped** (skip — защищённые реальные PG/Redis тесты), frontend
+- Локально: backend **133 passed, 4 skipped** (skip — защищённые реальные PG/Redis тесты), frontend
   typecheck/vitest 45/build/npm audit PASS, ruff/ruff format/bandit/pip-audit PASS, Chrome CDP axe-аудит
-  (1440/1024/390 + системный диалог) PASS. CI (GitHub Actions) [run 52817450624](https://github.com/Memovoff/deep-web-atlas/actions/runs/52817450624)
-  на коммите `d9c40be`: все 5 проверок success, backend Python 3.12/3.13 с PostgreSQL 17 и Redis 8 — **134 passed**
-  в каждом, Alembic downgrade `0004`/`0003`, frontend 45 passed, smoke и Docker Compose (включая рестарт Redis).
+  (1440/1024/390 + системный диалог) PASS, `docker compose config` PASS (default и `API_PORT=18080`,
+  `host_ip=127.0.0.1`). CI (GitHub Actions): см. актуальный run на HEAD этого коммита в PR #1; предыдущий
+  run [52817450624](https://github.com/Memovoff/deep-web-atlas/actions/runs/52817450624) на `d9c40be` прошёл
+  все 5 проверок (134 passed ×2, frontend 45, Alembic downgrade `0004`/`0003`, smoke, Docker Compose с рестартом Redis).
 
 ## [0.2.1] — 2026-12-30
 

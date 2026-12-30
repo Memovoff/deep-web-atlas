@@ -561,9 +561,10 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 - **docker/entrypoint.sh:** при `RUN_MIGRATIONS=true` выполняет `alembic -c alembic.ini upgrade head`, затем
   `exec "$@"`.
 - **docker-compose.yml:** `postgres` (17-alpine, healthcheck, volume), `redis` (8-alpine, AOF, maxmemory
-  128mb, healthcheck), `app` (ожидает healthy postgres/redis, миграции, healthcheck `/api/health`),
-  `worker` (ожидает `app` healthy; `CRAWLER_MODE=redis`, `AUTO_CREATE_TABLES=false`). Общие переменные —
-  через YAML-якорь `&backend-env`.
+  128mb, healthcheck), `app` (ожидает healthy postgres/redis, миграции, healthcheck `/api/health`; порт
+  публикуется только на loopback `127.0.0.1:${API_PORT:-8000}:8000`, внутри сети uvicorn слушает
+  `0.0.0.0:8000`), `worker` (ожидает `app` healthy; `CRAWLER_MODE=redis`, `AUTO_CREATE_TABLES=false`). Общие
+  переменные — через YAML-якорь `&backend-env`.
 - **Локальный запуск** не требует Docker и Redis; Redis-режим проверяется юнит-тестами с моками и требует
   проверки на машине с Docker; в 0.2.0 добавлены реальные интеграционные тесты PostgreSQL/Redis
   (`tests/test_infra_integration.py`, запускаются в CI с сервисами `postgres:17-alpine` и `redis:8-alpine`).
@@ -571,7 +572,8 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   upgrade/check/downgrade 0002/upgrade на PostgreSQL, pytest с реальными PG/Redis), frontend (Node 22,
   typecheck, vitest+axe, build, npm audit), smoke (собранный SPA + SQLite: `backend/scripts/load_check.py`
   и браузерный `frontend/scripts/a11y-audit.mjs` через Chrome DevTools Protocol + axe-core на 1440/1024/390),
-  docker (`docker compose config/build/up --wait`, healthy-проверка, PostgreSQL/Redis/worker smoke).
+  docker (`docker compose config` с проверкой loopback-привязки `127.0.0.1` для default/`API_PORT`, build,
+  `up --wait`, healthy-проверка, PostgreSQL/Redis/worker smoke).
 
 ## 5. Ключевые решения и компромиссы
 

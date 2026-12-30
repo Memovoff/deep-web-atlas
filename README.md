@@ -231,7 +231,11 @@ docker compose up --build
   `CrawlManager`, heartbeat в БД, `ack_job`/`requeue_inflight`; обход не зависит от пользовательских
   HTTP-запросов. В Compose переданы настройки планировщика, снимков и heartbeat (см. `docker-compose.yml`).
 
-Интерфейс: <http://127.0.0.1:8000/>.
+Интерфейс: <http://127.0.0.1:8000/> (порт хоста задаётся `API_PORT`). API публикуется **только на
+`127.0.0.1`** (`127.0.0.1:${API_PORT:-8000}:8000`): у приложения нет аутентификации, поэтому привязка к
+loopback — безопасное значение по умолчанию. Внутри Compose-сети `app` по-прежнему слушает `0.0.0.0:8000`,
+так что worker, SPA и healthcheck работают без изменений; менять привязку на внешние интерфейсы без
+reverse-proxy с аутентификацией/TLS нельзя. Подробнее — [SECURITY.md](SECURITY.md).
 
 > **Статус проверки:** локально проверены SQLite-режим, Alembic-миграции (SQLite) и весь код, включая
 > браузерную проверку 0.2.0; **Docker Compose, PostgreSQL 17 и Redis 8 в этой среде в рантайме не
@@ -383,7 +387,7 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
 
 **Проверено для 0.2.2 в этой среде (Windows, Python 3.13 venv, Node 22.14, SQLite):**
 
-- **Backend:** `pytest` — **130 passed, 4 skipped** (skipped — реальные PostgreSQL/Redis тесты
+- **Backend:** `pytest` — **133 passed, 4 skipped** (skipped — реальные PostgreSQL/Redis тесты
   `tests/test_infra_integration.py`, требующие `TEST_DATABASE_URL`/`TEST_REDIS_URL`; в CI они выполняются).
   В наборе: API, SSRF/robots (не изменялись), краулер на фейковом fetcher (условный GET/304,
   403/429/5xx/timeout/robots без удаления, 404/410 с удалением), снимки/ссылки, сравнение и частичные
@@ -397,8 +401,12 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
   self-heal устаревших резерваций, рестарт с requeue), `test_scheduler_hardening.py`,
   `test_snapshot_workspace_isolation.py`, `test_edge_workspace_isolation.py` (R-06: A/B detail/history/PATCH,
   422/404 без раскрытия, одинаковые глобальные узлы, batch confirm/reject, очередь, экспорт, глобальный
-  граф, legacy NULL-edge, demo 409, испорченное cross-workspace событие) и `test_migration_0004.py`.
+  граф, legacy NULL-edge, demo 409, испорченное cross-workspace событие), `test_compose_config.py`
+  (итоговый `docker compose config`: `host_ip=127.0.0.1`, default/`API_PORT=18080`, внутренние сервисы без
+  ports) и `test_migration_0004.py`.
   `ruff check app tests scripts`, `ruff format --check`, `bandit -q -r app scripts`, `pip-audit` — без замечаний.
+  `docker compose config -q` и `docker compose config --format json` (default и `API_PORT=18080`) — PASS,
+  `host_ip=127.0.0.1`.
 - **Alembic:** миграции `0002`–`0004` на SQLite/PostgreSQL, включая `upgrade head` → `check` →
   `downgrade 0003` → `upgrade head` → `check` и проверку на копии локальной рабочей базы 0.2.0 с сохранением
   данных. В 0.2.2 новых миграций нет; `0001`–`0004` не изменялись.
