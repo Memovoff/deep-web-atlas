@@ -369,22 +369,28 @@ worker/Redis-проверки).
   сохранено); расписание загружено (URL/интервал/факты, клиентская валидация интервала); форма повтора с
   параметрами открывается; на 390 px нет горизонтального переполнения (включая шторку 325 px) и доступна
   вкладка «Сравнение»; ошибок консоли/страницы нет.
+- **CI (GitHub Actions):** workflow [run 52789202243](https://github.com/Memovoff/deep-web-atlas/actions/runs/52789202243)
+  успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и Redis 8 (ruff, bandit,
+  pip-audit, Alembic `upgrade/check/downgrade 0002/upgrade` на PostgreSQL, pytest с интеграционными тестами),
+  frontend Node 22, smoke (load check + браузерный axe через Chrome CDP) и Docker Compose (PostgreSQL 17 +
+  Redis 8 + app + worker, health/worker heartbeat/Redis). В ходе первых прогонов найдены и исправлены:
+  `alembic check` на PostgreSQL учитывал служебный `ix_nodes_fts`, `load_check.py` не принимал `--out`,
+  docker-job завершал ожидание health по вложенному `status: healthy`, headless Chrome в CI не имел WebGL2
+  (добавлены software-GL флаги), а PG-интеграционный тест перезаписывал фикстуру A контентом B.
 - **Ранее (0.1.x):** проверены реальные обходы публичных сайтов, изоляция исследований A/B и отсутствие
   устаревшего досье; исправлена и покрыта тестом SQLite-проблема Windows (`PRAGMA temp_store=MEMORY` + WAL).
 
 **НЕ ПРОВЕРЕНО локально (ограничения среды; в CI предусмотрено):**
 
-- **PostgreSQL 17, Redis 8 и Docker Compose в рантайме — NOT RUN.** Docker daemon недоступен
-  (`npipe:////./pipe/dockerDesktopLinuxEngine`, WSL2 не установлен), локальных PostgreSQL/Redis нет. Проверен
-  только `docker compose config` (валидная конфигурация). Написанные интеграционные тесты
-  `tests/test_infra_integration.py` (PostgreSQL: миграции/изоляция/снимки/каскады; Redis: BLMOVE/ack/requeue/
-  кэш/TTL/worker heartbeat) в этой среде **пропущены**; в CI они запускаются с сервисами
-  `postgres:17-alpine` и `redis:8-alpine`, а также job `docker` поднимает стек и проверяет health/worker.
-  До подтверждения в CI или на машине с Docker эти проверки следует считать **NOT RUN**.
+- **PostgreSQL 17, Redis 8 и Docker Compose локально в рантайме — NOT RUN.** Docker daemon на локальной
+  машине недоступен (`npipe:////./pipe/dockerDesktopLinuxEngine`, WSL2 не установлен), локальных
+  PostgreSQL/Redis нет; проверен только `docker compose config` (валидная конфигурация). При этом в CI
+  (GitHub Actions) реальные PostgreSQL 17, Redis 8, интеграционные тесты `tests/test_infra_integration.py`
+  и Docker Compose stack уже успешно проверены (см. выше). На локальной машине с Docker рекомендуется
+  повторить `docker compose up --build`.
 - **Живые AI- и веб-поиск-провайдеры (NOT RUN):** ключи не задавались; сценарии проверены с моками
   транспорта. UI-блок AI при выключенной интеграции проверен в браузере.
-- **.github/workflows/ci.yml не запускался на GitHub Actions в этой сессии** (локально проверена только
-  синтаксическая корректность и входящие в него команды); перед мержем рекомендуется прогнать workflow.
+- **CI workflow** проверен на GitHub Actions (run 52789202243 — все 5 проверок success).
 
 ## Репозиторий и передача разработчику
 

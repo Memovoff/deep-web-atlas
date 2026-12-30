@@ -107,7 +107,13 @@
 
 - Docker Compose: PostgreSQL 17, Redis 8, app, worker; добавлены env планировщика/heartbeat/снимков;
   healthcheck/порядок запуска сохранены. Локальный Docker daemon в среде отсутствовал — проверен только
-  `docker compose config`; реальный запуск стека — **NOT RUN** локально (job `docker` в CI).
+  `docker compose config`; реальный запуск стека проверен в CI job `docker` (успешно).
+- Исправления по итогам первых прогонов CI: `alembic check` на PostgreSQL игнорирует служебный
+  `ix_nodes_fts`; `load_check.py` принимает `--out`; docker-job ждёт агрегатный `status=healthy`
+  (heartbeat воркера), а не вложенный статус; headless Chrome в axe-аудите запускается с software WebGL
+  (`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`); PG-интеграционный тест использует
+  отдельные фикстуры A/B/A2. GitHub Actions run `52789202243` — все 5 проверок success (backend 3.12/3.13
+  с PostgreSQL 17 + Redis 8, frontend, smoke load+axe, Docker Compose).
 
 ### Тесты
 
@@ -127,8 +133,9 @@
 ### Известные ограничения
 
 - **Локально NOT RUN:** PostgreSQL 17/Redis 8/Docker Compose в рантайме (Docker daemon недоступен, WSL2 нет),
-  реальные интеграционные PG/Redis тесты (skip), GitHub Actions workflow (не запускался в сессии), живые AI/
-  веб-поиск провайдеры. Они покрыты CI-конфигурацией и должны быть подтверждены на машине с Docker/CI.
+  реальные интеграционные PG/Redis тесты (skip на локальной машине), живые AI/веб-поиск провайдеры. При этом
+  GitHub Actions workflow успешно проверен (run `52789202243`: backend 3.12/3.13 + PostgreSQL 17 + Redis 8,
+  frontend, smoke load+axe, docker compose — все success).
 - Снимки хранятся бессрочно (`SNAPSHOT_RETENTION_MAX_PER_PAGE=0` — задел политики), автоочистки нет; откат
   `Page` к старому снимку не предусмотрен.
 - Расписание — одно на исследование, без cron-выражений; планировщик работает в API-процессе (пропущенные
