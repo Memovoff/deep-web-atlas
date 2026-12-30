@@ -17,6 +17,7 @@ from ..enums import (
     WorkspaceNodeRole,
 )
 from ..models import Edge, Node, Page, Source, WorkspaceNode, utcnow
+from .metrics import metrics
 from .urls import InvalidURL, normalize_url, site_domain
 
 EDGE_STYLE_BY_TYPE: dict[str, str] = {
@@ -63,6 +64,8 @@ def _local_node_meta(ws_node: WorkspaceNode | None, page: Page | None) -> dict[s
             meta["language"] = page.language
         if page.canonical_url:
             meta["canonical_url"] = page.canonical_url
+        meta["availability_status"] = page.availability_status
+        meta["freshness_status"] = page.freshness_status
     return meta
 
 
@@ -109,6 +112,8 @@ def node_public(
         else:
             verification_status = "confirmed" if page is not None else node.verification_status
         meta = _local_node_meta(ws_node, page)
+        availability_status = page.availability_status if page is not None else None
+        freshness_status = page.freshness_status if page is not None else None
         updated_at = (
             page.fetched_at
             if page is not None and page.fetched_at is not None
@@ -122,6 +127,8 @@ def node_public(
         verification_status = node.verification_status
         meta = dict(node.meta or {})
         updated_at = node.updated_at
+        availability_status = None
+        freshness_status = None
     return {
         "id": node.id,
         "type": node.type,
@@ -135,6 +142,8 @@ def node_public(
         "verification_status": verification_status,
         "is_demo": node.is_demo,
         "meta": meta,
+        "availability_status": availability_status,
+        "freshness_status": freshness_status,
         "discovered_at": iso_utc(node.discovered_at),
         "updated_at": iso_utc(updated_at),
         "degree": degree,
@@ -156,6 +165,11 @@ def page_public(page: Page) -> dict[str, Any]:
         "outlinks_count": page.outlinks_count,
         "fetched_at": iso_utc(page.fetched_at),
         "meta": page.meta or {},
+        "availability_status": page.availability_status,
+        "freshness_status": page.freshness_status,
+        "availability_checked_at": iso_utc(page.availability_checked_at),
+        "last_success_at": iso_utc(page.last_success_at),
+        "last_error_code": page.last_error_code,
     }
 
 
@@ -282,6 +296,7 @@ async def ensure_node(
         if existing is None:
             raise
         return existing, False
+    metrics.inc("nodes_created_total")
     return node, True
 
 
@@ -475,6 +490,7 @@ async def ensure_edge(
         if existing is None:
             raise
         return existing, False
+    metrics.inc("edges_created_total")
     return edge, True
 
 

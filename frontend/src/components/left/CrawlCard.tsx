@@ -1,10 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, LoaderCircle, Pause, Play, Square, TriangleAlert } from 'lucide-react';
+import {
+  ChevronDown,
+  LoaderCircle,
+  Pause,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Square,
+  TriangleAlert,
+} from 'lucide-react';
 import { api } from '../../api/client';
 import type { CrawlJob, SystemInfo } from '../../api/types';
 import { useAtlas } from '../../state/AtlasContext';
 import { formatDateTime, formatTime, relativeTime } from '../../lib/format';
 import { jobStatusLabel } from '../../lib/labels';
+import { RerunForm } from './RerunForm';
 
 interface FormState {
   url: string;
@@ -97,6 +107,9 @@ function JobBlock({ job, controls }: { job: CrawlJob; controls?: ReactNode }) {
   const events = useMemo(() => [...(job.events ?? [])].reverse().slice(0, 40), [job.events]);
   const tone = STATUS_TONE[job.status] ?? 'muted';
   const active = RUNNING_STATUSES.has(job.status);
+  const rerunOf =
+    job.rerun_of ??
+    (job.config && typeof job.config.rerun_of === 'string' ? job.config.rerun_of : null);
   return (
     <div className={`job ${active ? 'is-active' : ''}`}>
       <div className="job__head">
@@ -125,11 +138,19 @@ function JobBlock({ job, controls }: { job: CrawlJob; controls?: ReactNode }) {
       <p className="job__stats">
         Загружено <b>{job.pages_fetched}</b> · ошибок <b>{job.pages_failed}</b> · пропущено{' '}
         <b>{job.pages_skipped}</b>
+        {(job.pages_not_modified ?? 0) > 0 ? ` · не изменялось ${job.pages_not_modified}` : ''}
+        {(job.pages_changed ?? 0) > 0 ? ` · изменилось ${job.pages_changed}` : ''}
+        {(job.pages_removed ?? 0) > 0 ? ` · удалено (404/410) ${job.pages_removed}` : ''}
         {job.max_pages ? ` · лимит ${job.max_pages}` : ''}
         {typeof job.nodes_discovered === 'number' && job.nodes_discovered > 0
           ? ` · объектов ${job.nodes_discovered}`
           : ''}
       </p>
+      {rerunOf && (
+        <p className="job__queue">
+          Повтор обхода <span className="mono">{rerunOf.slice(0, 8)}</span>
+        </p>
+      )}
       {stats && active && (
         <p className="job__queue">
           Очередь: {stats.queued ?? 0} · в работе: {stats.running ?? 0} · загружено:{' '}
@@ -184,6 +205,7 @@ export function CrawlCard() {
     crawlPrefill,
     consumeCrawlPrefill,
     startCrawl,
+    rerunCrawl,
     pauseCrawl,
     resumeCrawl,
     cancelCrawl,
@@ -194,12 +216,14 @@ export function CrawlCard() {
   const formRef = useRef<HTMLFormElement>(null);
   const [inspected, setInspected] = useState<CrawlJob | null>(null);
   const [inspectLoading, setInspectLoading] = useState<string | null>(null);
+  const [rerunTarget, setRerunTarget] = useState<CrawlJob | null>(null);
 
   // Reset to server defaults when the research or the system limits change.
   useEffect(() => {
     setForm(defaultsFrom(system));
     setError(null);
     setInspected(null);
+    setRerunTarget(null);
   }, [workspaceId, system]);
 
   // URL chosen from web-search hints in the top bar.
@@ -425,6 +449,28 @@ export function CrawlCard() {
                     <Square size={12} aria-hidden="true" /> Отменить
                   </button>
                 )}
+                {!RUNNING_STATUSES.has(activeJob.status) && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => void rerunCrawl(activeJob.id).catch(() => undefined)}
+                      disabled={crawlStarting}
+                      title="Повторить этот обход с теми же параметрами"
+                    >
+                      <RotateCcw size={12} aria-hidden="true" /> Повторить
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => setRerunTarget(activeJob)}
+                      disabled={crawlStarting}
+                      title="Повторить обход с другими параметрами или списком URL"
+                    >
+                      <SlidersHorizontal size={12} aria-hidden="true" /> Параметры
+                    </button>
+                  </>
+                )}
               </>
             }
           />
@@ -464,11 +510,40 @@ export function CrawlCard() {
                 <span className="job-history__url" title={job.root_url}>
                   {job.root_url}
                 </span>
+                {activeJob?.id !== job.id && (
+                  <div className="job-history__actions">
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--ghost"
+                      onClick={() => void rerunCrawl(job.id).catch(() => undefined)}
+                      disabled={disabled}
+                      title="Повторить обход с теми же параметрами"
+                    >
+                      <RotateCcw size={12} aria-hidden="true" /> Повторить
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--ghost"
+                      onClick={() => setRerunTarget(job)}
+                      disabled={disabled}
+                      title="Повторить обход с другими параметрами или списком URL"
+                    >
+                      <SlidersHorizontal size={12} aria-hidden="true" /> Параметры
+                    </button>
+                  </div>
+                )}
                 {inspected?.id === job.id && <JobBlock job={inspected} />}
+                {rerunTarget?.id === job.id && (
+                  <RerunForm job={rerunTarget} onCancel={() => setRerunTarget(null)} />
+                )}
               </li>
             ))}
           </ul>
         </details>
+      )}
+
+      {rerunTarget && rerunTarget.id === activeJob?.id && (
+        <RerunForm job={rerunTarget} onCancel={() => setRerunTarget(null)} />
       )}
     </section>
   );

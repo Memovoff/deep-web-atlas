@@ -11,7 +11,7 @@ import {
   sdfSquare,
 } from 'sigma/rendering';
 import type { EdgeStyle, GraphEdge, GraphNode, GraphResponse, NodeType, Theme } from '../api/types';
-import { GRAPH_PALETTES, edgeColor, edgeTypeLabel, nodeColor } from './labels';
+import { GRAPH_PALETTES, compareColor, degreeColor, edgeColor, edgeTypeLabel, nodeColor } from './labels';
 import { shortTitle } from './format';
 
 export interface XY {
@@ -68,6 +68,8 @@ export interface BuildGraphOptions {
    * so filtering, regrouping and refreshes never make the map jump.
    */
   positions: Map<string, XY>;
+  /** Color nodes on a low → mid → high degree scale. */
+  degreeHeatmap?: boolean;
 }
 
 function average(values: XY[]): XY | null {
@@ -86,7 +88,12 @@ function average(values: XY[]): XY | null {
  * ForceAtlas2 runs once for the first layout of a sheet; afterwards new nodes are
  * placed next to their already positioned neighbours (or the centroid).
  */
-export function buildAtlasGraph({ data, theme, positions }: BuildGraphOptions): GraphBuildResult {
+export function buildAtlasGraph({
+  data,
+  theme,
+  positions,
+  degreeHeatmap = false,
+}: BuildGraphOptions): GraphBuildResult {
   const graph = new Graph({ multi: true, type: 'directed' });
   const nodesById = new Map<string, GraphNode>();
   const edgeByKey = new Map<string, GraphEdge>();
@@ -151,24 +158,35 @@ export function buildAtlasGraph({ data, theme, positions }: BuildGraphOptions): 
     });
   }
 
+  const maxDegree = nodes.reduce((max, node) => Math.max(max, node.degree || 0), 0);
   nodes.forEach((node) => {
     nodesById.set(node.id, node);
     const point = positions.get(node.id) ?? { x: 0, y: 0 };
     const base = NODE_SIZE[node.type] ?? 10;
     const degreeBoost = Math.min(5, Math.sqrt(Math.max(0, node.degree || 0)) * 1.4);
+    const meta = (node.meta ?? {}) as Record<string, unknown>;
+    const compareStatus = typeof meta.compare_status === 'string' ? meta.compare_status : null;
+    const isGhost = Boolean(meta.ghost);
+    const compared = compareStatus ? compareColor(compareStatus, theme) : null;
+    const color = degreeHeatmap
+      ? degreeColor(node.degree || 0, maxDegree, theme)
+      : (compared ?? nodeColor(node.type, theme));
     graph.addNode(node.id, {
       x: point.x,
       y: point.y,
       size: Number((base + degreeBoost).toFixed(2)),
-      color: nodeColor(node.type, theme),
+      color,
       label: shortTitle(node.title, node.type === 'PAGE' ? 26 : 30),
       // Auto labels let Sigma thin out overlapping captions; zooming in or hovering
       // reveals the rest, so the sheet never turns into a pile of crossed text.
       labelMode: 'auto',
-      shape: node.type === 'CLUSTER' ? 'square' : 'circle',
+      shape: node.type === 'CLUSTER' || isGhost ? 'square' : 'circle',
       nodeType: node.type,
       isDemo: Boolean(node.is_demo),
       status: node.verification_status,
+      compareStatus,
+      isGhost,
+      degreeValue: node.degree || 0,
     });
   });
 
@@ -179,9 +197,15 @@ export function buildAtlasGraph({ data, theme, positions }: BuildGraphOptions): 
     const style = edge.style;
     const [dashSize, gapSize] = EDGE_DASH[style] ?? EDGE_DASH.semantic;
     const evidenceBoost = Math.min(0.9, Math.log1p(Math.max(1, edge.evidence_count ?? 1)) * 0.28);
+    const edgeMeta = (edge.meta ?? {}) as Record<string, unknown>;
+    const compareStatus = typeof edgeMeta.compare_status === 'string' ? edgeMeta.compare_status : null;
+    const compared = compareStatus ? compareColor(compareStatus, theme) : null;
+    const isGhost = Boolean(edgeMeta.ghost);
     const attrs: Record<string, unknown> = {
-      color: edgeColor(style, theme),
-      size: Number(((EDGE_SIZE[style] ?? 1.4) + evidenceBoost).toFixed(2)),
+      color: compared ?? edgeColor(style, theme),
+      size: Number(
+        ((isGhost ? 2.2 : (EDGE_SIZE[style] ?? 1.4)) + evidenceBoost).toFixed(2),
+      ),
       edgeStyle: style,
       edgeType: edge.type,
       edgeId: edge.id,
@@ -190,6 +214,8 @@ export function buildAtlasGraph({ data, theme, positions }: BuildGraphOptions): 
       dashSize,
       gapSize,
       isDemo: Boolean(edge.is_demo),
+      compareStatus,
+      isGhost,
     };
     if (style !== 'structural') attrs.head = 'arrow';
     graph.addEdgeWithKey(key, edge.from_node_id, edge.to_node_id, attrs);

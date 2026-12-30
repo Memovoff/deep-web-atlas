@@ -1,6 +1,8 @@
 # Модель данных DEEP WEB ATLAS
 
-Версия схемы: **0.1.1** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages`).
+Версия схемы: **0.2.2** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
+`0003_reliability_history_review` → `0004_reliability_hardening`; 0.2.2 не требует новой миграции;
+исторические `0001`–`0004` не изменяются).
 СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2
 (`backend/app/models.py`). Все идентификаторы — UUID-строки (36 символов), кроме автоинкрементного
 `crawl_events.id`. Даты — naive UTC в БД, в API — ISO-8601 с суффиксом `Z`.
@@ -14,10 +16,14 @@ Workspace 1──* WorkspaceNode *──1 Node
     │                              └──* Edge (from/to, workspace-scoped)
     ├──* Edge (workspace-scoped)
     ├──* Source (workspace-scoped)
-    ├──* CrawlJob 1──* CrawlTask
-    │                  └──* CrawlEvent (через job)
+    ├──* CrawlJob 1──* CrawlTask 1──* PageSnapshot 1──* PageSnapshotLink
+    │      │            └──* CrawlEvent (через job)        │ (workspace/job-bound, immutable)
+    │      ├── CrawlSchedule (0..1 на workspace; next_run_at UTC)   target_node_id SET NULL → Node
+    │      └── CrawlReservation (0..1 на workspace; 0..1 на job) — активный обход (0.2.1)
+    ├──* Edge 1──* EdgeReviewEvent (аудит проверок, batch_id)
     ├──* Note (опц. node_id)
-    └──* Collection 1──* CollectionItem *──1 Node
+    ├──* Collection 1──* CollectionItem *──1 Node
+    └── WorkerHeartbeat (отдельная таблица процессов-воркеров, без FK)
 
 LegacyPage, LegacyNodeSnapshot — архив записей 0.1.0 без доказанного workspace (в API не отдаются)
 ```
@@ -31,9 +37,11 @@ LegacyPage, LegacyNodeSnapshot — архив записей 0.1.0 без док
   `meta`, а также `title`, `description`, `source_id`, `confidence`, `verification_status`, `updated_at`.
   Это позволяет одному и тому же глобальному узлу выглядеть и иметь метаданные по-разному в разных
   исследованиях без дублирования `Node`.
-- **`Page` — извлечённое содержимое страницы, изолированное по workspace.** Составной первичный ключ
-  `(workspace_id, node_id)`. Один `Node` может иметь независимые строки `Page` в разных исследованиях;
-  повторный обход меняет только строку своего исследования.
+- **`Page` — актуальное извлечённое содержимое страницы, изолированное по workspace.** Составной первичный
+  ключ `(workspace_id, node_id)`. Один `Node` может иметь независимые строки `Page` в разных исследованиях;
+  повторный обход меняет только строку своего исследования. В 0.2.0 добавлены `availability_status`,
+  `freshness_status`, `availability_checked_at`, `last_success_at`, `last_error_code`; история наблюдений
+  вынесена в неизменяемые `PageSnapshot` (снимок не перезаписывает `Page` и наоборот).
 - **`Source` и `Edge` принадлежат рабочей области** (`workspace_id`). Один и тот же факт в разных
   исследованиях имеет отдельные источники, доказательства и статусы проверки.
 - **Удаление рабочей области** каскадно удаляет её `workspace_nodes`, `pages`, `edges`, `sources`,
@@ -67,8 +75,8 @@ LegacyPage, LegacyNodeSnapshot — архив записей 0.1.0 без док
 
 ## 3. Таблицы
 
-Всего в метаданных SQLAlchemy **15 таблиц**: 13 рабочих/служебных (включая `provider_configs`) и 2
-legacy-архива.
+Всего в метаданных SQLAlchemy **21 таблица**: 19 рабочих/служебных (включая `provider_configs`, 5 новых
+таблиц 0.2.0 и `crawl_reservations` 0.2.1) и 2 legacy-архива.
 
 ### 3.1 `workspaces`
 | Поле | Тип | Примечание |
@@ -127,7 +135,11 @@ FK `workspace_id → workspaces.id ON DELETE CASCADE`, `node_id → nodes.id ON 
 `text_excerpt` (выдержка текста; до 4000 символов отдаётся в API), `content_hash` (SHA-256
 нормализованного текста), `word_count`, `outlinks_count`, `fetched_at`, `etag`, `last_modified`, `meta`.
 `meta` хранит локальные `duplicate_of`, `site_name`, `author`, `demo`/`disclaimer`. Полный HTML не
-хранится.
+хранится. В 0.2.0 добавлены `availability_status` (`available`/`not_modified`/`not_found`/`gone`/`blocked`/
+`temporary_error`/`not_checked`), `freshness_status` (`current`/`stale`/`removed`), `availability_checked_at`,
+`last_success_at`, `last_error_code` и индекс `ix_pages_workspace_availability (workspace_id,
+availability_status)`. Это отдельные от `verification_status` поля: неудачная проверка не доказывает
+удаление страницы или её доказательств; 304 не меняет контент/хеш/etag/`fetched_at`.
 
 - Повторный обход в workspace A обновляет только `(A, node_id)`; строка `(B, node_id)` не меняется.
 - Дедупликация по `content_hash` (при ≥ 30 словах) ищет совпадения **только в том же `workspace_id`**.
@@ -159,14 +171,23 @@ FK `workspace_id → workspaces.id ON DELETE CASCADE`, `node_id → nodes.id ON 
 | `meta` | JSON | `anchor`, `is_external`, `manual`, `created_by`, `demo`, `ai`-поля, `requires_verification`, `verification_history`, … |
 
 Ограничения и индексы: `UNIQUE (workspace_id, from_node_id, to_node_id, type, evidence_url)`
-(`uq_edges_identity`); индексы по `from_node_id`, `to_node_id`, `type`, `workspace_id`.
+(`uq_edges_identity`); индексы по `from_node_id`, `to_node_id`, `type`, `workspace_id` (этого достаточно
+для workspace-scoped поиска `(id, workspace_id)`: `id` — PK).
 Семантика статусов прежняя: `LINKS_TO`/`SAME_DOMAIN` — `confirmed`; ручные — `unverified`, `HYPOTHESIS`
 — `hypothesis`; AI-связи — `HYPOTHESIS`/`ai_analysis`/уверенность 0.05–0.45/`requires_verification=true`.
+С 0.2.2 API деталей/истории/изменения связи (`GET/PATCH /api/edges/{id}`, `GET /api/edges/{id}/review-history`)
+требует `workspace_id` и ищет по `(id, workspace_id)`; `workspace_id = NULL` — legacy-строка без исследования,
+которая не отдаётся edge-маршрутами и исключена из глобального/локальных графов. `EdgeReviewEvent` хранит
+`workspace_id` (NOT NULL), и выборки истории фильтруются одновременно по `edge_id` и `workspace_id`.
 
 ### 3.7 Задания обхода: `crawl_jobs`, `crawl_tasks`, `crawl_events`
-Без изменений по полям относительно 0.1.0:
-- **`crawl_jobs`**: `workspace_id` (FK CASCADE, индекс), `root_url`, `status`, лимиты, счётчики, `error`,
-  `config`, даты; не более одного активного/приостановленного задания на рабочую область (проверка в API).
+- **`crawl_jobs`**: `workspace_id` (FK CASCADE, индекс), `root_url`, `status`, лимиты, счётчики (`pages_fetched`,
+  `pages_failed`, `pages_skipped`, а с 0.2.0 также `pages_not_modified`, `pages_changed`, `pages_removed`),
+  `error`, `config` (у повторов `trigger=rerun`, `rerun_of`; у расписаний `trigger=schedule|schedule_manual`,
+  `schedule_id`), даты; с 0.2.1 — `enqueued_at`/`queue_error` (результат постановки в Redis-очередь; ошибка
+  санитизируется), `worker_id`/`lease_until` (владелец и срок lease; индексы `ix_crawl_jobs_status_lease`
+  `(status, lease_until)` и `ix_crawl_jobs_worker_id`). Не более одного активного/приостановленного задания
+  на рабочую область обеспечивается атомарной `crawl_reservations` (API, rerun, run-now, планировщик).
 - **`crawl_tasks`**: `job_id` (FK CASCADE), URL/normalized/url_hash/domain/depth/parent_url/status/error,
   даты; уникальность `(job_id, url_hash)`, индексы `(job_id, status)`, `(job_id, domain)`.
 - **`crawl_events`**: `id` autoincrement, `job_id` (FK CASCADE), `level`, `event_type`, `message`,
@@ -193,6 +214,57 @@ FK `workspace_id → workspaces.id ON DELETE CASCADE`, `node_id → nodes.id ON 
 
 ### 3.10 `provider_configs`
 Служебная таблица настроек провайдеров (без изменений).
+
+### 3.11 `page_snapshots` (0.2.0) — неизменяемая история наблюдений
+Снимок принадлежит рабочей области, узлу, заданию обхода и задаче: FK `workspace_id`, `node_id`,
+`crawl_job_id`, `crawl_task_id` — все `ON DELETE CASCADE`. Уникальность `(crawl_job_id, crawl_task_id)`
+(`uq_page_snapshots_job_task`) — одна задача создаёт не более одного снимка; индексы
+`ix_page_snapshots_workspace_node_fetched (workspace_id, node_id, fetched_at)`,
+`ix_page_snapshots_workspace_job (workspace_id, crawl_job_id)`, `ix_page_snapshots_job (crawl_job_id)`.
+Поля: `id`, `source_id` (логическая ссылка), `outcome` (`fetched`/`not_modified`/`error`/`skipped`),
+`availability_status`, `freshness_status`, `error_code`, `requested_url`, `final_url`, `canonical_url`,
+`fetched_at`, `http_status`, `content_type`, `title`, `description`, `language`, `text_excerpt`, `content_hash`,
+`word_count`, `etag`, `last_modified`, `meta` (например, `content_changed`, `not_modified`,
+`inherited_links_from`, `task_outcome`, `message`), `created_at`. Записи только создаются; история не
+перезаписывается последующими обходами. 304-снимок копирует контент и ссылки предыдущего успешного снимка.
+Снимок ошибки/пропуска создаётся только если `Node` для URL уже существует.
+
+### 3.12 `page_snapshot_links` (0.2.0)
+Ссылки конкретного снимка: `id`, `snapshot_id` (FK `page_snapshots.id` CASCADE), `normalized_url`,
+`target_node_id` (FK `nodes.id` **ON DELETE SET NULL** — снимок и ссылка остаются, если узел удалён),
+`anchor`, `is_external`, `meta` (у 304-копий — `inherited_from_snapshot_id` и `not_modified_check=true`).
+Уникальность `(snapshot_id, normalized_url)`; индексы `ix_page_snapshot_links_snapshot_id`,
+`ix_page_snapshot_links_target_node_id`.
+
+### 3.13 `crawl_schedules` (0.2.0)
+Одно расписание на рабочую область (`UNIQUE workspace_id`, `uq_crawl_schedules_workspace`; FK CASCADE).
+Поля: `enabled`, `status` (`active`/`disabled`), `root_url`, `interval_minutes` (15–43200), `timezone`
+(IANA-имя, валидируется `zoneinfo`), лимиты (`max_depth`, `max_pages`, `max_pages_per_domain`,
+`follow_external`, `request_delay_ms`), `next_run_at` (naive UTC, индекс `ix_crawl_schedules_next_run_at`),
+`last_run_at`, `last_job_id`, `last_error`, даты. Планировщик захватывает due-строку условным `UPDATE` и
+создаёт новый `CrawlJob`; расписание переживает рестарт.
+
+### 3.14 `edge_review_events` (0.2.0) — аудит проверок связей
+`id`, `edge_id` (FK `edges.id` CASCADE), `workspace_id` (FK `workspaces.id` CASCADE), `from_status`,
+`to_status` (nullable для comment-only/создания), `comment` (≤ 1000), `action_type`
+(`status_change`/`batch_status_change`/`batch_comment`/`created_ai_hypothesis`), `batch_id` (nullable, общий для
+пакета), `created_at`. Индексы `ix_edge_review_events_workspace_id`, `ix_edge_review_events_edge_created
+(edge_id, created_at)`, `ix_edge_review_events_batch_id`. События только добавляются; `meta.verification_history`
+в `edges` остаётся совместимым снимком последних записей, но не является источником истины. При миграции
+`0003` существующая история `meta.verification_history` переносится в события.
+
+### 3.15 `worker_heartbeats` (0.2.0)
+`name` (PK, String(64)), `last_seen_at`, `info` (JSON: pid/режим и т. п.). Воркер обновляет строку не реже
+`WORKER_HEARTBEAT_INTERVAL_S`; `/api/health` и `/api/system` считают heartbeat свежим в пределах
+`WORKER_HEARTBEAT_TIMEOUT_S`. Таблица не привязана к workspace.
+
+### 3.16 `crawl_reservations` (0.2.1) — атомарная резервация активного обхода
+`workspace_id` (PK, String(36), FK `workspaces.id` CASCADE), `job_id` (nullable, String(36), FK `crawl_jobs.id`
+CASCADE, UNIQUE), `created_at`. Одна строка на workspace гарантирует не более одного активного резервирования
+между API (`/crawl`, rerun, `schedule/run-now`) и планировщиком; `job_id` проставляется в той же транзакции,
+что и создание `CrawlJob`. Уникальность `job_id` не даёт одной задаче занимать два workspace. Резервация
+удаляется в транзакции терминального перехода задания (`completed`/`failed`/`cancelled`), каскадом при
+удалении job/workspace, а также при очистке устаревших строк (`job_id IS NULL` или терминальный job).
 
 ## 4. Правила разрешения данных (изоляция)
 
@@ -238,8 +310,19 @@ FK `workspace_id → workspaces.id ON DELETE CASCADE`, `node_id → nodes.id ON 
    демо-рабочая область не принимает мутации (409), кроме удаления.
 6. Внешние ключи включены (`PRAGMA foreign_keys=ON` в SQLite; FK в PostgreSQL); каскады описаны выше.
 7. Время: `utcnow()` — naive UTC; сериализация — `iso_utc` (`YYYY-MM-DDTHH:MM:SSZ`).
+8. Снимки (`page_snapshots`) и их ссылки неизменяемы; ссылки снимка не удаляются при удалении целевого узла
+   (`target_node_id → NULL`). Ошибки не удаляют `Page`, `Node`, `Edge` и снимки.
+9. Удаление страницы подтверждается только явным 404/410; `pages_removed` инкрементируется только тогда.
+10. Пакетная проверка связей атомарна: все `edge_ids` принадлежат workspace, события и статусы пишутся в
+    одной транзакции; демо-набор не мутируется (409).
+11. `crawl_schedules.workspace_id` уникален; `next_run_at` — naive UTC; на один due-тик создаётся не более
+    одного задания на расписание (условный захват строки).
+12. `edge_review_events.action_type` фиксирует `created_ai_hypothesis` при создании AI-гипотезы; исходный
+    `detection_method`/происхождение не перезаписываются проверками.
 
-## 6. Миграция 0.1.0 → 0.1.1 (`0002_workspace_isolated_pages`)
+## 6. Миграции 0.1.x → 0.2.2
+
+### 6.1 0.1.0 → 0.1.1 (`0002_workspace_isolated_pages`)
 
 - Историческая `0001_initial_schema.py` не изменялась.
 - **Атрибуция страницы:** проверяются `pages.source_id` и `nodes.source_id`. Каждая непустая ссылка
@@ -260,7 +343,45 @@ FK `workspace_id → workspaces.id ON DELETE CASCADE`, `node_id → nodes.id ON 
 - Проверено тестами на SQLite со старой схемой `0001`: `upgrade → check → downgrade → upgrade`,
   сохранение связей/источников/заметок/коллекций, каскад удаления workspace, composite PK/FK/индексы.
   На PostgreSQL миграция написана переносимо (Alembic operations + отражённые типизированные таблицы,
-  без диалектных SQL-запросов), но в среде без PostgreSQL не запускалась.
+  без диалектных SQL-запросов); в CI проверяется на `postgres:17` (локально без Docker — только SQLite).
+
+### 6.2 0.1.1 → 0.2.0 (`0003_reliability_history_review`)
+
+- Создаёт 5 таблиц (`page_snapshots`, `page_snapshot_links`, `crawl_schedules`, `edge_review_events`,
+  `worker_heartbeats`) с индексами/уникальностями/FK (CASCADE; `page_snapshot_links.target_node_id` SET NULL).
+- Добавляет колонки `pages.availability_status/freshness_status/availability_checked_at/last_success_at/
+  last_error_code`, `crawl_jobs.pages_not_modified/pages_changed/pages_removed` (со значениями по умолчанию
+  для существующих строк), индекс `ix_pages_workspace_availability`.
+- Бэкфилл: существующие `edges.meta.verification_history` (from/to/at/note) переносятся в `edge_review_events`
+  с `action_type=status_change`; при пустой/некорректной истории события не создаются.
+- `downgrade 0002` удаляет новые таблицы/колонки/индекс; данные снимков при откате теряются (это
+  ожидаемо — история 0.2.0), пользовательские рабочие области/страницы/связи остаются.
+- Проверено тестом `tests/test_migration_0003.py` на SQLite (схема `0002` с данными → `upgrade head` →
+  `alembic check` → каскад/FK/бэкфилл → `downgrade 0002` → повторный `upgrade head`) и в CI на PostgreSQL 17.
+  `0001_initial_schema.py` и `0002_workspace_isolated_pages.py` не переписывались.
+
+### 6.3 0.2.0 → 0.2.1 (`0004_reliability_hardening`)
+
+- Добавляет `crawl_jobs.enqueued_at`/`queue_error`/`worker_id`/`lease_until`, индексы
+  `ix_crawl_jobs_status_lease (status, lease_until)` и `ix_crawl_jobs_worker_id`, а также таблицу
+  `crawl_reservations` (PK `workspace_id`, UNIQUE `job_id`, оба FK CASCADE).
+- Существующие исследования, страницы, снимки, история проверок, расписания и задания сохраняются без
+  бэкфилла; новые поля остаются NULL (legacy `running`-строки без lease не считаются просроченными и не
+  перехватываются автоматически, пока их не освободит/не завершит владелец).
+- `downgrade 0003` удаляет только таблицу резерваций и новые поля/индексы 0.2.1; снимки/расписания/история
+  0.2.0 не затрагиваются.
+- Проверено тестом `tests/test_migration_0004.py` на SQLite (`0003` с данными → `upgrade head` →
+  `alembic check` → FK/уникальность/каскад → `downgrade 0003` → повторный `upgrade head`) и в CI на PostgreSQL 17
+  (включая downgrade 0004/0003).
+
+### 6.4 0.2.1 → 0.2.2 (без миграции)
+
+- Схема не меняется: `0004_reliability_hardening` остаётся head. R-06 использует существующие
+  `edges.workspace_id` (индекс `ix_edges_workspace_id`), PK `edges.id` и `edge_review_events.workspace_id`
+  (индекс `ix_edge_review_events_workspace_id` + `(edge_id, created_at)`); существующие review events не
+  переписываются и не удаляются.
+- Меняется только контракт API (обязательный `workspace_id` у edge detail/history/PATCH), поэтому
+  downgrade/upgrade не требуется.
 
 ## 7. Примеры (сокращённо)
 

@@ -133,6 +133,7 @@ class Page(Base):
         Index("ix_pages_node_id", "node_id"),
         Index("ix_pages_workspace_content_hash", "workspace_id", "content_hash"),
         Index("ix_pages_workspace_fetched_at", "workspace_id", "fetched_at"),
+        Index("ix_pages_workspace_availability", "workspace_id", "availability_status"),
     )
 
     workspace_id: Mapped[str] = mapped_column(
@@ -159,6 +160,83 @@ class Page(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     etag: Mapped[str | None] = mapped_column(String(300))
     last_modified: Mapped[str | None] = mapped_column(String(120))
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # Availability/freshness are deliberately separate from verification_status:
+    # a failed check never proves that a page (or its evidence) is gone.
+    availability_status: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    freshness_status: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    availability_checked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class PageSnapshot(Base):
+    """Immutable historical state/check of a page within one crawl job."""
+
+    __tablename__ = "page_snapshots"
+    __table_args__ = (
+        UniqueConstraint("crawl_job_id", "crawl_task_id", name="uq_page_snapshots_job_task"),
+        Index("ix_page_snapshots_workspace_node_fetched", "workspace_id", "node_id", "fetched_at"),
+        Index("ix_page_snapshots_workspace_job", "workspace_id", "crawl_job_id"),
+        Index("ix_page_snapshots_job", "crawl_job_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    node_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False
+    )
+    crawl_job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("crawl_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    crawl_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("crawl_tasks.id", ondelete="CASCADE"), nullable=False
+    )
+    source_id: Mapped[str | None] = mapped_column(String(36))
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    availability_status: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    freshness_status: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    requested_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    final_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    canonical_url: Mapped[str | None] = mapped_column(String(2048))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    content_type: Mapped[str | None] = mapped_column(String(120))
+    title: Mapped[str | None] = mapped_column(String(500))
+    description: Mapped[str | None] = mapped_column(Text)
+    language: Mapped[str | None] = mapped_column(String(24))
+    text_excerpt: Mapped[str | None] = mapped_column(Text)
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    word_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    etag: Mapped[str | None] = mapped_column(String(300))
+    last_modified: Mapped[str | None] = mapped_column(String(120))
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class PageSnapshotLink(Base):
+    """Outgoing link observed in a specific immutable page snapshot."""
+
+    __tablename__ = "page_snapshot_links"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "normalized_url", name="uq_snapshot_link_url"),
+        Index("ix_page_snapshot_links_snapshot_id", "snapshot_id"),
+        Index("ix_page_snapshot_links_target_node_id", "target_node_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    snapshot_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("page_snapshots.id", ondelete="CASCADE"), nullable=False
+    )
+    normalized_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    target_node_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("nodes.id", ondelete="SET NULL")
+    )
+    anchor: Mapped[str | None] = mapped_column(Text)
+    is_external: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
 
@@ -201,7 +279,11 @@ class Edge(Base):
 
 class CrawlJob(Base):
     __tablename__ = "crawl_jobs"
-    __table_args__ = (Index("ix_crawl_jobs_workspace_id", "workspace_id"),)
+    __table_args__ = (
+        Index("ix_crawl_jobs_workspace_id", "workspace_id"),
+        Index("ix_crawl_jobs_status_lease", "status", "lease_until"),
+        Index("ix_crawl_jobs_worker_id", "worker_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     workspace_id: Mapped[str] = mapped_column(
@@ -217,13 +299,35 @@ class CrawlJob(Base):
     pages_fetched: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pages_failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pages_skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pages_not_modified: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pages_changed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pages_removed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     nodes_discovered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error: Mapped[str | None] = mapped_column(Text)
     config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # 0.2.1 reliability: queue dispatch state and worker lease ownership.
+    enqueued_at: Mapped[datetime | None] = mapped_column(DateTime)
+    queue_error: Mapped[str | None] = mapped_column(String(500))
+    worker_id: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class CrawlReservation(Base):
+    """Workspace-scoped active crawl reservation (one row per active crawl)."""
+
+    __tablename__ = "crawl_reservations"
+
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    job_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("crawl_jobs.id", ondelete="CASCADE"), unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
 class CrawlTask(Base):
@@ -305,6 +409,66 @@ class Note(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class CrawlSchedule(Base):
+    __tablename__ = "crawl_schedules"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", name="uq_crawl_schedules_workspace"),
+        Index("ix_crawl_schedules_next_run_at", "next_run_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
+    root_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
+    max_depth: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    max_pages: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
+    max_pages_per_domain: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    follow_external: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    request_delay_ms: Mapped[int] = mapped_column(Integer, default=750, nullable=False)
+    next_run_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_job_id: Mapped[str | None] = mapped_column(String(36))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class EdgeReviewEvent(Base):
+    __tablename__ = "edge_review_events"
+    __table_args__ = (
+        Index("ix_edge_review_events_workspace_id", "workspace_id"),
+        Index("ix_edge_review_events_edge_created", "edge_id", "created_at"),
+        Index("ix_edge_review_events_batch_id", "batch_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    edge_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("edges.id", ondelete="CASCADE"), nullable=False
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    from_status: Mapped[str | None] = mapped_column(String(24))
+    to_status: Mapped[str | None] = mapped_column(String(24))
+    comment: Mapped[str | None] = mapped_column(Text)
+    action_type: Mapped[str] = mapped_column(String(32), default="status_change", nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkerHeartbeat(Base):
+    __tablename__ = "worker_heartbeats"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    info: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
 
 class LegacyPage(Base):

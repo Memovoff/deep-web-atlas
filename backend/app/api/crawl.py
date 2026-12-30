@@ -5,25 +5,28 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from ..enums import JobStatus, TaskStatus
-from ..models import CrawlEvent, CrawlJob, CrawlTask, utcnow
-from ..schemas import CrawlCreate
+from ..models import CrawlEvent, CrawlJob, CrawlReservation, CrawlTask, utcnow
+from ..schemas import CrawlCreate, CrawlRerunRequest
+from ..services.job_state import ACTIVE_JOB_STATUSES, apply_job_status
+from ..services.reservations import (
+    CrawlConflictError,
+    create_reserved_crawl_job,
+)
 from .deps import ManagerDep, SessionDep, SettingsDep
 from .workspaces import MUTATION_BLOCKED_DEMO, get_workspace_or_404
 
 router = APIRouter(prefix="/api", tags=["crawl"])
 
-ACTIVE_STATUSES = {
-    JobStatus.QUEUED.value,
-    JobStatus.RUNNING.value,
-    JobStatus.PAUSED.value,
-}
+ACTIVE_STATUSES = set(ACTIVE_JOB_STATUSES)
 
 
 async def _get_job_or_404(session: SessionDep, job_id: str) -> CrawlJob:
-    job = await session.get(CrawlJob, job_id)
+    # populate_existing: dispatch writes enqueued_at/queue_error in its own
+    # session, so the request session must refresh any cached identity.
+    job = await session.get(CrawlJob, job_id, populate_existing=True)
     if job is None:
         raise HTTPException(status_code=404, detail="Задача обхода не найдена")
     return job
@@ -92,13 +95,13 @@ async def start_crawl(
             ) from exc
         raise
 
-    from ..services.crawler import create_crawl_job
+    from ..services.crawler import serialize_job
 
     try:
-        job, _task = await create_crawl_job(
+        job, _task = await create_reserved_crawl_job(
             session,
             settings,
-            workspace,
+            workspace.id,
             url=normalized,
             max_depth=body.max_depth,
             max_pages=body.max_pages,
@@ -106,24 +109,151 @@ async def start_crawl(
             follow_external=body.follow_external,
             request_delay_ms=delay_ms,
         )
-    except Exception as exc:
-        from ..services.urls import InvalidURL
+    except CrawlConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from exc
+    except InvalidURL as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
 
-        if isinstance(exc, InvalidURL):
-            raise HTTPException(status_code=422, detail=exc.message) from exc
-        raise
-
-    workspace.seed_url = normalized
-    workspace.updated_at = utcnow()
     job_id = job.id
-    await session.commit()
-
-    from ..services.crawler import serialize_job
-
     queue = await manager.dispatch(job_id)
     job = await _get_job_or_404(session, job_id)
     payload = serialize_job(job)
     payload["queue"] = queue
+    return payload
+
+
+def _validate_rerun_limits(
+    settings: SettingsDep,
+    max_depth: int,
+    max_pages: int,
+    max_pages_per_domain: int,
+    delay_ms: int,
+) -> None:
+    if max_depth > settings.crawl_max_depth_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Глубина обхода не может превышать {settings.crawl_max_depth_cap}",
+        )
+    if max_pages > settings.crawl_max_pages_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Лимит страниц не может превышать {settings.crawl_max_pages_cap}",
+        )
+    if max_pages_per_domain > settings.crawl_max_pages_per_domain_cap:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"Лимит страниц на домен не может превышать {settings.crawl_max_pages_per_domain_cap}"),
+        )
+    if delay_ms < 250:
+        raise HTTPException(status_code=422, detail="Задержка между запросами должна быть не меньше 250 мс")
+    if delay_ms > 10_000:
+        raise HTTPException(
+            status_code=422, detail="Задержка между запросами должна быть не больше 10 000 мс"
+        )
+
+
+@router.post("/crawl/jobs/{job_id}/rerun", status_code=status.HTTP_201_CREATED)
+async def rerun_job(
+    job_id: str,
+    session: SessionDep,
+    settings: SettingsDep,
+    manager: ManagerDep,
+    body: CrawlRerunRequest | None = None,
+) -> dict[str, Any]:
+    source_job = await _get_job_or_404(session, job_id)
+    source_job_id = source_job.id
+    workspace = await get_workspace_or_404(session, source_job.workspace_id)
+    if workspace.is_demo:
+        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+    request = body or CrawlRerunRequest()
+    max_depth = request.max_depth if request.max_depth is not None else source_job.max_depth
+    max_pages = request.max_pages if request.max_pages is not None else source_job.max_pages
+    max_pages_per_domain = (
+        request.max_pages_per_domain
+        if request.max_pages_per_domain is not None
+        else source_job.max_pages_per_domain
+    )
+    follow_external = (
+        request.follow_external if request.follow_external is not None else source_job.follow_external
+    )
+    delay_ms = (
+        request.request_delay_ms if request.request_delay_ms is not None else source_job.request_delay_ms
+    )
+    _validate_rerun_limits(settings, max_depth, max_pages, max_pages_per_domain, delay_ms)
+
+    active_job = await session.scalar(
+        select(CrawlJob.id)
+        .where(CrawlJob.workspace_id == workspace.id, CrawlJob.status.in_(ACTIVE_STATUSES))
+        .limit(1)
+    )
+    if active_job:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "В этом исследовании уже есть активный или приостановленный обход. "
+                "Завершите или отмените его перед запуском нового."
+            ),
+        )
+
+    if request.urls:
+        raw_urls = list(request.urls)
+    elif request.url:
+        raw_urls = [request.url]
+    else:
+        raw_urls = [source_job.root_url]
+    if len(raw_urls) > 50:
+        raise HTTPException(status_code=422, detail="За один запуск можно повторить не более 50 URL")
+    if len(raw_urls) > max_pages:
+        raise HTTPException(status_code=422, detail="Количество URL не может превышать лимит страниц обхода")
+    from ..services.network import FetchError
+    from ..services.urls import InvalidURL
+
+    normalized_urls: list[str] = []
+    for raw_url in raw_urls:
+        try:
+            normalized = await manager.validate_target(raw_url)
+        except (InvalidURL, FetchError) as exc:
+            raise HTTPException(
+                status_code=422, detail=f"URL отклонён проверкой безопасности: {exc}"
+            ) from exc
+        if normalized not in normalized_urls:
+            normalized_urls.append(normalized)
+    if not normalized_urls:
+        raise HTTPException(status_code=422, detail="Не передан ни один URL для повторного обхода")
+    if len(normalized_urls) > max_pages:
+        raise HTTPException(status_code=422, detail="Количество URL не может превышать лимит страниц обхода")
+
+    from ..services.crawler import serialize_job
+
+    try:
+        new_job, _first_task = await create_reserved_crawl_job(
+            session,
+            settings,
+            workspace.id,
+            url=normalized_urls[0],
+            max_depth=max_depth,
+            max_pages=max_pages,
+            max_pages_per_domain=min(max_pages_per_domain, max_pages),
+            follow_external=follow_external,
+            request_delay_ms=delay_ms,
+            extra_urls=normalized_urls[1:],
+            config={"trigger": "rerun", "rerun_of": source_job_id},
+            extra_event=(
+                "rerun_created",
+                f"Повторный запуск обхода {source_job_id}",
+                {"source_job_id": source_job_id, "urls": normalized_urls},
+            ),
+        )
+    except CrawlConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from exc
+    except InvalidURL as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
+    new_job_id = new_job.id
+    queue = await manager.dispatch(new_job_id)
+    saved = await _get_job_or_404(session, new_job_id)
+    payload = serialize_job(saved)
+    payload["queue"] = queue
+    payload["rerun_of"] = source_job_id
     return payload
 
 
@@ -180,8 +310,9 @@ async def pause_job(job_id: str, session: SessionDep, manager: ManagerDep) -> di
         return serialize_job(job)
     if job.status not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
         raise HTTPException(status_code=409, detail="Приостановить можно только активный обход")
-    job.status = JobStatus.PAUSED.value
-    job.updated_at = utcnow()
+    # Keep the current worker owner/lease while paused: an in-flight fetch may
+    # still finish and persist its result through the paused-aware guard.
+    apply_job_status(job, JobStatus.PAUSED.value)
     from ..services.crawler import add_event, serialize_job
 
     add_event(session, job.id, "job_paused", "Обход приостановлен пользователем.")
@@ -198,9 +329,10 @@ async def resume_job(job_id: str, session: SessionDep, manager: ManagerDep) -> d
     job = await _get_job_or_404(session, job_id)
     if job.status != JobStatus.PAUSED.value:
         raise HTTPException(status_code=409, detail="Продолжить можно только приостановленный обход")
-    job.status = JobStatus.RUNNING.value
+    # Resume clears ownership/lease so either the same inline control or any
+    # queue worker can atomically claim the job.
+    apply_job_status(job, JobStatus.RUNNING.value, clear_lease=True)
     job.started_at = job.started_at or utcnow()
-    job.updated_at = utcnow()
     from ..services.crawler import add_event, serialize_job
 
     add_event(session, job.id, "job_resumed", "Обход продолжен пользователем.")
@@ -218,9 +350,7 @@ async def cancel_job(job_id: str, session: SessionDep, manager: ManagerDep) -> d
     if job.status not in ACTIVE_STATUSES:
         raise HTTPException(status_code=409, detail="Обход уже завершён")
     now = utcnow()
-    job.status = JobStatus.CANCELLED.value
-    job.finished_at = now
-    job.updated_at = now
+    apply_job_status(job, JobStatus.CANCELLED.value, now=now)
     await session.execute(
         update(CrawlTask)
         .where(
@@ -229,6 +359,7 @@ async def cancel_job(job_id: str, session: SessionDep, manager: ManagerDep) -> d
         )
         .values(status=TaskStatus.SKIPPED.value, error="cancelled_by_user", processed_at=now)
     )
+    await session.execute(delete(CrawlReservation).where(CrawlReservation.job_id == job.id))
     from ..services.crawler import add_event, serialize_job
 
     add_event(session, job.id, "job_cancelled", "Обход отменён пользователем.")

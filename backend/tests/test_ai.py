@@ -275,6 +275,16 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert about_edge["meta"]["ai"] is True
         assert about_edge["meta"]["requires_verification"] is True
         assert about_edge["meta"]["suggested_type"] == "ABOUT"
+        ai_history = (
+            await client.get(
+                f"/api/edges/{about_edge['id']}/review-history",
+                params={"workspace_id": ws["id"]},
+            )
+        ).json()["events"]
+        assert len(ai_history) == 1
+        assert ai_history[0]["action_type"] == "created_ai_hypothesis"
+        assert ai_history[0]["from_status"] is None
+        assert ai_history[0]["to_status"] == "hypothesis"
         assert "методику" in about_edge["meta"]["rationale"]
         org_edge = by_target[org["id"]]
         assert org_edge["type"] == "HYPOTHESIS" and org_edge["confidence"] == 0.2

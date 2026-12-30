@@ -7,6 +7,7 @@ import { jobStatusLabel } from '../../lib/labels';
 import { Badge } from '../ui';
 import { ConfirmButton } from '../ConfirmButton';
 import { CrawlCard } from './CrawlCard';
+import { ScheduleCard } from './ScheduleCard';
 
 const ACTIVE_JOB = new Set(['queued', 'running', 'paused']);
 
@@ -134,7 +135,12 @@ export function ResearchTab() {
         </section>
       )}
 
-      {mode === 'local' && workspace && !workspace.is_demo && <CrawlCard />}
+      {mode === 'local' && workspace && !workspace.is_demo && (
+        <>
+          <CrawlCard />
+          <ScheduleCard />
+        </>
+      )}
 
       <section className="panel-section" aria-labelledby="researches-title">
         <div className="section-head">

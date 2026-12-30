@@ -7,6 +7,7 @@ import {
   EDGE_STYLE_LABELS,
   edgeTypeLabel,
   methodLabel,
+  reviewActionLabel,
   statusLabel,
 } from '../../lib/labels';
 import { formatConfidence, formatDate, formatDateTime, relativeTime, shortUrl } from '../../lib/format';
@@ -39,6 +40,7 @@ export function EdgeDossier({ detail }: { detail: EdgeDetail }) {
   const [error, setError] = useState<string | null>(null);
 
   const meta = (edge.meta ?? {}) as Record<string, unknown>;
+  const reviewEvents = detail.review_events ?? [];
   const history: HistoryEntry[] = Array.isArray(meta.verification_history)
     ? (meta.verification_history as HistoryEntry[])
     : [];
@@ -288,21 +290,46 @@ export function EdgeDossier({ detail }: { detail: EdgeDetail }) {
           </p>
         )}
 
-        {history.length > 0 && (
+        {reviewEvents.length > 0 ? (
           <div className="history">
-            <p className="eyebrow">История проверок</p>
+            <p className="eyebrow">История проверок ({reviewEvents.length})</p>
             <ol className="history__list">
-              {[...history].reverse().map((item, index) => (
-                <li key={index} className="history__item">
+              {[...reviewEvents].reverse().map((event) => (
+                <li key={event.id} className="history__item">
                   <span className="history__flow">
-                    {statusLabel(String(item.from ?? '—'))} → {statusLabel(String(item.to ?? '—'))}
+                    {event.from_status
+                      ? statusLabel(event.from_status)
+                      : '—'}{' '}
+                    →{' '}
+                    {event.to_status ? statusLabel(event.to_status) : 'без смены статуса'}
                   </span>
-                  <span className="history__at">{formatDateTime(item.at ?? null)}</span>
-                  {item.note && <span className="history__note">«{item.note}»</span>}
+                  <span className="history__at">{formatDateTime(event.created_at)}</span>
+                  <span className="history__action">
+                    {reviewActionLabel(event.action_type)}
+                    {event.batch_id ? ` · пакет ${event.batch_id.slice(0, 8)}` : ''}
+                  </span>
+                  {event.comment && <span className="history__note">«{event.comment}»</span>}
                 </li>
               ))}
             </ol>
           </div>
+        ) : (
+          history.length > 0 && (
+            <div className="history">
+              <p className="eyebrow">История проверок</p>
+              <ol className="history__list">
+                {[...history].reverse().map((item, index) => (
+                  <li key={index} className="history__item">
+                    <span className="history__flow">
+                      {statusLabel(String(item.from ?? '—'))} → {statusLabel(String(item.to ?? '—'))}
+                    </span>
+                    <span className="history__at">{formatDateTime(item.at ?? null)}</span>
+                    {item.note && <span className="history__note">«{item.note}»</span>}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )
         )}
       </section>
     </article>

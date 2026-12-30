@@ -3,6 +3,329 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — по
 [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.2.2] — 2026-12-30
+
+**Workspace Scope Finalization & Pre-Merge Verification.** Закрыт дефект R-06 (workspace scope API связей) из
+независимого аудита 0.2.1; повторно проверены направления R-01…R-05 и устранена найденная при регрессии
+гонка pause/resume во время in-flight fetch. Новая миграция не требуется: схема остаётся на
+`0004_reliability_hardening`, существующих `edges.workspace_id`/индексов и `edge_review_events.workspace_id`
+достаточно.
+
+### Исправлено
+
+- **R-06 — workspace scope связей.** `GET /api/edges/{edge_id}`, `GET /api/edges/{edge_id}/review-history` и
+  `PATCH /api/edges/{edge_id}` теперь требуют явный `workspace_id` (отсутствует/пустой → `422` до любого
+  обращения к БД, одинаково для существующего и неизвестного id). Связь ищется строго по паре
+  `(edge_id, workspace_id)`: чужой workspace, несуществующий id и legacy-связь с `workspace_id = NULL`
+  возвращают одинаковый `404` (`Связь не найдена`). Детали связи используют локальный контекст узлов,
+  evidence и `review_events` только этого workspace; история фильтруется по `edge_id` и `workspace_id`
+  (испорченное событие с чужим workspace не отдаётся). `PATCH` изменяет только связь своего workspace,
+  сохраняет demo-защиту (`409` для demo workspace, `404` при попытке изменить demo-связь из другого
+  workspace) и пишет `EdgeReviewEvent` с workspace связи. Очередь проверки дополнительно фильтрует
+  `last_review_event` по workspace. Глобальный граф не изменён: он по-прежнему объединяет не-демо связи с
+  заполненным `workspace_id` и отдаёт provenance с `workspace_id`, не подмешивая локальные заголовки/описания;
+  legacy-связи с `workspace_id = NULL` в глобальном графе и локальных edge-маршрутах не показываются
+  (фиктивная принадлежность к workspace не создаётся).
+- **R-03 (найдено при регрессии):** resume во время незавершённого fetch больше не оставляет задачу в
+  `running` навсегда: отклонённый из-за потери ownership результат не завершает воркер, следующий цикл
+  перезахватывает задание, сбрасывает `RUNNING`-задачу в `queued` и повторяет обработку идемпотентно.
+  `claim_job_lease` больше не считает `lease_until = NULL` у строки с другим `worker_id` доказательством
+  истечения lease (NULL-lease legacy-строки без владельца по-прежнему обрабатываются отдельно).
+- **R-01…R-05** повторно проверены по коду и тестам: очередь Redis (`volatile-lru`/`PERSIST`, идемпотентный
+  enqueue, сверка БД↔Redis, outage/graceful shutdown), санитайзер секретов (URL/DSN/токены/traceback/
+  structured/сторонние логгеры), lease-владение и восстановление только просроченных lease, атомарные
+  резервации API/rerun/run-now/планировщика, workspace-изоляция снимков/истории/сравнения/экспорта.
+
+### Изменено
+
+- Frontend: `api.edgeDetail(edgeId, workspaceId)`, `api.updateEdge(edgeId, workspaceId, body)` и
+  `api.edgeReviewHistory(edgeId, workspaceId)` передают `workspace_id`; в локальном режиме используется
+  workspace из маршрута, в глобальном — `workspace_id` выбранной связи (без произвольных fallback).
+  `Selection` для связи хранит workspace-контекст, ключ досье включает его, при смене исследования выбор и
+  старое досье/история сбрасываются. `EdgeDossier` после batch-подтверждения/отклонения/комментария
+  показывает обновлённую историю проверок.
+- Версия `0.2.2` (backend `Settings.app_version`, `frontend/package.json`/lock, `.env.example`).
+- Актуализировано описание планировщика: `run_due_schedules` использует `reserve_crawl_slot` +
+  `create_crawl_job` в уже захваченной транзакции расписания, а `create_reserved_crawl_job` — ручные API
+  (`POST /crawl`, rerun, `schedule/run-now`).
+
+### Финальное pre-merge усиление (0.2.2)
+
+- **Безопасная публикация API в Docker Compose.** `app` теперь публикует порт только на loopback:
+  `127.0.0.1:${API_PORT:-8000}:8000` (переменная `API_PORT` сохранена). Внутри compose-сети `app` по-прежнему
+  слушает `0.0.0.0:8000`, поэтому worker, healthcheck и SPA работают без изменений. Добавлен
+  автотест `backend/tests/test_compose_config.py`, проверяющий итоговую конфигурацию через
+  `docker compose config --format json` для стандартного и переопределённого `API_PORT` (`host_ip=127.0.0.1`,
+  `target=8000`, `postgres/redis/worker` без публикации портов), и явный шаг проверки в docker-job CI.
+- **Leases documentation.** Docstring/комментарии `renew_worker_leases` приведены в соответствие с
+  намеренной семантикой: lease продлевается и для `RUNNING`, и для `PAUSED`-заданий, принадлежащих воркеру,
+  чтобы in-flight fetch, уже выполнявшийся на момент паузы, мог сохранить результат через
+  `guard_owned_lease(allow_paused=True)`; `recover_expired_jobs` по-прежнему восстанавливает только
+  `RUNNING`-строки с истёкшим lease. Поведение не менялось; добавлен тест
+  `test_paused_owned_lease_is_renewed_and_recovery_skips_paused`.
+- **Модель безопасности в `SECURITY.md`.** Явно зафиксировано: приложение локальное однопользовательское,
+  рассчитано на доверенную среду, без аутентификации/полноценной multi-user изоляции; `workspace_id` — это
+  семантическая изоляция данных, а не контроль доступа. Перечислены id-адресуемые маршруты без обязательного
+  `workspace_id` (`crawl/jobs/{id}` и pause/resume/cancel/rerun, `notes/{id}`, `collections/{id}` и элементы) и
+  их ограничение; полноценная API workspace isolation отнесена к отдельной задаче 0.3.0. Документация
+  Docker Compose обновлена под loopback-публикацию.
+
+### Тесты
+
+- Новый `backend/tests/test_edge_workspace_isolation.py`: HTTP-сценарии A/B (своя связь/история/PATCH,
+  missing workspace → 422, чужой/несуществующий id → одинаковый 404, одна связь не содержит событий другой,
+  одинаковые глобальные узлы и пары узлов не смешивают контекст/историю, batch confirm/reject, очередь
+  проверки, экспорт, глобальный граф, legacy NULL-edge, demo 409/404, испорченное cross-workspace событие).
+- `backend/tests/test_leases_and_state.py`: регрессия resume во время in-flight fetch, защита lease
+  `NULL` у строки с другим владельцем и тест продления lease paused-задачи.
+- `backend/tests/test_compose_config.py`: итоговая `docker compose config --format json` для default и
+  `API_PORT=18080` (loopback host IP, target 8000, внутренние сервисы без ports).
+- Frontend: новый `src/api/client.test.ts` (workspace_id в URL detail/history/PATCH, обработка 404/422);
+  `App.test.tsx` проверяет `?workspace_id=` в detail/PATCH, переключение ws-1 → ws-2 без старого досье,
+  отображение истории после batch confirm/comment/reject. Всего **45 frontend-тестов**.
+- Локально: backend **133 passed, 4 skipped** (skip — защищённые реальные PG/Redis тесты), frontend
+  typecheck/vitest 45/build/npm audit PASS, ruff/ruff format/bandit/pip-audit PASS, Chrome CDP axe-аудит
+  (1440/1024/390 + системный диалог) PASS, `docker compose config` PASS (default и `API_PORT=18080`,
+  `host_ip=127.0.0.1`). CI (GitHub Actions)
+  [run 52822900732](https://github.com/Memovoff/deep-web-atlas/actions/runs/52822900732) на `9a98719` прошёл
+  все 5 проверок: backend 3.12/3.13 с PostgreSQL 17 и Redis 8 — **137 passed** в каждом, frontend 45 passed,
+  Alembic downgrade `0004`/`0003`, smoke, Docker Compose (loopback-проверка `127.0.0.1` для default и
+  `API_PORT=18080`, health/worker/Redis, рестарт Redis). Предыдущий run `52817450624` на `d9c40be` — 134 passed ×2.
+
+## [0.2.1] — 2026-12-30
+
+**Reliability Hardening.** Устранение пяти дефектов аудита 0.2.0: защита очереди Redis от вытеснения и
+потери заданий, единый санитайзер секретов во всех логах/traceback'ах, lease-владение заданиями воркером,
+атомарная резервация активного обхода workspace, workspace-контекст для API снимков. Исторические миграции
+`0001`–`0003` не изменялись; новая миграция — `0004_reliability_hardening`.
+
+### Добавлено
+
+- **R-01 — надёжная очередь Redis.** `docker-compose.yml` переведён на `--maxmemory-policy volatile-lru`
+  (вытесняются только ключи с TTL); queue/processing-ключи получают `PERSIST`, cache-запись всегда через
+  `SETEX` и запрещена для защищённых queue-ключей. `enqueue_job` идемпотентен (Lua проверяет queue и
+  processing), `requeue_inflight(preserve=...)` не трогает задания живых воркеров. Добавлена сверка
+  БД↔Redis (`services/queue_recovery.py`): `reconcile_queued_jobs` возвращает в очередь `queued`-задания,
+  потерянные в Redis; `recover_worker_queue_state` истекает только просроченные lease, убирает
+  terminal/paused из processing и переотправляет in-flight. Периодическое обслуживание работает в API
+  lifespan (`QUEUE_RECONCILE_INTERVAL_S`), при старте/реконнекте и в цикле воркера. Поля
+  `CrawlJob.enqueued_at`/`queue_error` отражают результат постановки в очередь (ошибка санитизируется);
+  при сбое Redis сохраняется inline-fallback, а задание остаётся в БД.
+- **R-02 — единый санитайзер секретов.** `logging_setup` устанавливает `LogRecordFactory`, поэтому
+  редактируются обычные сообщения, `logger.exception`/traceback, `caplog`, сторонние логгеры и
+  структурированные события (`StructuredFormatter`/`log_event`). Поддерживаются URL со схемами
+  (`redis`/`postgresql`/`mysql`/`https` и др.) с логином/паролем, IPv4/IPv6, URL без credentials,
+  чувствительные query-параметры, заголовки (`Authorization`, `Cookie`, `X-Api-Key`), `Bearer`/`Basic`,
+  JSON/`key=value`-присваивания, вложенные словари/списки и зарегистрированные значения настроек/окружения.
+  Из ошибки запуска воркера удалён raw `redis_url`; ошибки `RedisBridge` логируются и сохраняются в
+  `last_error` только после санитизации; `alembic/env.py` не отключает логгеры приложения.
+- **R-03 — lease-владение и восстановление зависших заданий.** В `crawl_jobs` добавлены `worker_id` и
+  `lease_until` (индексы `(status, lease_until)`, `worker_id`). `services/leases.py` реализует атомарные
+  условные `UPDATE` для claim/renew/guard, продление lease фоновой задачей `CrawlManager` и воркером,
+  освобождение при graceful shutdown и восстановление только просроченных lease (`lease_until < now`,
+  `NULL`-lease legacy-строки не считаются просроченными). `_prepare_worker`, `_claim_next`,
+  `_apply_outcome`, `_complete_job`, `_mark_failed` проверяют владение и lease; устаревший воркер не может
+  изменить переназначенное задание. Захват задачи условный (`queued`→`running`), повторная обработка
+  идемпотентна по уникальности `(crawl_job_id, crawl_task_id)`. Pause сохраняет lease для in-flight
+  результата, resume очищает владение для нового claim, cancel/терминальные статусы отклоняют stale-записи.
+  Для inline-режима рестарт возвращает прерванные задания в очередь и перезапускает их.
+- **R-04 — атомарная резервация обхода.** Новая таблица `crawl_reservations` (PK `workspace_id`, nullable
+  unique `job_id`, оба FK CASCADE, `created_at`). Общий helper `services/reservations.py`
+  (`create_reserved_crawl_job`, `reserve_crawl_slot`, `cleanup_stale_reservations`) создаёт резервацию и
+  `CrawlJob`/задачу в одной транзакции. Ручные пути (`POST /crawl`, `rerun`, `schedule/run-now`) вызывают
+  `create_reserved_crawl_job`; `run_due_schedules` в уже захваченной транзакции расписания использует
+  `reserve_crawl_slot` + `create_crawl_job`. Конфликт возвращает предсказуемый `409` с русским сообщением; lock/unique-конфликты
+  SQLite/PostgreSQL обрабатываются ретраями; устаревшие резервации (без job/терминальные) удаляются, в том
+  числе при старте/обслуживании. Резервация снимается в той же транзакции, что и терминальный переход
+  (`completed`/`failed`/`cancelled`) или каскадом при удалении job/workspace.
+- **R-05 — workspace-контекст снимков.** `GET /api/snapshots/{id}` требует `workspace_id` (422 без него) и
+  выбирает снимок по `(id, workspace_id)`; чужой/несуществующий UUID возвращает одинаковый `404`.
+  `GET /api/nodes/{id}/history` проверяет членство узла в workspace (чужой/отсутствующий узел — uniform
+  `404`). История, сравнение, вложенные ссылки/заголовки целей и экспорт остаются в пределах workspace.
+  Frontend `api.snapshot(snapshotId, workspaceId)` и `AtlasContext.fetchSnapshot` передают `workspace_id`.
+- **Явная машина состояний `CrawlJob`.** `services/job_state.py`: допустимые переходы
+  `queued/running/paused → running/paused/completed/failed/cancelled/queued` (терминальные — без выходов),
+  `apply_job_status` синхронизирует lease/finished_at; API pause/resume/cancel и краулер используют её.
+- **Настройки:** `WORKER_LEASE_TTL_S=30`, `QUEUE_RECONCILE_INTERVAL_S=5` (`.env.example`).
+
+### Изменено
+
+- `serialize_job` отдаёт `enqueued_at`/`queue_error`; frontend-тип `CrawlJob` дополнен этими полями.
+- `main.py`: Redis-режим на старте вызывает `recover_worker_queue_state`, inline — `recover_inline_jobs_on_startup`;
+  добавлен фоновый `maintenance_loop`; shutdown освобождает задания процесса (`release_jobs=True`) и
+  останавливает фоновые циклы.
+- `worker.py`: воркер создаёт `CrawlManager` с lease, продлевает/восстанавливает состояние, при старте,
+  реконнекте и периодически сверяет очередь с БД, не перехватывает живой lease другого воркера, пробуждает
+  локально приостановленные задания после resume, корректно возвращает in-flight задания при остановке.
+- `redis_bridge.py`: Lua для enqueue/requeue, `PERSIST` queue-ключей, проверка `maxmemory-policy` с
+  предупреждением, санитизация `last_error` и логов.
+- Версия `0.2.1` (backend `Settings.app_version`, `frontend/package.json`/lock, `.env.example`).
+
+### Исправлено
+
+- Redis `allkeys-lru` мог вытеснять ключи очереди при давлении памяти — заменён на `volatile-lru` для
+  Compose, queue-ключи защищены `PERSIST` и проверяются в тестах.
+- Секреты могли попасть в обычные логи/traceback'и и ошибку подключения Redis/воркера — закрыто единым
+  санитайзером и регрессионными тестами.
+- Второй воркер/рестарт могли перехватить живой обход или перевести running→paused; теперь владение
+  подтверждается conditional UPDATE и lease, просроченные lease восстанавливаются в очередь.
+- Гонка API/планировщика могла создать два активных обхода в workspace; теперь атомарная резервация.
+- `GET /api/snapshots/{id}` и история узла раскрывали/отдавали снимки без workspace-контекста; закрыто.
+
+### Инфраструктура и тесты
+
+- Новые регрессионные наборы: `tests/test_secret_sanitization.py`, `tests/test_leases_and_state.py`,
+  `tests/test_queue_reliability.py`, `tests/test_reservations.py`, `tests/test_scheduler_hardening.py`,
+  `tests/test_snapshot_workspace_isolation.py`, `tests/test_migration_0004.py`; обновлён
+  `tests/test_reliability_features.py` (snapshot detail с `workspace_id`).
+- `tests/test_infra_integration.py` дополнен реальными проверками PostgreSQL (гонка резерваций, ownership
+  lease, concurrent claim) и Redis (идемпотентность, `volatile-lru` вытеснение при сохранении queue-ключа,
+  сверка/восстановление после потери очереди). CI: проверка downgrade `0004`/`0003` на PostgreSQL, docker-job
+  проверяет `volatile-lru`/AOF и переживание рестарта Redis с сохранением queue-ключа.
+- Локальные проверки на среде без Docker: backend pytest/ruff/bandit/pip-audit, frontend typecheck/test/build/
+  npm audit; реальные PostgreSQL 17/Redis 8/Compose выполняются в GitHub Actions.
+
+## [0.2.0] — 2026-12-30
+
+**Reliability & Verification.** Надёжная история наблюдений страниц, сравнение обходов, расписания, очередь
+проверки доказательств с аудитом, режимы интеллектуального представления карты, наблюдаемость и
+инфраструктура CI. Исторические миграции `0001`/`0002` не изменялись; новые изменения схемы — только в
+`0003_reliability_history_review`.
+
+### Добавлено
+
+- **Неизменяемые снимки страниц (`PageSnapshot`, `PageSnapshotLink`).** Уникальность
+  `(crawl_job_id, crawl_task_id)`, привязка к workspace/node/job/task (FK CASCADE), ссылки снимка с
+  `target_node_id ON DELETE SET NULL`. Поля `outcome` (`fetched`/`not_modified`/`error`/`skipped`),
+  `availability_status`, `freshness_status`, `error_code`, `text_excerpt`, `content_hash`, `etag`,
+  `last_modified`, `meta`. Снимок ошибки/пропуска создаётся только при существующем `Node`; снимки и
+  сохранённый контент не перезаписываются последующими обходами.
+- **Условный GET и раздельные доступность/свежесть.** `SafeFetcher` отправляет `If-None-Match`/
+  `If-Modified-Since` (очистка CR/LF, только до первого редиректа); `304` не парсится, обновляет
+  `not_modified/current`, `availability_checked_at`/`last_success_at`, копирует текст и ссылки прошлого
+  снимка (`not_modified_check=true`), пишет событие `page_not_modified`, увеличивает
+  `pages_not_modified` и `pages_fetched`. В `Page` добавлены `availability_status`, `freshness_status`,
+  `availability_checked_at`, `last_success_at`, `last_error_code`; в `CrawlJob` — `pages_not_modified`,
+  `pages_changed`, `pages_removed`.
+- **Классификация сбоев без ложного удаления.** 404/410 → `not_found`/`gone` + `removed` (+`pages_removed`);
+  401/403/451/robots → `blocked/stale`; 429/5xx/timeout/сеть/парсинг → `temporary_error/stale`; отмена →
+  `not_checked/stale`. Покрыто тестами для 403, 429, 503, timeout и robots.txt.
+- **История и сравнение обходов.** `GET /api/nodes/{id}/history?workspace_id=`, `GET /api/snapshots/{id}`,
+  `GET /api/workspaces/{id}/compare?base_job_id=&head_job_id=`. Сравнение: added/changed/removed (только
+  подтверждённые 404/410)/unchanged/not_checked (`unavailable` при ошибке, `not_observed` при отсутствии
+  наблюдения), различия ссылок только для успешно проверенных в обоих обходах источников, `coverage.notes`
+  и `partial` для частичных обходов. Сравнение чужих/активных job отклоняется (404/409). В досье страницы —
+  блок «История снимков» с раскрытием текста, хеша/ETag и ссылок.
+- **Повтор обхода.** `POST /api/crawl/jobs/{id}/rerun` с необязательными переопределениями лимитов,
+  `url`/`urls` (≤ 50 и ≤ `max_pages`), проверками безопасности и demo/active (409); в UI — «Повторить» и
+  форма «Параметры» (лимиты и дополнительные URL).
+- **Расписания обхода.** Таблица `crawl_schedules` (одна на workspace, `next_run_at` naive UTC, timezone
+  проверяется `zoneinfo`), API `GET/PUT/DELETE /api/workspaces/{id}/schedule`, `POST .../schedule/run-now`;
+  фоновый цикл в lifespan API. `run_due_schedules` валидирует цель, пропускает workspace с активным/
+  приостановленным job, захватывает due-строку условным `UPDATE` первым оператором транзакции (SQLite и
+  PostgreSQL) и создаёт/диспатчит ровно один job; расписание переживает рестарт.
+- **Очередь проверки доказательств и аудит.** `GET /api/workspaces/{id}/review-queue` (по умолчанию
+  `unverified,hypothesis`; `status=all|comma-list`, тип, метод, уверенность, даты, `has_evidence`,
+  `stale_only`), `POST .../edges/review-batch` (атомарная валидация всех id в workspace до мутаций, 404 без
+  частичных изменений; `action=confirm|reject|comment`, статус, комментарий; comment-only сохраняет статус),
+  `GET /api/edges/{id}/review-history`; `EdgeReviewEvent` пишется при PATCH, batch и создании AI-гипотезы
+  (`created_ai_hypothesis`). Досье связи показывает `review_events` с fallback на `meta.verification_history`;
+  демо — только чтение (UI-кнопки отключены, API 409). Вкладка «Проверка»: фильтры, устаревшие наблюдения
+  (источник изменился/стал 404/410 после обнаружения связи) первыми, мультивыбор и пакетные действия.
+- **Интеллект карты (клиентские представления).** `MapViewBar`: режимы «Лист», «Домены» (агрегация
+  `PAGE`/`WEBSITE`/`DOMAIN`), «Сообщества» (детерминированный Louvain по модульности, изолированные узлы не
+  сливаются), «Листья» (сворачивание периферийных `PAGE`, структурные `SAME_DOMAIN` игнорируются при
+  определении листа), «Степень» (трёхцветная шкала); поисковая подсветка совпадений со счётчиком; наложение
+  статусов сравнения (added/changed/removed/not_checked, квадратные узлы-призраки и синтетические ссылки).
+  Доступный список в «Слоях» синхронен с `mapGraph`; `ClusterDossier` различает домен/сообщество/листья.
+- **Наблюдаемость.** `/api/health` и `/api/system`: компоненты `backend/database/redis/worker/scheduler`,
+  heartbeat воркера из `worker_heartbeats`, due-расписания; 503 только при недоступной БД; в Redis-режиме
+  `degraded` без Redis/свежего heartbeat. `/api/metrics` — in-process счётчики и средняя длительность обхода.
+  `logging_setup` — однострочный JSON, редактирование ключей-секретов, удаление `text/html/content/body/headers`.
+  Диалог «О системе» показывает состояние, heartbeat и метрики.
+- **Надёжная Redis-очередь.** `BLMOVE queue→processing`, `ack_job`, `requeue_inflight` (Lua + fallback без
+  Lua), переподключение; воркер пишет heartbeat и подтверждает обработку для терминальных/приостановленных/
+  отсутствующих job.
+- **Скрипты и CI.** `backend/scripts/load_check.py` (stdlib, чтение + создание/удаление временного
+  workspace), `frontend/scripts/a11y-audit.mjs` (axe-core 4.14.1 через Chrome DevTools Protocol: 1440/1024/
+  390, системный диалог, overflow, console). `.github/workflows/ci.yml`: backend Python 3.12/3.13 с
+  сервисами PostgreSQL 17 и Redis 8 (ruff, bandit, pip-audit, Alembic, pytest с реальными интеграционными
+  тестами), frontend Node 22, smoke (load + axe), docker compose build/up/health. В `docker-compose.yml`
+  проброшены настройки снимков/планировщика/heartbeat; `.env.example` дополнен.
+
+### Изменено
+
+- `SafeFetcher.fetch` принимает условные заголовки и возвращает 304 без тела; тестовый `FakeCrawlerFetcher`
+  расширен для 304/редиректов/условных запросов.
+- `serialize_job` отдаёт `rerun_of` (из `config`) и счётчики 0.2.0; `page_public`/`node_public` отдают
+  доступность/свежесть; системный `limits` содержит лимиты планировщика и снимков.
+- `CrawlCard`: счётчики 304/изменено/удалено, повтор и повтор с параметрами, форма расписания в
+  «Исследованиях». `AtlasContext`: `mapView`, `mapHighlight`, `comparison`, `mapGraph`, методы повтора,
+  расписаний, проверки, истории снимков; наложение сбрасывается при смене режима карты/scope.
+- `SystemDialog`: блок «Состояние и наблюдаемость», focus-trap по `Tab`, возврат фокуса по `Esc`.
+- Вкладки левой панели: «Исследования», «Слои», «Проверка», «Сравнение», «Журнал» (перенос на вторую строку
+  вместо обрезки). `GraphCanvas` использует `mapGraph`, поддерживает подсветку, призраков сравнения,
+  степень; `App` удерживает фокус в шторках на узких экранах и возвращает его после `Esc`.
+- Версия `0.2.0` (backend `Settings.app_version`, `frontend/package.json`/lock, `.env.example`); документация
+  обновлена во всех девяти файлах.
+
+### Исправлено
+
+- Доступное имя логотипа не совпадало с видимым текстом (axe `label-content-name-mismatch`) — `aria-label`
+  убран, имя формируется из видимого текста.
+- `<header>` внутри системного диалога создавал второй `banner`-landmark — заменён на `<div>`.
+- Изоляционный тест обновлён под новую семантику: неудачный обход меняет только availability/freshness,
+  не содержимое страницы.
+
+### Безопасность
+
+- Сохранены SSRF/DNS-пиннинг/robots/лимиты/изоляция workspace/демо read-only; все новые входы валидируются
+  (URL расписания/повтора через `validate_target`, лимиты, длительности, статусы, владение `edge_ids`).
+- Секреты не попадают в JSON-логи (redaction), `/api/system`, `/api/metrics`, метрики и UI.
+- Пакетная проверка не раскрывает существование чужих id (404 до мутаций), демо → 409; комментарии ограничены
+  Pydantic (`max_length=1000`).
+
+### Инфраструктура
+
+- Docker Compose: PostgreSQL 17, Redis 8, app, worker; добавлены env планировщика/heartbeat/снимков;
+  healthcheck/порядок запуска сохранены. Локальный Docker daemon в среде отсутствовал — проверен только
+  `docker compose config`; реальный запуск стека проверен в CI job `docker` (успешно).
+- Исправления по итогам первых прогонов CI: `alembic check` на PostgreSQL игнорирует служебный
+  `ix_nodes_fts`; `load_check.py` принимает `--out`; docker-job ждёт агрегатный `status=healthy`
+  (heartbeat воркера), а не вложенный статус; headless Chrome в axe-аудите запускается с software WebGL
+  (`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`); PG-интеграционный тест использует
+  отдельные фикстуры A/B/A2. GitHub Actions run `52789202243` — все 5 проверок success (backend 3.12/3.13
+  с PostgreSQL 17 + Redis 8, frontend, smoke load+axe, Docker Compose).
+
+### Тесты
+
+- Backend: **110 passed, 2 skipped** локально (skip — PostgreSQL/Redis интеграционные тесты без env).
+  Добавлены `tests/test_reliability_features.py` (9 тестов: снимки/304/404/410/403/429/5xx/timeout/robots,
+  сравнение и частичные обходы, повтор и его ограничения, расписания/гонка/рестарт, review queue/batch/аудит/
+  изоляция/демо, health/heartbeat/метрики, логи), `tests/test_migration_0003.py`, `tests/test_infra_integration.py`
+  (3 теста для реальных PostgreSQL/Redis; в CI), обновлены `test_units.py`, `test_crawler.py`, `test_ai.py`,
+  `test_api.py`, `test_workspace_isolation.py`. `ruff`, `bandit`, `pip-audit` — чисто.
+- Frontend: **43 passed** (было 20): новые тесты `graphViews`, сравнение/наложение/степень в `graphModel`,
+  10 новых интеграционных сценариев в `App.test.tsx` (режимы карты и кластер, история снимков, расписание,
+  повтор, очередь/батч/аудит, демо read-only, сравнение/наложение, health/metrics и focus-trap диалога,
+  focus-trap шторки, axe без `color-contrast`). `tsc`, `vite build`, `npm audit` — чисто.
+- Скрипты: браузерный axe-аудит — PASS (1440/1024/390 + диалог, 0 нарушений/overflow/console); load check —
+  80 запросов, 0 ошибок, RPS 87.2, p95 79.2 ms, p99 101.2 ms (SQLite локально).
+
+### Известные ограничения
+
+- **Локально NOT RUN:** PostgreSQL 17/Redis 8/Docker Compose в рантайме (Docker daemon недоступен, WSL2 нет),
+  реальные интеграционные PG/Redis тесты (skip на локальной машине), живые AI/веб-поиск провайдеры. При этом
+  GitHub Actions workflow успешно проверен (run `52789202243`: backend 3.12/3.13 + PostgreSQL 17 + Redis 8,
+  frontend, smoke load+axe, docker compose — все success).
+- Снимки хранятся бессрочно (`SNAPSHOT_RETENTION_MAX_PER_PAGE=0` — задел политики), автоочистки нет; откат
+  `Page` к старому снимку не предусмотрен.
+- Расписание — одно на исследование, без cron-выражений; планировщик работает в API-процессе (пропущенные
+  при простое тики не наверстываются серией запусков).
+- Нагрузочная проверка покрывает HTTP API/чтение/запись workspace, а не параллельный краулинг внешних сайтов;
+  агрегация/Louvain считаются на клиенте для лимита листа (≤ 600 узлов).
+- Аутентификации/ролей нет (локальный инструмент); см. SECURITY.md.
+
 ## [0.1.1] — 2026-12-30
 
 **Data Integrity & Workspace Isolation.** Исправлена фундаментальная проблема смешения данных между

@@ -13,26 +13,37 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, api } from '../api/client';
 import type {
   Collection,
+  CompareResponse,
   CrawlCreate,
   CrawlJob,
+  CrawlRerunInput,
+  CrawlSchedule,
+  CrawlScheduleInput,
   EdgeDetail,
   EdgeStyle,
   GraphResponse,
   ManualEdgeCreate,
   ManualNodeCreate,
+  MapViewMode,
   Mode,
   NodeDetail,
+  NodeHistoryResponse,
   Note,
+  PageSnapshot,
+  ReviewBatchResponse,
+  ReviewQueueQuery,
+  ReviewQueueResponse,
   SystemInfo,
   Theme,
   Workspace,
 } from '../api/types';
+import { computeMapGraph } from '../lib/graphViews';
 import { edgeKey } from '../lib/keys';
 import { STYLE_TO_EDGE_TYPES } from '../lib/labels';
 import type { GraphViewApi } from '../lib/viewApi';
 import type { GraphEdge, NodeType } from '../api/types';
 
-export type LeftTab = 'research' | 'layers' | 'journal';
+export type LeftTab = 'research' | 'layers' | 'review' | 'compare' | 'journal';
 
 export const DEFAULT_FILTERS: GraphFilters = {
   nodeTypes: [],
@@ -53,7 +64,7 @@ export function hasActiveFilters(filters: GraphFilters, groupByDomain: boolean):
 
 export type Selection =
   | { kind: 'node'; id: string }
-  | { kind: 'edge'; id: string; edgeKey: string }
+  | { kind: 'edge'; id: string; edgeKey: string; workspaceId: string | null }
   | { kind: 'cluster'; id: string };
 
 export interface GraphFilters {
@@ -88,9 +99,19 @@ interface AtlasContextValue {
   workspaceId: string | null;
   workspace: Workspace | null;
   graph: GraphResponse | null;
+  mapGraph: GraphResponse | null;
   graphLoading: boolean;
   graphError: string | null;
   refreshGraph: () => void;
+  mapView: MapViewMode;
+  setMapView: (view: MapViewMode) => void;
+  mapHighlight: string;
+  setMapHighlight: (query: string) => void;
+  comparison: CompareResponse | null;
+  comparisonLoading: boolean;
+  comparisonError: string | null;
+  runComparison: (baseJobId: string, headJobId: string) => Promise<void>;
+  clearComparison: () => void;
   filters: GraphFilters;
   toggleNodeType: (type: NodeType) => void;
   toggleEdgeStyle: (style: EdgeStyle) => void;
@@ -108,7 +129,11 @@ interface AtlasContextValue {
   detailLoading: boolean;
   detailError: string | null;
   selectNode: (id: string) => void;
-  selectEdge: (edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'>) => void;
+  selectEdge: (
+    edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'> & {
+      workspace_id?: string | null;
+    },
+  ) => void;
   selectCluster: (id: string) => void;
   clearSelection: () => void;
   goBack: () => void;
@@ -140,9 +165,23 @@ interface AtlasContextValue {
   prefillCrawl: (url: string) => void;
   consumeCrawlPrefill: () => void;
   startCrawl: (input: CrawlCreate) => Promise<void>;
+  rerunCrawl: (jobId: string, input?: CrawlRerunInput) => Promise<void>;
   pauseCrawl: () => Promise<void>;
   resumeCrawl: () => Promise<void>;
   cancelCrawl: () => Promise<void>;
+  fetchSchedule: () => Promise<CrawlSchedule | null>;
+  saveSchedule: (input: CrawlScheduleInput) => Promise<CrawlSchedule>;
+  deleteSchedule: () => Promise<void>;
+  runScheduleNow: () => Promise<CrawlJob>;
+  fetchReviewQueue: (query?: ReviewQueueQuery) => Promise<ReviewQueueResponse>;
+  submitReviewBatch: (body: {
+    edge_ids: string[];
+    status?: 'confirmed' | 'unverified' | 'hypothesis' | 'rejected';
+    action?: 'confirm' | 'reject' | 'comment';
+    comment?: string;
+  }) => Promise<ReviewBatchResponse>;
+  fetchNodeHistory: (nodeId: string, limit?: number) => Promise<NodeHistoryResponse>;
+  fetchSnapshot: (snapshotId: string) => Promise<PageSnapshot>;
   // workspace data
   notes: Note[];
   collections: Collection[];
@@ -210,6 +249,14 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   const [filters, setFilters] = useState<GraphFilters>(DEFAULT_FILTERS);
   const [groupByDomain, setGroupByDomain] = useState(false);
+  const [mapView, setMapViewState] = useState<MapViewMode>('normal');
+  const [mapHighlight, setMapHighlight] = useState('');
+  const [comparisonState, setComparisonState] = useState<{
+    workspaceId: string;
+    data: CompareResponse | null;
+    loading: boolean;
+    error: string | null;
+  }>({ workspaceId: '', data: null, loading: false, error: null });
   const viewRef = useRef<GraphViewApi | null>(null);
 
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -225,12 +272,24 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const detailSeq = useRef(0);
   const [focusMode, setFocusMode] = useState(true);
   const detailKey = `${scopeKey}|${
-    selection ? `${selection.kind}:${selection.id}` : 'none'
+    selection
+      ? selection.kind === 'edge'
+        ? `edge:${selection.id}:${selection.workspaceId ?? ''}`
+        : `${selection.kind}:${selection.id}`
+      : 'none'
   }`;
   const graphStateMatches = graphState.scopeKey === scopeKey;
   const graph = graphStateMatches ? graphState.data : null;
   const graphLoading = graphStateMatches ? graphState.loading : true;
   const graphError = graphStateMatches ? graphState.error : null;
+  const comparisonMatches = Boolean(workspaceId) && comparisonState.workspaceId === workspaceId;
+  const comparison = comparisonMatches ? comparisonState.data : null;
+  const comparisonLoading = comparisonMatches ? comparisonState.loading : false;
+  const comparisonError = comparisonMatches ? comparisonState.error : null;
+  const mapGraph = useMemo(
+    () => (graph ? computeMapGraph(graph, mapView, comparison) : null),
+    [graph, mapView, comparison],
+  );
   const detailStateMatches = detailState.key === detailKey;
   const nodeDetail = detailStateMatches ? detailState.nodeDetail : null;
   const edgeDetail = detailStateMatches ? detailState.edgeDetail : null;
@@ -324,6 +383,43 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   const refreshGraph = useCallback(() => setGraphVersion((value) => value + 1), []);
 
+  const clearComparison = useCallback(() => {
+    setComparisonState({ workspaceId: workspaceId ?? '', data: null, loading: false, error: null });
+  }, [workspaceId]);
+
+  const setMapView = useCallback(
+    (view: MapViewMode) => {
+      setMapViewState(view);
+      // Switching graph view returns to the normal sheet; comparison is an
+      // overlay of the normal sheet and is cleared explicitly or by a view change.
+      setComparisonState((current) =>
+        current.data || current.loading || current.error
+          ? { ...current, data: null, loading: false, error: null }
+          : current,
+      );
+    },
+    [],
+  );
+
+  const runComparison = useCallback(
+    async (baseJobId: string, headJobId: string) => {
+      if (!workspaceId) return;
+      const targetWorkspace = workspaceId;
+      setComparisonState({ workspaceId: targetWorkspace, data: null, loading: true, error: null });
+      try {
+        const data = await api.compareCrawls(targetWorkspace, baseJobId, headJobId);
+        setComparisonState({ workspaceId: targetWorkspace, data, loading: false, error: null });
+        setMapViewState('normal');
+        setMapHighlight('');
+      } catch (error) {
+        const message = errorMessage(error, 'Не удалось сравнить обходы');
+        setComparisonState({ workspaceId: targetWorkspace, data: null, loading: false, error: message });
+        notify(message, 'error');
+      }
+    },
+    [notify, workspaceId],
+  );
+
   // ------------------------------------------------------------- graph loading
   useEffect(() => {
     const seq = ++graphSeq.current;
@@ -376,6 +472,9 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     setCollections([]);
     setFilters(DEFAULT_FILTERS);
     setGroupByDomain(false);
+    setMapViewState('normal');
+    setMapHighlight('');
+    setComparisonState({ workspaceId: '', data: null, loading: false, error: null });
     const { isTablet } = readViewport();
     if (isTablet) {
       setLeftOpen(false);
@@ -499,6 +598,111 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     [notify, workspaceId],
   );
 
+  const rerunCrawl = useCallback(
+    async (jobId: string, input?: CrawlRerunInput) => {
+      setCrawlStarting(true);
+      try {
+        const created = await api.rerunJob(jobId, input);
+        finishedJobsHandled.current.delete(created.id);
+        let full = created;
+        try {
+          full = await api.job(created.id);
+        } catch {
+          // Keep creation payload if follow-up request fails.
+        }
+        setActiveJob(full);
+        setJobs((list) => [full, ...list.filter((item) => item.id !== full.id)]);
+        notify(
+          created.queue === 'redis'
+            ? 'Повторный обход поставлен в очередь Redis.'
+            : 'Повторный обход запущен. Карта обновится по завершении.',
+          'info',
+        );
+      } catch (error) {
+        notify(errorMessage(error, 'Не удалось повторить обход'), 'error');
+        throw error;
+      } finally {
+        setCrawlStarting(false);
+      }
+    },
+    [notify],
+  );
+
+  const fetchSchedule = useCallback(async () => {
+    if (!workspaceId) return null;
+    return api.schedule(workspaceId);
+  }, [workspaceId]);
+
+  const saveSchedule = useCallback(
+    async (input: CrawlScheduleInput) => {
+      if (!workspaceId) throw new Error('Не выбрано исследование');
+      return api.saveSchedule(workspaceId, input);
+    },
+    [workspaceId],
+  );
+
+  const deleteSchedule = useCallback(async () => {
+    if (!workspaceId) return;
+    await api.deleteSchedule(workspaceId);
+  }, [workspaceId]);
+
+  const runScheduleNow = useCallback(async () => {
+    if (!workspaceId) throw new Error('Не выбрано исследование');
+    const created = await api.runScheduleNow(workspaceId);
+    finishedJobsHandled.current.delete(created.id);
+    let full = created;
+    try {
+      full = await api.job(created.id);
+    } catch {
+      // Keep creation payload if follow-up request fails.
+    }
+    setActiveJob(full);
+    setJobs((list) => [full, ...list.filter((item) => item.id !== full.id)]);
+    notify('Ручной запуск по расписанию создан.', 'info');
+    return full;
+  }, [notify, workspaceId]);
+
+  const fetchReviewQueue = useCallback(
+    async (query: ReviewQueueQuery = {}) => {
+      if (!workspaceId) throw new Error('Не выбрано исследование');
+      return api.reviewQueue(workspaceId, query);
+    },
+    [workspaceId],
+  );
+
+  const submitReviewBatch = useCallback(
+    async (body: {
+      edge_ids: string[];
+      status?: 'confirmed' | 'unverified' | 'hypothesis' | 'rejected';
+      action?: 'confirm' | 'reject' | 'comment';
+      comment?: string;
+    }) => {
+      if (!workspaceId) throw new Error('Не выбрано исследование');
+      const result = await api.reviewBatch(workspaceId, body);
+      setGraphVersion((value) => value + 1);
+      setDetailVersion((value) => value + 1);
+      void refreshWorkspaces();
+      return result;
+    },
+    [refreshWorkspaces, workspaceId],
+  );
+
+  const fetchNodeHistory = useCallback(
+    async (nodeId: string, limit = 50) => {
+      if (!workspaceId) throw new Error('История доступна в локальном исследовании');
+      return api.nodeHistory(nodeId, workspaceId, limit);
+    },
+    [workspaceId],
+  );
+
+  const fetchSnapshot = useCallback(
+    async (snapshotId: string) => {
+      if (!workspaceId) throw new Error('Снимок доступен в локальном исследовании');
+      return api.snapshot(snapshotId, workspaceId);
+    },
+    [workspaceId],
+  );
+
   const prefillCrawl = useCallback(
     (url: string) => {
       setCrawlPrefill({ url, nonce: Date.now() });
@@ -579,11 +783,24 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     [applySelection],
   );
   const selectEdge = useCallback(
-    (edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'>) => {
-      applySelection({ kind: 'edge', id: edge.id, edgeKey: edgeKey(edge) });
+    (
+      edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'> & {
+        workspace_id?: string | null;
+      },
+    ) => {
+      // Local mode is bound to the route workspace; global mode uses the
+      // selected edge's own workspace id (never an arbitrary fallback).
+      const edgeWorkspaceId =
+        mode === 'local' && workspaceId ? workspaceId : (edge.workspace_id ?? null);
+      applySelection({
+        kind: 'edge',
+        id: edge.id,
+        edgeKey: edgeKey(edge),
+        workspaceId: edgeWorkspaceId,
+      });
       if (focusModeRef.current) viewRef.current?.focusPair(edge.from_node_id, edge.to_node_id);
     },
-    [applySelection],
+    [applySelection, mode, workspaceId],
   );
   const selectCluster = useCallback(
     (id: string) => {
@@ -624,6 +841,10 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
       loading: true,
       error: null,
     });
+    const edgeWorkspaceId =
+      selection.kind === 'edge'
+        ? (selection.workspaceId ?? (mode === 'local' ? workspaceId : null))
+        : null;
     const request =
       selection.kind === 'node'
         ? api.nodeDetail(selection.id, mode === 'local' ? workspaceId : null).then((detail) => {
@@ -636,16 +857,18 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
               error: null,
             });
           })
-        : api.edgeDetail(selection.id).then((detail) => {
-            if (seq !== detailSeq.current) return;
-            setDetailState({
-              key: detailKey,
-              nodeDetail: null,
-              edgeDetail: detail,
-              loading: false,
-              error: null,
-            });
-          });
+        : edgeWorkspaceId
+          ? api.edgeDetail(selection.id, edgeWorkspaceId).then((detail) => {
+              if (seq !== detailSeq.current) return;
+              setDetailState({
+                key: detailKey,
+                nodeDetail: null,
+                edgeDetail: detail,
+                loading: false,
+                error: null,
+              });
+            })
+          : Promise.reject(new ApiError(422, 'Для связи нужен workspace_id'));
     request.catch((error) => {
       if (seq !== detailSeq.current) return;
       setDetailState({
@@ -885,8 +1108,20 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   const verifyEdge = useCallback(
     async (edgeId: string, status: string, note?: string | null) => {
+      const targetWorkspaceId =
+        selection?.kind === 'edge' && selection.id === edgeId
+          ? selection.workspaceId
+          : mode === 'local'
+            ? workspaceId
+            : null;
       try {
-        await api.updateEdge(edgeId, { verification_status: status, note: note || undefined });
+        if (!targetWorkspaceId) {
+          throw new ApiError(422, 'Для связи нужен workspace_id');
+        }
+        await api.updateEdge(edgeId, targetWorkspaceId, {
+          verification_status: status,
+          note: note || undefined,
+        });
         setGraphVersion((value) => value + 1);
         reloadDetail();
         void refreshWorkspaces();
@@ -896,7 +1131,7 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
         throw error;
       }
     },
-    [notify, refreshWorkspaces, reloadDetail],
+    [mode, notify, refreshWorkspaces, reloadDetail, selection, workspaceId],
   );
 
   // ------------------------------------------------------------------ filters
@@ -979,9 +1214,19 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     workspaceId,
     workspace,
     graph,
+    mapGraph,
     graphLoading,
     graphError,
     refreshGraph,
+    mapView,
+    setMapView,
+    mapHighlight,
+    setMapHighlight,
+    comparison,
+    comparisonLoading,
+    comparisonError,
+    runComparison,
+    clearComparison,
     filters,
     toggleNodeType,
     toggleEdgeStyle,
@@ -1027,9 +1272,18 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     prefillCrawl,
     consumeCrawlPrefill,
     startCrawl,
+    rerunCrawl,
     pauseCrawl,
     resumeCrawl,
     cancelCrawl,
+    fetchSchedule,
+    saveSchedule,
+    deleteSchedule,
+    runScheduleNow,
+    fetchReviewQueue,
+    submitReviewBatch,
+    fetchNodeHistory,
+    fetchSnapshot,
     notes,
     collections,
     addNote,

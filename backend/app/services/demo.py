@@ -745,6 +745,10 @@ async def seed_demo(session: AsyncSession, *, reset: bool = False) -> tuple[Work
             page.outlinks_count = 0
             page.fetched_at = now
             page.meta = {"demo": True, "disclaimer": DEMO_DISCLAIMER}
+            page.availability_status = "available"
+            page.freshness_status = "current"
+            page.availability_checked_at = now
+            page.last_success_at = now
             await session.flush()
 
     for spec in _EDGES:

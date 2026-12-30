@@ -130,6 +130,12 @@ def _authority_host(host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
+def _sanitize_header(value: str) -> str:
+    """HTTP header values come from stored remote responses; keep them single-line."""
+    cleaned = value.replace("\r", " ").replace("\n", " ").strip()
+    return cleaned[:512]
+
+
 class SafeFetcher:
     def __init__(
         self,
@@ -227,6 +233,8 @@ class SafeFetcher:
         max_bytes: int | None = None,
         max_redirects: int | None = None,
         accept: str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        if_none_match: str | None = None,
+        if_modified_since: str | None = None,
     ) -> FetchResult:
         try:
             current = normalize_url(url)
@@ -253,6 +261,13 @@ class SafeFetcher:
                 "Accept-Language": "ru,en;q=0.8",
                 "Connection": "close",
             }
+            # Validators belong to the original URL only: do not forward them
+            # across a redirect to a different resource/host.
+            if redirects == 0:
+                if if_none_match:
+                    headers["If-None-Match"] = _sanitize_header(if_none_match)
+                if if_modified_since:
+                    headers["If-Modified-Since"] = _sanitize_header(if_modified_since)
             client.cookies.clear()
             request = client.build_request("GET", pinned, headers=headers, extensions={"sni_hostname": host})
             response: httpx.Response | None = None

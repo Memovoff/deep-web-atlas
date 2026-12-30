@@ -17,7 +17,9 @@ from app.models import Base
 
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Never disable application loggers when migrations run in-process (tests,
+    # CLI maintenance); the app configures its own sanitized logging handler.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -32,6 +34,21 @@ def _database_url() -> str:
     return settings.database_url
 
 
+def _include_object(
+    obj: object,
+    name: str | None,
+    type_: str,
+    reflected: bool,
+    compare_to: object | None,
+) -> bool:
+    # ix_nodes_fts is a PostgreSQL-only functional GIN index created in
+    # do_run_migrations/db.init_database outside SQLAlchemy metadata. Without
+    # this filter autogenerate reports it as a removed index on PostgreSQL.
+    if type_ == "index" and reflected and name == "ix_nodes_fts":
+        return False
+    return True
+
+
 def run_migrations_offline() -> None:
     context.configure(
         url=_database_url(),
@@ -39,6 +56,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_object=_include_object,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -50,6 +68,7 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         compare_type=True,
         render_as_batch=connection.dialect.name == "sqlite",
+        include_object=_include_object,
     )
     with context.begin_transaction():
         context.run_migrations()

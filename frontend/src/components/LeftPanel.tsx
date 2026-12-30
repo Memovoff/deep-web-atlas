@@ -1,12 +1,16 @@
-import { Compass, Layers, PanelLeftClose, StickyNote } from 'lucide-react';
+import { Compass, GitCompareArrows, Layers, ListChecks, PanelLeftClose, StickyNote } from 'lucide-react';
 import { useAtlas, type LeftTab } from '../state/AtlasContext';
 import { ResearchTab } from './left/ResearchTab';
 import { LayersTab } from './left/LayersTab';
+import { ReviewTab } from './left/ReviewTab';
+import { CompareTab } from './left/CompareTab';
 import { JournalTab } from './left/JournalTab';
 
 const TABS: { id: LeftTab; label: string; icon: typeof Compass }[] = [
   { id: 'research', label: 'Исследования', icon: Compass },
   { id: 'layers', label: 'Слои', icon: Layers },
+  { id: 'review', label: 'Проверка', icon: ListChecks },
+  { id: 'compare', label: 'Сравнение', icon: GitCompareArrows },
   { id: 'journal', label: 'Журнал', icon: StickyNote },
 ];
 
@@ -74,6 +78,8 @@ export function LeftPanel() {
       >
         {leftTab === 'research' && <ResearchTab />}
         {leftTab === 'layers' && <LayersTab />}
+        {leftTab === 'review' && <ReviewTab />}
+        {leftTab === 'compare' && <CompareTab />}
         {leftTab === 'journal' && <JournalTab />}
       </div>
     </aside>

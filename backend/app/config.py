@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DEEP WEB ATLAS"
-    app_version: str = "0.1.1"
+    app_version: str = "0.2.2"
     app_env: str = "development"
     log_level: str = "INFO"
 
@@ -54,6 +54,18 @@ class Settings(BaseSettings):
 
     graph_max_nodes: int = 600
     graph_max_edges: int = 1200
+
+    # 0.2 reliability: snapshots, schedules and worker observability.
+    snapshot_text_max_chars: int = 4000
+    snapshot_retention_max_per_page: int = 0  # 0 = keep all history; future policy hook
+    scheduler_enabled: bool = True
+    scheduler_poll_s: float = 15.0
+    scheduler_min_interval_minutes: int = 15
+    scheduler_max_interval_minutes: int = 43200
+    worker_heartbeat_timeout_s: float = 30.0
+    worker_heartbeat_interval_s: float = 5.0
+    worker_lease_ttl_s: float = 30.0
+    queue_reconcile_interval_s: float = 5.0
 
     # Redis: crawl queue for the standalone worker and short-lived cache.
     # CRAWLER_MODE=redis is used in Docker Compose (API enqueues, worker consumes).

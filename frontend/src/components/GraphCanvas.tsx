@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type Graph from 'graphology';
 import Sigma from 'sigma';
 import { Crosshair, Maximize2, Minus, Plus, TriangleAlert } from 'lucide-react';
 import { useAtlas } from '../state/AtlasContext';
 import { buildAtlasGraph, sigmaStyleConfig, type XY } from '../lib/graphModel';
+import { matchHighlightNodes } from '../lib/graphViews';
 import type { GraphEdge } from '../api/types';
 
 type CameraSnapshot = ReturnType<ReturnType<Sigma['getCamera']>['getState']>;
@@ -44,13 +45,15 @@ function prefersReducedMotion(): boolean {
 export function GraphCanvas() {
   const atlas = useAtlas();
   const {
-    graph: data,
+    mapGraph: data,
     theme,
     mode,
     workspaceId,
     selection,
     focusMode,
     setFocusMode,
+    mapView,
+    mapHighlight,
     viewRef,
     selectNode,
     selectEdge,
@@ -69,6 +72,15 @@ export function GraphCanvas() {
   const pendingFocusRef = useRef<PendingFocus | null>(null);
   const focusModeRef = useRef(focusMode);
   focusModeRef.current = focusMode;
+
+  const highlightMatches = useMemo(
+    () => matchHighlightNodes(data, mapHighlight),
+    [data, mapHighlight],
+  );
+  const highlightQueryRef = useRef('');
+  highlightQueryRef.current = mapHighlight.trim().toLowerCase();
+  const highlightMatchesRef = useRef<Set<string>>(new Set());
+  highlightMatchesRef.current = highlightMatches;
 
   // Latest callbacks for Sigma listeners, which are registered once per build.
   const handlersRef = useRef({ selectNode, selectEdge, selectCluster, clearSelection });
@@ -217,7 +229,12 @@ export function GraphCanvas() {
       positions = new Map<string, XY>();
       layoutsRef.current.set(scopeKey, positions);
     }
-    const built = buildAtlasGraph({ data, theme, positions });
+    const built = buildAtlasGraph({
+      data,
+      theme,
+      positions,
+      degreeHeatmap: mapView === 'degree',
+    });
     graphRef.current = built.graph;
     edgeByKeyRef.current = built.edgeByKey;
 
@@ -252,11 +269,35 @@ export function GraphCanvas() {
           maxCameraRatio: MAX_RATIO,
         },
         nodeReducer: (key, nodeData) => {
+          const out: Record<string, unknown> = {};
+          const attrs = nodeData as unknown as Record<string, unknown>;
+          const compareStatus = attrs.compareStatus as string | null | undefined;
+          if (attrs.isGhost && (compareStatus === 'added' || compareStatus === 'removed')) {
+            out.labelVisibility = 'visible';
+            out.zIndex = 2;
+            out.opacity = 0.9;
+          }
+          const highlightActive =
+            highlightQueryRef.current.length > 0 && highlightMatchesRef.current.size > 0;
+          const isHighlighted = highlightMatchesRef.current.has(key);
+          if (highlightActive) {
+            if (isHighlighted) {
+              out.zIndex = 4;
+              out.labelVisibility = 'visible';
+              out.opacity = 1;
+              out.size = nodeData.size * 1.14;
+            } else {
+              out.opacity = 0.12;
+              out.labelVisibility = 'hidden';
+              out.zIndex = 0;
+            }
+          }
           const focus = selectionFocusRef.current;
-          if (!focus) return {};
+          if (!focus) return out;
           if (focus.primary.has(key)) {
             return {
-              zIndex: 4,
+              ...out,
+              zIndex: 5,
               labelVisibility: 'visible' as const,
               opacity: 1,
               size: nodeData.size * 1.18,
@@ -264,24 +305,49 @@ export function GraphCanvas() {
           }
           if (focus.nodes.has(key)) {
             return focus.dim
-              ? { zIndex: 2, opacity: 1, labelVisibility: 'visible' as const }
-              : { zIndex: 1 };
+              ? { ...out, zIndex: 2, opacity: 1, labelVisibility: 'visible' as const }
+              : { ...out, zIndex: 1 };
           }
           if (focus.dim) {
-            return { opacity: 0.14, labelVisibility: 'hidden' as const, zIndex: 0 };
+            return { ...out, opacity: 0.14, labelVisibility: 'hidden' as const, zIndex: 0 };
           }
-          return {};
+          return out;
         },
         edgeReducer: (key, edgeData) => {
+          const out: Record<string, unknown> = {};
+          const attrs = edgeData as unknown as Record<string, unknown>;
+          const compareStatus = attrs.compareStatus as string | null | undefined;
+          if (attrs.isGhost) out.opacity = 0.78;
+          if (compareStatus === 'added' || compareStatus === 'removed') {
+            out.opacity = 0.92;
+            out.zIndex = 2;
+          }
+          const highlightActive =
+            highlightQueryRef.current.length > 0 && highlightMatchesRef.current.size > 0;
+          if (highlightActive) {
+            const source = graphRef.current?.source(key);
+            const target = graphRef.current?.target(key);
+            const touches = Boolean(
+              (source && highlightMatchesRef.current.has(source)) ||
+                (target && highlightMatchesRef.current.has(target)),
+            );
+            if (touches) {
+              out.opacity = 1;
+              out.zIndex = 4;
+            } else {
+              out.opacity = Math.min(Number(out.opacity ?? 1), 0.08);
+              out.zIndex = 0;
+            }
+          }
           const focus = selectionFocusRef.current;
-          if (!focus) return {};
+          if (!focus) return out;
           if (focus.edges.has(key)) {
-            return { opacity: 1, size: edgeData.size * 1.3, zIndex: 4 };
+            return { ...out, opacity: 1, size: edgeData.size * 1.3, zIndex: 5 };
           }
           if (focus.dim) {
-            return { opacity: 0.07, zIndex: 0 };
+            return { ...out, opacity: 0.07, zIndex: 0 };
           }
-          return {};
+          return out;
         },
       });
     } catch (error) {
@@ -333,7 +399,12 @@ export function GraphCanvas() {
     camera.on('updated', publishZoom);
 
     sigma.on('clickNode', ({ node }) => {
-      const attrs = built.graph.getNodeAttributes(node) as { nodeType?: string };
+      const attrs = built.graph.getNodeAttributes(node) as {
+        nodeType?: string;
+        isGhost?: boolean;
+      };
+      // Comparison placeholders (URLs without a stored node) have no dossier.
+      if (attrs.isGhost && node.startsWith('compare:')) return;
       if (attrs.nodeType === 'CLUSTER' || node.startsWith('cluster:')) {
         handlersRef.current.selectCluster(node);
       } else {
@@ -342,7 +413,10 @@ export function GraphCanvas() {
     });
     sigma.on('clickEdge', ({ edge }) => {
       const edgeRecord = built.edgeByKey.get(edge);
-      if (edgeRecord) handlersRef.current.selectEdge(edgeRecord);
+      if (!edgeRecord) return;
+      // Synthetic comparison links are visual deltas, not stored edges.
+      if (edgeRecord.id.startsWith('compare-link')) return;
+      handlersRef.current.selectEdge(edgeRecord);
     });
     sigma.on('clickStage', () => {
       pendingFocusRef.current = null;
@@ -395,14 +469,14 @@ export function GraphCanvas() {
       sigma.kill();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- callbacks are read through refs
-  }, [data, theme, scopeKey, centerOnFramed]);
+  }, [data, theme, scopeKey, centerOnFramed, mapView]);
 
-  // Re-evaluate the selection highlight after the sheet or selection changed.
+  // Re-evaluate the selection and search highlight after the sheet changed.
   useEffect(() => {
     selectionFocusRef.current = computeFocus();
     const sigma = sigmaRef.current;
     if (sigma) sigma.refresh();
-  }, [computeFocus, data, theme]);
+  }, [computeFocus, data, theme, mapHighlight]);
 
   // While the sheet is rebuilt for a new scope, keep the focus cache in sync.
   useEffect(() => {

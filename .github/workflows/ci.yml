@@ -1,0 +1,302 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend · Python ${{ matrix.python-version }} · PostgreSQL 17 + Redis 8
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13']
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: atlas
+          POSTGRES_PASSWORD: atlas
+          POSTGRES_DB: atlas_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U atlas -d atlas_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+      TEST_DATABASE_URL: postgresql+asyncpg://atlas:atlas@127.0.0.1:5432/atlas_test
+      TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      ALEMBIC_DATABASE_URL: postgresql+asyncpg://atlas:atlas@127.0.0.1:5432/atlas_test
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+
+      - name: Lint (ruff)
+        run: |
+          python -m ruff check app tests scripts
+          python -m ruff format --check app tests scripts alembic/versions/0003_reliability_history_review.py alembic/versions/0004_reliability_hardening.py
+
+      - name: Security static analysis (bandit)
+        run: python -m bandit -q -r app
+
+      - name: Dependency audit (pip-audit)
+        run: python -m pip_audit --progress-spinner off
+
+      - name: Migrations on PostgreSQL (upgrade → check → downgrade 0003/0002 → upgrade)
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m alembic downgrade 0003
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m alembic downgrade 0002
+          python -m alembic upgrade head
+          python -m alembic check
+
+      - name: Tests (SQLite suite + real PostgreSQL/Redis integration)
+        run: python -m pytest -q
+
+  frontend:
+    name: Frontend · Node 22
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit, integration and axe tests
+        run: npm run test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Dependency audit (npm audit)
+        run: npm audit --audit-level=high
+
+  smoke:
+    name: Smoke · load check + browser accessibility (axe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+
+      - name: Prepare SQLite database and start server
+        working-directory: backend
+        env:
+          ALEMBIC_DATABASE_URL: sqlite+aiosqlite:///./data/ci-smoke.db
+        run: |
+          mkdir -p data
+          python -m alembic upgrade head
+          DATABASE_URL=sqlite+aiosqlite:///./data/ci-smoke.db \
+          AUTO_CREATE_TABLES=false \
+          DEMO_AUTO_SEED=true \
+          CRAWLER_MODE=inline \
+          REDIS_ENABLED=false \
+          SCHEDULER_ENABLED=false \
+          nohup python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > ../server.log 2>&1 &
+          echo $! > ../server.pid
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/api/health > /dev/null; then
+              echo "Server is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Server failed to start"; cat ../server.log; exit 1
+
+      - name: Reproducible HTTP load check
+        run: |
+          python backend/scripts/load_check.py \
+            --base-url http://127.0.0.1:8000 \
+            --workspace-id demo-atlas-workspace \
+            --requests 80 \
+            --concurrency 4 \
+            --out load-report.json
+
+      - name: Browser accessibility audit (axe-core via Chrome CDP)
+        working-directory: frontend
+        run: |
+          command -v google-chrome || command -v google-chrome-stable || command -v chromium || true
+          node scripts/a11y-audit.mjs --url http://127.0.0.1:8000/ --out ../a11y-report.json
+
+      - name: Upload smoke reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-reports
+          path: |
+            load-report.json
+            a11y-report.json
+            server.log
+          if-no-files-found: ignore
+
+      - name: Stop server
+        if: always()
+        run: |
+          if [ -f server.pid ]; then kill "$(cat server.pid)" 2>/dev/null || true; fi
+
+  docker:
+    name: Docker Compose · PostgreSQL 17 + Redis 8 + app + worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate compose configuration and loopback-only API publishing
+        run: |
+          docker compose config -q
+          docker compose config --format json > compose-config.json
+          API_PORT=18080 docker compose config --format json > compose-config-custom.json
+          python - <<'PY'
+          import json
+
+          for path, expected in (('compose-config.json', '8000'), ('compose-config-custom.json', '18080')):
+              data = json.load(open(path, encoding='utf-8'))
+              ports = data['services']['app'].get('ports', [])
+              assert len(ports) == 1, (path, ports)
+              port = ports[0]
+              assert port.get('host_ip') == '127.0.0.1', (path, port)
+              assert str(port.get('published')) == expected, (path, port)
+              assert int(port.get('target')) == 8000, (path, port)
+              for service in ('postgres', 'redis', 'worker'):
+                  assert not data['services'][service].get('ports'), (path, service)
+          print('Compose config publishes API only on 127.0.0.1 (default and custom API_PORT)')
+          PY
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start stack and verify health/worker heartbeat
+        run: |
+          docker compose up -d --wait
+          for i in $(seq 1 30); do
+            body="$(curl -fsS http://127.0.0.1:8000/api/health || true)"
+            echo "$body"
+            # Check the top-level aggregate status (nested components can be
+            # healthy while the worker heartbeat is still absent).
+            if printf '%s' "$body" | python -c "import json, sys; raise SystemExit(0 if json.load(sys.stdin).get('status') == 'healthy' else 1)" 2>/dev/null; then
+              echo "Stack is healthy"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Stack did not become healthy in time"
+          docker compose ps
+          docker compose logs --tail=120
+          exit 1
+
+      - name: Worker and Redis smoke checks
+        run: |
+          curl -fsS http://127.0.0.1:8000/api/system > system.json
+          python - <<'PY'
+          import json
+          data = json.load(open('system.json', encoding='utf-8'))
+          assert data['database'] == 'postgresql', data['database']
+          assert data['health']['status'] == 'healthy', data['health']
+          for component in ('database', 'redis', 'worker'):
+              status = data['health']['components'][component]['status']
+              assert status == 'healthy', f'{component}: {status}'
+          print('PostgreSQL/Redis/worker health OK')
+          PY
+          docker compose exec -T redis redis-cli ping
+
+      - name: Redis eviction policy, AOF persistence and restart recovery
+        run: |
+          policy="$(docker compose exec -T redis redis-cli CONFIG GET maxmemory-policy | tail -n 1 | tr -d '\r')"
+          test "$policy" = "volatile-lru"
+          appendonly="$(docker compose exec -T redis redis-cli CONFIG GET appendonly | tail -n 1 | tr -d '\r')"
+          test "$appendonly" = "yes"
+          docker compose stop worker
+          docker compose exec -T redis redis-cli RPUSH atlas:crawl:queue restart-persistence-marker
+          docker compose restart redis
+          for i in $(seq 1 30); do
+            if docker compose exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; then break; fi
+            sleep 1
+          done
+          persisted="$(docker compose exec -T redis redis-cli LRANGE atlas:crawl:queue 0 -1 | tr -d '\r')"
+          echo "Queue after Redis restart: $persisted"
+          printf '%s\n' "$persisted" | grep -qx 'restart-persistence-marker'
+          docker compose exec -T redis redis-cli LREM atlas:crawl:queue 1 restart-persistence-marker
+          docker compose start worker
+          for i in $(seq 1 30); do
+            body="$(curl -fsS http://127.0.0.1:8000/api/health || true)"
+            if printf '%s' "$body" | python -c "import json, sys; raise SystemExit(0 if json.load(sys.stdin).get('status') == 'healthy' else 1)" 2>/dev/null; then
+              if docker compose ps --status running --services | grep -qx worker; then
+                echo "Stack healthy after Redis restart"
+                exit 0
+              fi
+            fi
+            sleep 2
+          done
+          docker compose ps
+          docker compose logs --tail=120
+          exit 1
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
