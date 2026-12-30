@@ -62,8 +62,9 @@
   отображение истории после batch confirm/comment/reject. Всего **45 frontend-тестов**.
 - Локально: backend **130 passed, 4 skipped** (skip — защищённые реальные PG/Redis тесты), frontend
   typecheck/vitest 45/build/npm audit PASS, ruff/ruff format/bandit/pip-audit PASS, Chrome CDP axe-аудит
-  (1440/1024/390 + системный диалог) PASS. Реальные PostgreSQL 17/Redis 8, Alembic и Docker Compose
-  проверяются в CI.
+  (1440/1024/390 + системный диалог) PASS. CI (GitHub Actions) [run 52817450624](https://github.com/Memovoff/deep-web-atlas/actions/runs/52817450624)
+  на коммите `d9c40be`: все 5 проверок success, backend Python 3.12/3.13 с PostgreSQL 17 и Redis 8 — **134 passed**
+  в каждом, Alembic downgrade `0004`/`0003`, frontend 45 passed, smoke и Docker Compose (включая рестарт Redis).
 
 ## [0.2.1] — 2026-12-30
 
