@@ -46,7 +46,7 @@ return 1
 
 _REQUEUE_LUA = """
 local preserve = {}
-for i = 3, #ARGV do
+for i = 1, #ARGV do
   preserve[ARGV[i]] = true
 end
 local items = redis.call('LRANGE', KEYS[2], 0, -1)
@@ -245,6 +245,8 @@ class RedisBridge:
                     moved += 1
                 await self._client.persist(CRAWL_QUEUE_KEY)
                 await self._client.persist(CRAWL_PROCESSING_KEY)
+                self._connected = True
+                self.last_error = None
                 return moved
             except Exception:
                 return 0
