@@ -71,10 +71,12 @@ async def claim_job_lease(
     """
     moment = (now or utcnow()).replace(microsecond=0)
     deadline = lease_deadline(moment, ttl_s)
+    # An ownerless row is claimable, and so is our own row or an expired lease.
+    # A row owned by another worker with a NULL lease is NOT claimable: NULL is
+    # not proof of expiry (legacy rows have worker_id NULL as well).
     claimable = or_(
         CrawlJob.worker_id.is_(None),
         CrawlJob.worker_id == worker_id,
-        CrawlJob.lease_until.is_(None),
         CrawlJob.lease_until < moment,
     )
     result = await session.execute(

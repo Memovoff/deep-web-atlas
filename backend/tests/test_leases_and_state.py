@@ -39,8 +39,8 @@ from app.services.leases import (
 )
 from app.services.network import FetchResult
 from app.services.parser import ParsedPage
-from tests.conftest import make_settings
-from tests.test_crawler import FakeCrawlerFetcher
+from tests.conftest import create_workspace, make_settings, running_client
+from tests.test_crawler import FakeCrawlerFetcher, wait_for_job
 from tests.test_workspace_isolation import page_html
 
 URL = "https://lease.test/page"
@@ -200,6 +200,14 @@ async def test_only_expired_lease_is_recovered_and_stale_worker_cannot_mutate(
             worker_id=None,
             lease_until=None,
         )
+        untracked_id, _ = await _make_job(
+            session_factory,
+            ws_id,
+            status="running",
+            task_status="running",
+            worker_id="worker-untracked",
+            lease_until=None,
+        )
 
         recovered = await recover_expired_jobs(session_factory)
         assert recovered == [expired_id]
@@ -216,6 +224,10 @@ async def test_only_expired_lease_is_recovered_and_stale_worker_cannot_mutate(
             legacy = await session.get(CrawlJob, legacy_id)
             assert legacy is not None and legacy.status == "running"
             assert legacy.worker_id is None and legacy.lease_until is None
+            untracked = await session.get(CrawlJob, untracked_id)
+            assert untracked is not None and untracked.status == "running"
+            assert untracked.worker_id == "worker-untracked"
+            assert untracked.lease_until is None
             event_types = list(
                 (
                     await session.scalars(
@@ -228,6 +240,9 @@ async def test_only_expired_lease_is_recovered_and_stale_worker_cannot_mutate(
         # Live lease cannot be stolen; null-lease legacy rows are not expired rows.
         async with session_factory() as session:
             assert await claim_job_lease(session, live_id, "worker-other", ttl_s=30) is None
+            await session.rollback()
+            # NULL lease with another recorded owner is not proof of expiry.
+            assert await claim_job_lease(session, untracked_id, "worker-other", ttl_s=30) is None
             await session.rollback()
             assert await guard_owned_lease(session, legacy_id, "worker-other", ttl_s=30) is None
             await session.rollback()
@@ -452,3 +467,70 @@ async def test_lease_renewal_heartbeat_extends_lease_and_release_requeues(tmp_pa
         if manager is not None:
             await manager.shutdown()
         await engine.dispose()
+
+
+async def test_resume_while_fetch_inflight_retries_and_completes(tmp_path: Path) -> None:
+    directory = tmp_path / "resume-inflight"
+    directory.mkdir()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def on_fetch(url: str, _fetcher: Any) -> None:
+        if url == URL:
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=5)
+
+    fetcher = FakeCrawlerFetcher(
+        pages={URL: {"html": page_html("Resume inflight", "desc", "Resume content " * 20)}},
+        on_fetch=on_fetch,
+    )
+    settings = make_settings(
+        directory,
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+    )
+    async with running_client(settings, fetcher=fetcher) as (client, app):
+        ws = await create_workspace(client, "Resume inflight")
+        started_resp = await client.post(
+            f"/api/workspaces/{ws['id']}/crawl",
+            json={
+                "url": URL,
+                "max_depth": 0,
+                "max_pages": 1,
+                "max_pages_per_domain": 1,
+                "follow_external": False,
+                "request_delay_ms": 250,
+            },
+        )
+        assert started_resp.status_code == 201, started_resp.text
+        job_id = started_resp.json()["id"]
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        paused = await client.post(f"/api/crawl/jobs/{job_id}/pause")
+        assert paused.status_code == 200 and paused.json()["status"] == "paused"
+        resumed = await client.post(f"/api/crawl/jobs/{job_id}/resume")
+        assert resumed.status_code == 200 and resumed.json()["status"] == "running"
+        # The in-flight fetch finishes after resume cleared ownership: its stale
+        # outcome must be dropped and the task retried, never left RUNNING.
+        release.set()
+        completed = await wait_for_job(client, job_id, lambda item: item["status"] == "completed")
+        assert completed["pages_fetched"] == 1
+        assert completed["stats"]["running"] == 0
+        assert completed["stats"]["queued"] == 0
+        async with app.state.session_factory() as session:
+            job = await session.get(CrawlJob, job_id)
+            assert job is not None
+            assert job.status == "completed"
+            assert job.worker_id is None and job.lease_until is None
+            assert (
+                await session.scalar(
+                    select(func.count()).select_from(PageSnapshot).where(PageSnapshot.crawl_job_id == job_id)
+                )
+                == 1
+            )
+            assert (
+                await session.scalar(
+                    select(func.count()).select_from(Page).where(Page.workspace_id == ws["id"])
+                )
+                == 1
+            )

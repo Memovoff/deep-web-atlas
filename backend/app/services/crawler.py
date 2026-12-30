@@ -560,7 +560,11 @@ class CrawlManager:
                     return
                 applied = await self._apply_outcome(job_id, snapshot.task_id, outcome)  # type: ignore[union-attr]
                 if not applied:
-                    return
+                    # Ownership may have been cleared by resume (or reassigned).
+                    # Loop back: _claim_next either re-claims a still-available
+                    # job (resetting the uncommitted RUNNING task) or exits if
+                    # another worker owns it / it is paused or terminal.
+                    continue
         except asyncio.CancelledError:
             raise
         except Exception:  # pragma: no cover - defensive path
@@ -622,6 +626,16 @@ class CrawlManager:
                 if latest is not None and latest.status == JobStatus.PAUSED.value:
                     return _PAUSED
                 return None
+            # We now own the job again/continuously: any task left RUNNING from
+            # a rejected stale outcome or pre-lease crash must be retried.
+            await session.execute(
+                update(CrawlTask)
+                .where(
+                    CrawlTask.job_id == job_id,
+                    CrawlTask.status == TaskStatus.RUNNING.value,
+                )
+                .values(status=TaskStatus.QUEUED.value, error=None, processed_at=None)
+            )
             processed = job.pages_fetched + job.pages_failed + job.pages_skipped
             if processed >= job.max_pages:
                 await self._complete_job(session, job)
