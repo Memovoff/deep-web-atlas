@@ -216,7 +216,9 @@ jobs:
           for i in $(seq 1 30); do
             body="$(curl -fsS http://127.0.0.1:8000/api/health || true)"
             echo "$body"
-            if echo "$body" | grep -q '"status":"healthy"'; then
+            # Check the top-level aggregate status (nested components can be
+            # healthy while the worker heartbeat is still absent).
+            if printf '%s' "$body" | python -c "import json, sys; raise SystemExit(0 if json.load(sys.stdin).get('status') == 'healthy' else 1)" 2>/dev/null; then
               echo "Stack is healthy"
               exit 0
             fi
