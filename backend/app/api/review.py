@@ -155,7 +155,10 @@ async def review_queue(
         events = (
             await session.scalars(
                 select(EdgeReviewEvent)
-                .where(EdgeReviewEvent.edge_id.in_(edge_ids))
+                .where(
+                    EdgeReviewEvent.edge_id.in_(edge_ids),
+                    EdgeReviewEvent.workspace_id == workspace_id,
+                )
                 .order_by(EdgeReviewEvent.created_at.desc(), EdgeReviewEvent.id.desc())
             )
         ).all()

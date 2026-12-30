@@ -716,22 +716,28 @@ async def test_review_queue_batch_history_and_isolation(tmp_path: Path) -> None:
         # Single review event + full history.
         patched = await client.patch(
             f"/api/edges/{e_about['id']}",
+            params={"workspace_id": a_id},
             json={"verification_status": "confirmed", "note": "Проверено вручную"},
         )
         assert patched.status_code == 200
-        history = (await client.get(f"/api/edges/{e_about['id']}/review-history")).json()
+        history = (
+            await client.get(
+                f"/api/edges/{e_about['id']}/review-history",
+                params={"workspace_id": a_id},
+            )
+        ).json()
         assert len(history["events"]) == 1
         event = history["events"][0]
         assert event["from_status"] == "unverified"
         assert event["to_status"] == "confirmed"
         assert event["comment"] == "Проверено вручную"
         assert event["action_type"] == "status_change"
-        edge_detail = (await client.get(f"/api/edges/{e_about['id']}")).json()
+        edge_detail = (await client.get(f"/api/edges/{e_about['id']}", params={"workspace_id": a_id})).json()
         assert len(edge_detail["review_events"]) == 1
         assert edge_detail["edge"]["meta"]["verification_history"][-1]["note"] == "Проверено вручную"
 
         # Batch with a foreign edge rejects everything atomically (no partial changes).
-        before = (await client.get(f"/api/edges/{e_no_snippet['id']}")).json()
+        before = (await client.get(f"/api/edges/{e_no_snippet['id']}", params={"workspace_id": a_id})).json()
         rejected_batch = await client.post(
             f"/api/workspaces/{a_id}/edges/review-batch",
             json={
@@ -741,10 +747,15 @@ async def test_review_queue_batch_history_and_isolation(tmp_path: Path) -> None:
             },
         )
         assert rejected_batch.status_code == 404
-        after = (await client.get(f"/api/edges/{e_no_snippet['id']}")).json()
+        after = (await client.get(f"/api/edges/{e_no_snippet['id']}", params={"workspace_id": a_id})).json()
         assert after["edge"]["verification_status"] == before["edge"]["verification_status"]
         assert after["review_events"] == before["review_events"]
-        assert (await client.get(f"/api/edges/{e_hyp['id']}/review-history")).json()["events"] == []
+        assert (
+            await client.get(
+                f"/api/edges/{e_hyp['id']}/review-history",
+                params={"workspace_id": a_id},
+            )
+        ).json()["events"] == []
 
         empty_batch = await client.post(
             f"/api/workspaces/{a_id}/edges/review-batch",
@@ -767,14 +778,24 @@ async def test_review_queue_batch_history_and_isolation(tmp_path: Path) -> None:
         assert {edge["verification_status"] for edge in batch_data["edges"]} == {"confirmed"}
         assert len(batch_data["events"]) == 2
         for edge_id in (e_no_snippet["id"], e_hyp["id"]):
-            events = (await client.get(f"/api/edges/{edge_id}/review-history")).json()["events"]
+            events = (
+                await client.get(
+                    f"/api/edges/{edge_id}/review-history",
+                    params={"workspace_id": a_id},
+                )
+            ).json()["events"]
             assert len(events) == 1
             assert events[0]["batch_id"] == batch_data["batch_id"]
             assert events[0]["action_type"] == "batch_status_change"
             assert events[0]["to_status"] == "confirmed"
             assert events[0]["comment"] == "Пакетная проверка"
         # B's edge is untouched by A's batch.
-        b_history = (await client.get(f"/api/edges/{b_edge['id']}/review-history")).json()
+        b_history = (
+            await client.get(
+                f"/api/edges/{b_edge['id']}/review-history",
+                params={"workspace_id": b_id},
+            )
+        ).json()
         assert b_history["events"] == []
 
         # Comment-only batch keeps status and records audit event.
@@ -784,7 +805,12 @@ async def test_review_queue_batch_history_and_isolation(tmp_path: Path) -> None:
         )
         assert comment_batch.status_code == 200
         assert comment_batch.json()["edges"][0]["verification_status"] == "confirmed"
-        events = (await client.get(f"/api/edges/{e_no_snippet['id']}/review-history")).json()["events"]
+        events = (
+            await client.get(
+                f"/api/edges/{e_no_snippet['id']}/review-history",
+                params={"workspace_id": a_id},
+            )
+        ).json()["events"]
         assert len(events) == 2
         assert events[-1]["action_type"] == "batch_comment"
         assert events[-1]["from_status"] == events[-1]["to_status"] == "confirmed"

@@ -664,36 +664,76 @@ async def get_node_detail(
     }
 
 
-@router.get("/edges/{edge_id}")
-async def get_edge_detail(edge_id: str, session: SessionDep) -> dict[str, Any]:
-    edge = await session.get(Edge, edge_id)
+def _require_edge_workspace(workspace_id: str | None) -> str:
+    """Edge detail/review endpoints are workspace-scoped.
+
+    Missing context is rejected before any lookup so an unknown edge id is not
+    distinguished from a real one by status code. Legacy rows with NULL
+    workspace_id have no research context and are never exposed by these
+    endpoints (the global graph also excludes them).
+    """
+    scope = (workspace_id or "").strip()
+    if not scope:
+        raise HTTPException(status_code=422, detail="Для связи нужен workspace_id")
+    return scope
+
+
+async def _load_scoped_edge(session: AsyncSession, edge_id: str, workspace_id: str) -> Edge:
+    edge = await session.scalar(
+        select(Edge).where(
+            Edge.id == edge_id,
+            Edge.workspace_id == workspace_id,
+        )
+    )
     if edge is None:
         raise HTTPException(status_code=404, detail="Связь не найдена")
-    workspace = await session.get(Workspace, edge.workspace_id) if edge.workspace_id else None
+    return edge
+
+
+async def _load_scoped_workspace_or_404(session: AsyncSession, workspace_id: str) -> Workspace:
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None:
+        # Only reachable with corrupted FK data; keep the same 404 as a missing edge.
+        raise HTTPException(status_code=404, detail="Связь не найдена")
+    return workspace
+
+
+@router.get("/edges/{edge_id}")
+async def get_edge_detail(
+    edge_id: str,
+    session: SessionDep,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    scope_id = _require_edge_workspace(workspace_id)
+    edge = await _load_scoped_edge(session, edge_id, scope_id)
+    workspace = await _load_scoped_workspace_or_404(session, scope_id)
     from_node = await session.get(Node, edge.from_node_id)
     to_node = await session.get(Node, edge.to_node_id)
     if from_node is None or to_node is None:
         raise HTTPException(status_code=404, detail="Один из узлов связи не найден")
-    evidence_stmt = select(Edge).where(
-        Edge.from_node_id == edge.from_node_id,
-        Edge.to_node_id == edge.to_node_id,
-        Edge.type == edge.type,
-    )
-    if edge.workspace_id:
-        evidence_stmt = evidence_stmt.where(Edge.workspace_id == edge.workspace_id)
-    evidence_rows = (await session.scalars(evidence_stmt.order_by(Edge.discovered_at.asc()))).all()
-    if edge.workspace_id:
-        from_ws, from_page = await get_node_context(session, edge.workspace_id, from_node.id)
-        to_ws, to_page = await get_node_context(session, edge.workspace_id, to_node.id)
-        from_public = node_public(from_node, ws_node=from_ws, page=from_page, local=True)
-        to_public = node_public(to_node, ws_node=to_ws, page=to_page, local=True)
-    else:
-        from_public = node_public(from_node)
-        to_public = node_public(to_node)
+    evidence_rows = (
+        await session.scalars(
+            select(Edge)
+            .where(
+                Edge.workspace_id == scope_id,
+                Edge.from_node_id == edge.from_node_id,
+                Edge.to_node_id == edge.to_node_id,
+                Edge.type == edge.type,
+            )
+            .order_by(Edge.discovered_at.asc())
+        )
+    ).all()
+    from_ws, from_page = await get_node_context(session, scope_id, from_node.id)
+    to_ws, to_page = await get_node_context(session, scope_id, to_node.id)
+    from_public = node_public(from_node, ws_node=from_ws, page=from_page, local=True)
+    to_public = node_public(to_node, ws_node=to_ws, page=to_page, local=True)
     review_rows = (
         await session.scalars(
             select(EdgeReviewEvent)
-            .where(EdgeReviewEvent.edge_id == edge.id)
+            .where(
+                EdgeReviewEvent.edge_id == edge.id,
+                EdgeReviewEvent.workspace_id == scope_id,
+            )
             .order_by(EdgeReviewEvent.created_at.asc(), EdgeReviewEvent.id.asc())
         )
     ).all()
@@ -703,11 +743,7 @@ async def get_edge_detail(edge_id: str, session: SessionDep) -> dict[str, Any]:
         "edge": edge_public(edge),
         "from": from_public,
         "to": to_public,
-        "workspace": (
-            {"id": workspace.id, "title": workspace.title, "is_demo": workspace.is_demo}
-            if workspace
-            else None
-        ),
+        "workspace": {"id": workspace.id, "title": workspace.title, "is_demo": workspace.is_demo},
         "evidence": [
             {
                 "edge_id": item.id,
@@ -725,12 +761,16 @@ async def get_edge_detail(edge_id: str, session: SessionDep) -> dict[str, Any]:
 
 
 @router.patch("/edges/{edge_id}")
-async def update_edge(edge_id: str, body: EdgeUpdate, session: SessionDep) -> dict[str, Any]:
-    edge = await session.get(Edge, edge_id)
-    if edge is None:
-        raise HTTPException(status_code=404, detail="Связь не найдена")
-    workspace = await session.get(Workspace, edge.workspace_id) if edge.workspace_id else None
-    if workspace is not None and workspace.is_demo:
+async def update_edge(
+    edge_id: str,
+    body: EdgeUpdate,
+    session: SessionDep,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    scope_id = _require_edge_workspace(workspace_id)
+    edge = await _load_scoped_edge(session, edge_id, scope_id)
+    workspace = await _load_scoped_workspace_or_404(session, scope_id)
+    if workspace.is_demo:
         raise HTTPException(
             status_code=409,
             detail="Демо-исследование доступно только для просмотра. Создайте новое исследование.",
@@ -744,22 +784,27 @@ async def update_edge(edge_id: str, body: EdgeUpdate, session: SessionDep) -> di
         comment=body.note,
         action_type="status_change",
     )
-    if workspace is not None:
-        workspace.updated_at = utcnow()
+    workspace.updated_at = utcnow()
     await session.commit()
     await session.refresh(edge)
     return edge_public(edge)
 
 
 @router.get("/edges/{edge_id}/review-history")
-async def get_edge_review_history(edge_id: str, session: SessionDep) -> dict[str, Any]:
-    edge = await session.get(Edge, edge_id)
-    if edge is None:
-        raise HTTPException(status_code=404, detail="Связь не найдена")
+async def get_edge_review_history(
+    edge_id: str,
+    session: SessionDep,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    scope_id = _require_edge_workspace(workspace_id)
+    edge = await _load_scoped_edge(session, edge_id, scope_id)
     rows = (
         await session.scalars(
             select(EdgeReviewEvent)
-            .where(EdgeReviewEvent.edge_id == edge.id)
+            .where(
+                EdgeReviewEvent.edge_id == edge.id,
+                EdgeReviewEvent.workspace_id == scope_id,
+            )
             .order_by(EdgeReviewEvent.created_at.asc(), EdgeReviewEvent.id.asc())
         )
     ).all()
@@ -767,6 +812,6 @@ async def get_edge_review_history(edge_id: str, session: SessionDep) -> dict[str
 
     return {
         "edge_id": edge.id,
-        "workspace_id": edge.workspace_id,
+        "workspace_id": scope_id,
         "events": [review_event_public(item) for item in rows],
     }

@@ -10,6 +10,7 @@ import type {
   CrawlJob,
   CrawlSchedule,
   EdgeDetail,
+  EdgeReviewEvent,
   GraphEdge,
   GraphNode,
   GraphResponse,
@@ -654,6 +655,8 @@ interface FakeState {
   comparison: CompareResponse | null;
   snapshots: Record<string, PageSnapshot[]>;
   snapshotDetails: Record<string, PageSnapshot>;
+  workspaceEdges: Record<string, GraphEdge[]>;
+  reviewEvents: Record<string, EdgeReviewEvent[]>;
 }
 
 function createFakeApi(options?: {
@@ -680,6 +683,8 @@ function createFakeApi(options?: {
     comparison: options?.comparison ?? null,
     snapshots: historyFixtures,
     snapshotDetails,
+    workspaceEdges: {},
+    reviewEvents: {},
   };
 
   const json = (body: unknown, status = 200) =>
@@ -688,6 +693,15 @@ function createFakeApi(options?: {
       status,
       text: async () => (body === undefined ? '' : JSON.stringify(body)),
     }) as unknown as Response;
+
+  function edgesFor(workspaceId: string): GraphEdge[] {
+    if (workspaceId === 'ws-1') return state.edges;
+    const cached = state.workspaceEdges[workspaceId];
+    if (cached) return cached;
+    const created = baseEdges(workspaceId, workspaceId === 'demo-atlas-workspace');
+    state.workspaceEdges[workspaceId] = created;
+    return created;
+  }
 
   function graphFor(params: URLSearchParams): GraphResponse {
     const mode = params.get('mode') ?? 'global';
@@ -699,7 +713,7 @@ function createFakeApi(options?: {
     }
     const edgeWorkspaceId = mode === 'local' ? workspaceId ?? 'ws-1' : 'ws-1';
     let nodes = baseNodes(isDemo);
-    let edges = baseEdges(edgeWorkspaceId, isDemo).filter((edge) =>
+    let edges = edgesFor(edgeWorkspaceId).filter((edge) =>
       mode === 'local' ? edge.workspace_id === workspaceId : true,
     );
     const q = (params.get('q') ?? '').trim().toLowerCase();
@@ -745,7 +759,7 @@ function createFakeApi(options?: {
         }
       : baseNode;
     const ws = state.workspaces.find((item) => item.id === workspaceId);
-    const edges = state.edges
+    const edges = (workspaceId ? edgesFor(workspaceId) : [])
       .filter((edge) => edge.workspace_id === workspaceId && (edge.from_node_id === id || edge.to_node_id === id))
       .map((edge) => {
         const otherId = edge.from_node_id === id ? edge.to_node_id : edge.from_node_id;
@@ -810,9 +824,9 @@ function createFakeApi(options?: {
     };
   }
 
-  function edgeDetail(id: string): EdgeDetail | null {
-    const edge = state.edges.find((item) => item.id === id);
-    if (!edge) return null;
+  function edgeDetail(id: string, workspaceId: string): EdgeDetail | null {
+    const edge = edgesFor(workspaceId).find((item) => item.id === id);
+    if (!edge || edge.workspace_id !== workspaceId) return null;
     const isDemoWs = edge.workspace_id === 'demo-atlas-workspace';
     const allNodes = baseNodes(isDemoWs);
     const ws = state.workspaces.find((item) => item.id === edge.workspace_id);
@@ -835,7 +849,7 @@ function createFakeApi(options?: {
           discovered_at: edge.discovered_at,
         },
       ],
-      review_events: [],
+      review_events: state.reviewEvents[edge.id] ?? [],
     };
   }
 
@@ -1032,24 +1046,29 @@ function createFakeApi(options?: {
       const targetStatus: VerificationStatus | null =
         payload.action === 'comment' ? null : (mapped ?? payload.status ?? null);
       const updated: GraphEdge[] = [];
+      const createdEvents: EdgeReviewEvent[] = [];
       for (const edgeId of payload.edge_ids) {
-        const edge = state.edges.find((item) => item.id === edgeId);
+        const edge = edgesFor(wsId).find((item) => item.id === edgeId);
         if (!edge) return json({ detail: 'Некоторые связи не найдены' }, 404);
+        const previous = edge.verification_status;
         if (targetStatus) edge.verification_status = targetStatus;
         updated.push(edge);
+        const event: EdgeReviewEvent = {
+          id: `evt-${edgeId}-${(state.reviewEvents[edgeId]?.length ?? 0) + 1}`,
+          edge_id: edgeId,
+          workspace_id: wsId,
+          from_status: previous,
+          to_status: targetStatus ?? previous,
+          comment: payload.comment ?? null,
+          action_type: targetStatus ? 'batch_status_change' : 'batch_comment',
+          batch_id: 'batch-1',
+          created_at: ISO,
+        };
+        state.reviewEvents[edgeId] = [...(state.reviewEvents[edgeId] ?? []), event];
+        createdEvents.push(event);
         const item = state.reviewItems.find((candidate) => candidate.edge_id === edgeId);
         if (item) {
-          item.last_review_event = {
-            id: `evt-${edgeId}`,
-            edge_id: edgeId,
-            workspace_id: wsId,
-            from_status: null,
-            to_status: targetStatus,
-            comment: payload.comment ?? null,
-            action_type: targetStatus ? 'batch_status_change' : 'batch_comment',
-            batch_id: 'batch-1',
-            created_at: ISO,
-          };
+          item.last_review_event = event;
         }
       }
       return json({
@@ -1059,7 +1078,7 @@ function createFakeApi(options?: {
         status: targetStatus,
         comment: payload.comment ?? null,
         edges: updated,
-        events: [],
+        events: createdEvents,
       });
     }
 
@@ -1088,15 +1107,39 @@ function createFakeApi(options?: {
       const detail = nodeDetail(decodeURIComponent(nodeMatch[1]), requestedWorkspace);
       return detail ? json(detail) : json({ detail: 'Узел не найден' }, 404);
     }
+    const edgeHistoryMatch = /^\/api\/edges\/([^/]+)\/review-history$/.exec(path);
+    if (edgeHistoryMatch && method === 'GET') {
+      const edgeWorkspaceId = url.searchParams.get('workspace_id');
+      if (!edgeWorkspaceId) return json({ detail: 'Для связи нужен workspace_id' }, 422);
+      const edge = edgesFor(edgeWorkspaceId).find(
+        (item) => item.id === decodeURIComponent(edgeHistoryMatch[1]),
+      );
+      if (!edge || edge.workspace_id !== edgeWorkspaceId) {
+        return json({ detail: 'Связь не найдена' }, 404);
+      }
+      return json({
+        edge_id: edge.id,
+        workspace_id: edgeWorkspaceId,
+        events: state.reviewEvents[edge.id] ?? [],
+      });
+    }
     const edgeMatch = /^\/api\/edges\/([^/]+)$/.exec(path);
     if (edgeMatch && method === 'GET') {
-      const detail = edgeDetail(decodeURIComponent(edgeMatch[1]));
+      const edgeWorkspaceId = url.searchParams.get('workspace_id');
+      if (!edgeWorkspaceId) return json({ detail: 'Для связи нужен workspace_id' }, 422);
+      const detail = edgeDetail(decodeURIComponent(edgeMatch[1]), edgeWorkspaceId);
       return detail ? json(detail) : json({ detail: 'Связь не найдена' }, 404);
     }
     if (edgeMatch && method === 'PATCH') {
-      const edge = state.edges.find((item) => item.id === decodeURIComponent(edgeMatch[1]));
-      if (!edge) return json({ detail: 'Связь не найдена' }, 404);
-      if (edge.workspace_id === 'demo-atlas-workspace') {
+      const edgeWorkspaceId = url.searchParams.get('workspace_id');
+      if (!edgeWorkspaceId) return json({ detail: 'Для связи нужен workspace_id' }, 422);
+      const edge = edgesFor(edgeWorkspaceId).find(
+        (item) => item.id === decodeURIComponent(edgeMatch[1]),
+      );
+      if (!edge || edge.workspace_id !== edgeWorkspaceId) {
+        return json({ detail: 'Связь не найдена' }, 404);
+      }
+      if (edgeWorkspaceId === 'demo-atlas-workspace') {
         return json({ detail: 'Демо-исследование доступно только для просмотра.' }, 409);
       }
       const update = body as { verification_status: VerificationStatus; note?: string };
@@ -1105,9 +1148,22 @@ function createFakeApi(options?: {
       edge.meta = {
         ...edge.meta,
         verification_history: [
+          ...((edge.meta.verification_history as unknown[] | undefined) ?? []),
           { from: previous, to: update.verification_status, at: ISO, note: update.note ?? null },
         ],
       };
+      const event: EdgeReviewEvent = {
+        id: `evt-${edge.id}-${(state.reviewEvents[edge.id]?.length ?? 0) + 1}`,
+        edge_id: edge.id,
+        workspace_id: edgeWorkspaceId,
+        from_status: previous,
+        to_status: update.verification_status,
+        comment: update.note ?? null,
+        action_type: 'status_change',
+        batch_id: null,
+        created_at: ISO,
+      };
+      state.reviewEvents[edge.id] = [...(state.reviewEvents[edge.id] ?? []), event];
       return json(edge);
     }
 
@@ -1268,7 +1324,7 @@ describe('DEEP WEB ATLAS interface', () => {
 
   it('opens a node dossier from the accessible object list and verifies a real-link edge', async () => {
     const user = userEvent.setup();
-    createFakeApi();
+    const api = createFakeApi();
     renderAt('/w/ws-1');
 
     expect(await screen.findByRole('heading', { name: 'Климатические данные', level: 1 })).toBeInTheDocument();
@@ -1298,6 +1354,12 @@ describe('DEEP WEB ATLAS interface', () => {
 
     expect(await within(dossier).findByRole('heading', { name: 'Гиперссылка' })).toBeInTheDocument();
     expect(within(dossier).getByText('реальная гиперссылка')).toBeInTheDocument();
+    expect(
+      api.state.calls.some(
+        (call) =>
+          call.method === 'GET' && call.url === '/api/edges/e-link?workspace_id=ws-1',
+      ),
+    ).toBe(true);
     expect(within(dossier).getByText(/Полная методика измерений опубликована/)).toBeInTheDocument();
     const provenanceLink = within(dossier).getAllByRole('link', { name: /data\.example\/climate/ })[0];
     expect(provenanceLink).toHaveAttribute('href', 'https://data.example/climate');
@@ -1316,7 +1378,8 @@ describe('DEEP WEB ATLAS interface', () => {
 
     await waitFor(() => {
       const patch = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.find(
-        ([url, init]) => String(url) === '/api/edges/e-link' && init?.method === 'PATCH',
+        ([url, init]) =>
+          String(url) === '/api/edges/e-link?workspace_id=ws-1' && init?.method === 'PATCH',
       );
       expect(patch).toBeTruthy();
       expect(JSON.parse(patch![1].body as string)).toEqual({
@@ -1331,7 +1394,7 @@ describe('DEEP WEB ATLAS interface', () => {
         'true',
       ),
     );
-    expect(within(dossier).getByText('История проверок')).toBeInTheDocument();
+    expect(within(dossier).getByText('История проверок (1)')).toBeInTheDocument();
     expect(within(dossier).getByText(/Ссылка видна в HTML/)).toBeInTheDocument();
   });
 
@@ -1464,7 +1527,7 @@ describe('DEEP WEB ATLAS interface', () => {
       title: 'Второе исследование',
       seed_url: 'https://second.example/',
     });
-    createFakeApi({
+    const api = createFakeApi({
       extraWorkspaces: [secondWorkspace],
       workspaceContent: {
         'ws-1': { titleSuffix: ' — A', excerpt: 'CONTENT_A только первое исследование' },
@@ -1486,6 +1549,19 @@ describe('DEEP WEB ATLAS interface', () => {
     ).toBeInTheDocument();
     expect(within(dossier).getAllByText(/CONTENT_A/).length).toBeGreaterThan(0);
 
+    // Edge dossier in A requests its own workspace context.
+    await user.click(within(dossier).getByRole('button', { name: /Методика измерений/ }));
+    expect(await within(dossier).findByRole('heading', { name: 'Гиперссылка' })).toBeInTheDocument();
+    expect(within(dossier).getByText('Климатические данные')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        api.state.calls.some(
+          (call) =>
+            call.method === 'GET' && call.url === '/api/edges/e-link?workspace_id=ws-1',
+        ),
+      ).toBe(true),
+    );
+
     await user.click(screen.getByRole('tab', { name: 'Исследования' }));
     const secondWorkspaceButton = (await screen.findByText('Второе исследование')).closest('button');
     expect(secondWorkspaceButton).not.toBeNull();
@@ -1493,6 +1569,7 @@ describe('DEEP WEB ATLAS interface', () => {
 
     await waitFor(() => expect(screen.queryByText(/CONTENT_A/)).not.toBeInTheDocument());
     expect(screen.queryByRole('heading', { name: /— A/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Гиперссылка' })).not.toBeInTheDocument();
     expect(await screen.findByRole('heading', { name: 'Второе исследование', level: 1 })).toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: 'Слои' }));
@@ -1513,6 +1590,24 @@ describe('DEEP WEB ATLAS interface', () => {
     ).toBeInTheDocument();
     expect(within(dossierB).getAllByText(/CONTENT_B/).length).toBeGreaterThan(0);
     expect(within(dossierB).queryByText(/CONTENT_A/)).not.toBeInTheDocument();
+
+    // Opening the same edge in workspace B uses B's workspace context and
+    // never renders the stale dossier/history from workspace A.
+    await user.click(within(dossierB).getByRole('button', { name: /Методика измерений/ }));
+    expect(
+      await within(dossierB).findByRole('heading', { name: 'Гиперссылка' }),
+    ).toBeInTheDocument();
+    expect(within(dossierB).getByText('Второе исследование')).toBeInTheDocument();
+    expect(within(dossierB).queryByText('Климатические данные')).not.toBeInTheDocument();
+    expect(within(dossierB).queryByText(/CONTENT_A/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        api.state.calls.some(
+          (call) =>
+            call.method === 'GET' && call.url === '/api/edges/e-link?workspace_id=ws-2',
+        ),
+      ).toBe(true),
+    );
 
     await user.click(screen.getByRole('button', { name: 'Глобальный' }));
     await waitFor(() => expect(screen.queryByText(/CONTENT_B/)).not.toBeInTheDocument());
@@ -1741,6 +1836,42 @@ describe('DEEP WEB ATLAS interface', () => {
       comment: 'Уточнение без смены статуса',
     });
     expect((api.state.reviewBatches[1].body as { status?: string }).status).toBeUndefined();
+
+    // Batch rejection is reflected in the same scoped edge history/dossier.
+    const rejectBoxes = await screen.findAllByRole('checkbox', { name: /Выбрать связь/ });
+    await user.click(rejectBoxes[0]);
+    await user.type(screen.getByLabelText(/Комментарий к проверке/), 'Отклонено пакетом');
+    await user.click(screen.getByRole('button', { name: 'Отклонить выбранные' }));
+    await waitFor(() => expect(api.state.reviewBatches).toHaveLength(3));
+    expect(api.state.reviewBatches[2].body).toMatchObject({
+      edge_ids: ['e-mention'],
+      action: 'reject',
+      comment: 'Отклонено пакетом',
+    });
+
+    await user.click(screen.getByRole('tab', { name: 'Слои' }));
+    const journal = screen.getByRole('complementary', { name: 'Журнал исследования' });
+    await user.click(
+      await within(journal).findByRole('button', { name: /Публичный реестр климатических данных/ }),
+    );
+    const dossier = screen.getByRole('complementary', { name: 'Досье объекта' });
+    await within(dossier).findByRole('heading', { name: 'Публичный реестр климатических данных' });
+    await user.click(within(dossier).getByRole('button', { name: /Открытые данные/ }));
+    expect(await within(dossier).findByRole('heading', { name: 'Упоминание' })).toBeInTheDocument();
+    expect(within(dossier).getByText('История проверок (3)')).toBeInTheDocument();
+    expect(within(dossier).getByText(/Проверил первоисточник/)).toBeInTheDocument();
+    expect(within(dossier).getByText(/Уточнение без смены статуса/)).toBeInTheDocument();
+    expect(within(dossier).getByText(/Отклонено пакетом/)).toBeInTheDocument();
+    expect(within(dossier).getByRole('button', { name: 'Отклонено' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(
+      api.state.calls.some(
+        (call) =>
+          call.method === 'GET' && call.url === '/api/edges/e-mention?workspace_id=ws-1',
+      ),
+    ).toBe(true);
   });
 
   it('keeps review batch actions read-only for the demo workspace', async () => {

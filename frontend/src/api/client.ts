@@ -135,12 +135,22 @@ export const api = {
     request<NodeDetail>(
       withQuery(`/api/nodes/${encodeURIComponent(nodeId)}`, { workspace_id: workspaceId || undefined }),
     ),
-  edgeDetail: (edgeId: string) => request<EdgeDetail>(`/api/edges/${encodeURIComponent(edgeId)}`),
-  updateEdge: (edgeId: string, body: { verification_status: string; note?: string | null }) =>
-    request<GraphEdge>(`/api/edges/${encodeURIComponent(edgeId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
+  edgeDetail: (edgeId: string, workspaceId: string) =>
+    request<EdgeDetail>(
+      withQuery(`/api/edges/${encodeURIComponent(edgeId)}`, { workspace_id: workspaceId }),
+    ),
+  updateEdge: (
+    edgeId: string,
+    workspaceId: string,
+    body: { verification_status: string; note?: string | null },
+  ) =>
+    request<GraphEdge>(
+      withQuery(`/api/edges/${encodeURIComponent(edgeId)}`, { workspace_id: workspaceId }),
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
 
   search: (params: { q: string; mode: 'global' | 'local'; workspaceId?: string | null }) =>
     request<SearchResponse>(
@@ -229,9 +239,11 @@ export const api = {
       `/api/workspaces/${encodeURIComponent(workspaceId)}/edges/review-batch`,
       jsonBody(body),
     ),
-  edgeReviewHistory: (edgeId: string) =>
+  edgeReviewHistory: (edgeId: string, workspaceId: string) =>
     request<{ edge_id: string; workspace_id: string | null; events: EdgeReviewEvent[] }>(
-      `/api/edges/${encodeURIComponent(edgeId)}/review-history`,
+      withQuery(`/api/edges/${encodeURIComponent(edgeId)}/review-history`, {
+        workspace_id: workspaceId,
+      }),
     ),
   metrics: () =>
     request<{ generated_at: string; metrics: SystemInfo['metrics']; notes: string }>('/api/metrics'),

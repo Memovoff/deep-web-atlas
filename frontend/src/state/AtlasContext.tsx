@@ -64,7 +64,7 @@ export function hasActiveFilters(filters: GraphFilters, groupByDomain: boolean):
 
 export type Selection =
   | { kind: 'node'; id: string }
-  | { kind: 'edge'; id: string; edgeKey: string }
+  | { kind: 'edge'; id: string; edgeKey: string; workspaceId: string | null }
   | { kind: 'cluster'; id: string };
 
 export interface GraphFilters {
@@ -129,7 +129,11 @@ interface AtlasContextValue {
   detailLoading: boolean;
   detailError: string | null;
   selectNode: (id: string) => void;
-  selectEdge: (edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'>) => void;
+  selectEdge: (
+    edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'> & {
+      workspace_id?: string | null;
+    },
+  ) => void;
   selectCluster: (id: string) => void;
   clearSelection: () => void;
   goBack: () => void;
@@ -268,7 +272,11 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const detailSeq = useRef(0);
   const [focusMode, setFocusMode] = useState(true);
   const detailKey = `${scopeKey}|${
-    selection ? `${selection.kind}:${selection.id}` : 'none'
+    selection
+      ? selection.kind === 'edge'
+        ? `edge:${selection.id}:${selection.workspaceId ?? ''}`
+        : `${selection.kind}:${selection.id}`
+      : 'none'
   }`;
   const graphStateMatches = graphState.scopeKey === scopeKey;
   const graph = graphStateMatches ? graphState.data : null;
@@ -775,11 +783,24 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     [applySelection],
   );
   const selectEdge = useCallback(
-    (edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'>) => {
-      applySelection({ kind: 'edge', id: edge.id, edgeKey: edgeKey(edge) });
+    (
+      edge: Pick<GraphEdge, 'id' | 'from_node_id' | 'to_node_id' | 'type'> & {
+        workspace_id?: string | null;
+      },
+    ) => {
+      // Local mode is bound to the route workspace; global mode uses the
+      // selected edge's own workspace id (never an arbitrary fallback).
+      const edgeWorkspaceId =
+        mode === 'local' && workspaceId ? workspaceId : (edge.workspace_id ?? null);
+      applySelection({
+        kind: 'edge',
+        id: edge.id,
+        edgeKey: edgeKey(edge),
+        workspaceId: edgeWorkspaceId,
+      });
       if (focusModeRef.current) viewRef.current?.focusPair(edge.from_node_id, edge.to_node_id);
     },
-    [applySelection],
+    [applySelection, mode, workspaceId],
   );
   const selectCluster = useCallback(
     (id: string) => {
@@ -820,6 +841,10 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
       loading: true,
       error: null,
     });
+    const edgeWorkspaceId =
+      selection.kind === 'edge'
+        ? (selection.workspaceId ?? (mode === 'local' ? workspaceId : null))
+        : null;
     const request =
       selection.kind === 'node'
         ? api.nodeDetail(selection.id, mode === 'local' ? workspaceId : null).then((detail) => {
@@ -832,16 +857,18 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
               error: null,
             });
           })
-        : api.edgeDetail(selection.id).then((detail) => {
-            if (seq !== detailSeq.current) return;
-            setDetailState({
-              key: detailKey,
-              nodeDetail: null,
-              edgeDetail: detail,
-              loading: false,
-              error: null,
-            });
-          });
+        : edgeWorkspaceId
+          ? api.edgeDetail(selection.id, edgeWorkspaceId).then((detail) => {
+              if (seq !== detailSeq.current) return;
+              setDetailState({
+                key: detailKey,
+                nodeDetail: null,
+                edgeDetail: detail,
+                loading: false,
+                error: null,
+              });
+            })
+          : Promise.reject(new ApiError(422, 'Для связи нужен workspace_id'));
     request.catch((error) => {
       if (seq !== detailSeq.current) return;
       setDetailState({
@@ -1081,8 +1108,20 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   const verifyEdge = useCallback(
     async (edgeId: string, status: string, note?: string | null) => {
+      const targetWorkspaceId =
+        selection?.kind === 'edge' && selection.id === edgeId
+          ? selection.workspaceId
+          : mode === 'local'
+            ? workspaceId
+            : null;
       try {
-        await api.updateEdge(edgeId, { verification_status: status, note: note || undefined });
+        if (!targetWorkspaceId) {
+          throw new ApiError(422, 'Для связи нужен workspace_id');
+        }
+        await api.updateEdge(edgeId, targetWorkspaceId, {
+          verification_status: status,
+          note: note || undefined,
+        });
         setGraphVersion((value) => value + 1);
         reloadDetail();
         void refreshWorkspaces();
@@ -1092,7 +1131,7 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
         throw error;
       }
     },
-    [notify, refreshWorkspaces, reloadDetail],
+    [mode, notify, refreshWorkspaces, reloadDetail, selection, workspaceId],
   );
 
   // ------------------------------------------------------------------ filters

@@ -131,7 +131,9 @@ async def test_demo_autoseed_is_marked_and_read_only(tmp_path: Path) -> None:
         assert node.status_code == 409
         first_edge = edges[0]
         edge_patch = await client.patch(
-            f"/api/edges/{first_edge['id']}", json={"verification_status": "rejected"}
+            f"/api/edges/{first_edge['id']}",
+            params={"workspace_id": demo["id"]},
+            json={"verification_status": "rejected"},
         )
         assert edge_patch.status_code == 409
         collection = (await client.get(f"/api/workspaces/{demo['id']}/collections")).json()[0]
@@ -404,13 +406,15 @@ async def test_workspace_research_flow(client: httpx.AsyncClient) -> None:
     assert {edge["other_node"]["id"] for edge in detail["edges"]} == {topic["id"]}
     assert detail["memberships"][0]["workspace_id"] == ws_id
 
-    edge_detail = (await client.get(f"/api/edges/{hypothesis['id']}")).json()
+    edge_detail = (await client.get(f"/api/edges/{hypothesis['id']}", params={"workspace_id": ws_id})).json()
     assert edge_detail["from"]["id"] == page_node["id"] and edge_detail["to"]["id"] == topic["id"]
     assert len(edge_detail["evidence"]) == 1
 
     # Edge verification workflow with audit trail and rejected edge filtering.
     patched_edge = await client.patch(
-        f"/api/edges/{hypothesis['id']}", json={"verification_status": "rejected", "note": "Не подтвердилось"}
+        f"/api/edges/{hypothesis['id']}",
+        params={"workspace_id": ws_id},
+        json={"verification_status": "rejected", "note": "Не подтвердилось"},
     )
     assert patched_edge.status_code == 200
     assert patched_edge.json()["verification_status"] == "rejected"
@@ -427,7 +431,11 @@ async def test_workspace_research_flow(client: httpx.AsyncClient) -> None:
     ).json()
     assert len(with_rejected["edges"]) == 2
     assert (
-        await client.patch("/api/edges/missing", json={"verification_status": "confirmed"})
+        await client.patch(
+            "/api/edges/missing",
+            params={"workspace_id": ws_id},
+            json={"verification_status": "confirmed"},
+        )
     ).status_code == 404
 
     # Attach an existing global node to another workspace (from global atlas/search).
