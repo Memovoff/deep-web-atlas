@@ -49,6 +49,9 @@ function createAuthApi() {
     } as Record<string, Workspace[]>,
     failLogin: false,
     expired: false,
+    logoutFailure: null as 'network' | 'csrf' | 'server' | null,
+    logoutAllFailure: null as 'network' | 'csrf' | 'server' | null,
+    logoutGate: null as Promise<void> | null,
   };
 
   const json = (body: unknown, status = 200) =>
@@ -107,11 +110,26 @@ function createAuthApi() {
       };
       return json(sessionPayload(), 201);
     }
+    const logoutFailureResponse = (failure: 'network' | 'csrf' | 'server' | null) => {
+      if (failure === 'network') throw new TypeError('Failed to fetch');
+      if (failure === 'csrf') return json({ detail: 'CSRF-токен не совпадает или отсутствует' }, 403);
+      if (failure === 'server') return json({ detail: 'Внутренняя ошибка сервера' }, 500);
+      return null;
+    };
     if (method === 'POST' && path === '/api/auth/logout') {
+      if (state.logoutGate) await state.logoutGate;
+      const failure = logoutFailureResponse(state.logoutFailure);
+      if (failure) return failure;
       state.session = null;
       return json(undefined, 204);
     }
     if (method === 'POST' && path === '/api/auth/logout-all') {
+      if (state.expired || !state.session) {
+        state.session = null;
+        return json({ detail: 'Требуется вход' }, 401);
+      }
+      const failure = logoutFailureResponse(state.logoutAllFailure);
+      if (failure) return failure;
       state.session = null;
       return json(undefined, 204);
     }
@@ -322,6 +340,230 @@ describe('authentication UX and session lifecycle', () => {
     await waitFor(() => expect(api.state.session).toBeNull());
   });
 
+  it('keeps the user signed in on logout network failure and retries successfully', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    api.state.logoutFailure = 'network';
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти' }));
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('Выход не подтверждён');
+    expect(alert).toHaveTextContent('Сессия на сервере может оставаться активной');
+    expect(within(dialog).getByRole('button', { name: 'Повторить выход' })).toBeInTheDocument();
+    expect(screen.getByText('Alice Workspace')).toBeInTheDocument();
+    expect(api.state.session).not.toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(1);
+
+    api.state.logoutFailure = null;
+    await user.click(within(dialog).getByRole('button', { name: 'Повторить выход' }));
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(screen.queryByText('Alice Workspace')).not.toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(2);
+  });
+
+  it('does not report logout success when the server rejects the CSRF token', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    api.state.logoutFailure = 'csrf';
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти' }));
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('CSRF-токен');
+    expect(alert).toHaveTextContent('Сессия на сервере не отозвана');
+    expect(screen.getByText('Alice Workspace')).toBeInTheDocument();
+    expect(api.state.session).not.toBeNull();
+
+    api.state.logoutFailure = null;
+    await user.click(within(dialog).getByRole('button', { name: 'Повторить выход' }));
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+  });
+
+  it('reports logout-all failure honestly and retries all-device revocation', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    api.state.logoutAllFailure = 'network';
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти на всех устройствах' }));
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('Выход на всех устройствах не подтверждён');
+    expect(alert).toHaveTextContent('Сессии на сервере могут оставаться активными');
+    expect(
+      within(dialog).getByRole('button', { name: 'Повторить выход на всех устройствах' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Alice Workspace')).toBeInTheDocument();
+    expect(api.state.session).not.toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout-all')).toHaveLength(1);
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(0);
+
+    api.state.logoutAllFailure = null;
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Повторить выход на всех устройствах' }),
+    );
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout-all')).toHaveLength(2);
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(0);
+  });
+
+  it('reports logout-all CSRF rejection separately and retries', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    api.state.logoutAllFailure = 'csrf';
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти на всех устройствах' }));
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('CSRF-токен');
+    expect(alert).toHaveTextContent('Сессии на сервере не отозваны');
+    expect(screen.getByText('Alice Workspace')).toBeInTheDocument();
+    expect(api.state.session).not.toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(0);
+
+    api.state.logoutAllFailure = null;
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Повторить выход на всех устройствах' }),
+    );
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout-all')).toHaveLength(2);
+  });
+
+  it('shows pending logout state in the account dialog and avoids duplicate requests', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    let releaseLogout: () => void = () => {};
+    api.state.logoutGate = new Promise<void>((resolve) => {
+      releaseLogout = resolve;
+    });
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти' }));
+    const pending = await within(dialog).findByRole('button', { name: 'Выходим…' });
+    expect(pending).toBeDisabled();
+    expect(pending).toHaveAttribute('aria-busy', 'true');
+    expect(within(dialog).getByRole('button', { name: 'Закрыть профиль' })).toBeDisabled();
+    expect(
+      within(dialog).getByRole('button', { name: 'Выйти на всех устройствах' }),
+    ).toBeDisabled();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(1);
+
+    releaseLogout();
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+    expect(api.state.calls.filter((call) => call.url === '/api/auth/logout')).toHaveLength(1);
+  });
+
+  it('explains that logout-all is unconfirmed when the current session is already expired', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    api.state.expired = true;
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти на всех устройствах' }));
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Текущая сессия уже недействительна. Выход на всех устройствах не подтверждён',
+    );
+    expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument();
+  });
+
+  it('completes logout of an already expired session without reporting a failure', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+    api.state.expired = true;
+    await user.click(screen.getByRole('button', { name: 'Выйти из аккаунта' }));
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+  });
+
+  it('shows an honest toast when quick logout fails and allows retry', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    api.state.logoutFailure = 'server';
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Выйти из аккаунта' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Выход не выполнен: сервер вернул ошибку 500');
+    expect(alert).toHaveTextContent('Сессия на сервере не отозвана');
+    expect(screen.getByText('Alice Workspace')).toBeInTheDocument();
+    expect(api.state.session).not.toBeNull();
+
+    api.state.logoutFailure = null;
+    await user.click(screen.getByRole('button', { name: 'Выйти из аккаунта' }));
+    expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
+    expect(api.state.session).toBeNull();
+  });
+
   it('shows a session-expired notice and returns to login when a protected request returns 401', async () => {
     const user = userEvent.setup();
     const api = createAuthApi();
@@ -339,6 +581,27 @@ describe('authentication UX and session lifecycle', () => {
     expect(await screen.findByRole('heading', { name: 'Вход в атлас' })).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Сессия истекла. Войдите снова.');
     expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument();
+  });
+
+  it('has no structural axe violations in the account logout error state', async () => {
+    const user = userEvent.setup();
+    const api = createAuthApi();
+    api.state.session = {
+      email: 'alice@example.test',
+      display_name: 'Alice',
+      csrf: 'csrf-original',
+    };
+    api.state.logoutFailure = 'network';
+    renderAt('/');
+    expect(await screen.findByText('Alice Workspace')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Аккаунт: Alice' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Alice' });
+    await user.click(within(dialog).getByRole('button', { name: 'Выйти' }));
+    await within(dialog).findByRole('alert');
+    const results = await axe.run(dialog, {
+      rules: { 'color-contrast': { enabled: false } },
+    });
+    expect(results.violations.map((violation) => violation.id)).toEqual([]);
   });
 
   it('has no structural axe violations on the login and registration screens', async () => {

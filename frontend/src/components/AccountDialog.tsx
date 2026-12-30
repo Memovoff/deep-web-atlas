@@ -19,6 +19,10 @@ export function AccountDialog({ open, onClose }: { open: boolean; onClose: () =>
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [logoutAction, setLogoutAction] = useState<'current' | 'all' | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [failedLogoutAction, setFailedLogoutAction] = useState<'current' | 'all' | null>(null);
+  const logoutPendingRef = useRef(false);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -27,11 +31,15 @@ export function AccountDialog({ open, onClose }: { open: boolean; onClose: () =>
     setNewPassword('');
     setError(null);
     setSuccess(null);
+    setLogoutAction(null);
+    setLogoutError(null);
+    setFailedLogoutAction(null);
+    logoutPendingRef.current = false;
     panelRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.stopPropagation();
-        onClose();
+        if (!logoutPendingRef.current) onClose();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -99,12 +107,39 @@ export function AccountDialog({ open, onClose }: { open: boolean; onClose: () =>
     }
   };
 
+  const performLogout = async (scope: 'current' | 'all') => {
+    if (logoutPendingRef.current) return;
+    logoutPendingRef.current = true;
+    setLogoutAction(scope);
+    setLogoutError(null);
+    setFailedLogoutAction(null);
+    try {
+      const result = await (scope === 'all' ? logoutAll() : logout());
+      if (result.status === 'failed') {
+        setLogoutError(
+          result.message ?? 'Не удалось подтвердить выход на сервере. Сессия не отозвана.',
+        );
+        setFailedLogoutAction(scope);
+      }
+    } catch {
+      setLogoutError(
+        scope === 'all'
+          ? 'Выход на всех устройствах не подтверждён: сессии на сервере могут оставаться активными. Повторите попытку.'
+          : 'Выход не подтверждён: сессия на сервере может оставаться активной. Повторите попытку.',
+      );
+      setFailedLogoutAction(scope);
+    } finally {
+      logoutPendingRef.current = false;
+      setLogoutAction(null);
+    }
+  };
+
   return (
     <div
       className="modal"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !logoutPendingRef.current) onClose();
       }}
     >
       <div
@@ -122,7 +157,13 @@ export function AccountDialog({ open, onClose }: { open: boolean; onClose: () =>
               {user.display_name}
             </h2>
           </div>
-          <button type="button" className="iconbtn" onClick={onClose} aria-label="Закрыть профиль">
+          <button
+            type="button"
+            className="iconbtn"
+            onClick={onClose}
+            aria-label="Закрыть профиль"
+            disabled={logoutAction !== null}
+          >
             <X size={17} aria-hidden="true" />
           </button>
         </div>
@@ -194,14 +235,48 @@ export function AccountDialog({ open, onClose }: { open: boolean; onClose: () =>
             </form>
           </section>
 
+          {logoutError && (
+            <p className="form-error" role="alert">
+              <AlertCircle size={15} aria-hidden="true" />
+              <span>{logoutError}</span>
+            </p>
+          )}
           <div className="btn-row account-dialog__actions">
-            <button type="button" className="btn btn--sm" onClick={() => void logout()}>
-              <LogOut size={14} aria-hidden="true" />
-              Выйти
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => void performLogout('current')}
+              disabled={logoutAction !== null}
+              aria-busy={logoutAction === 'current'}
+            >
+              {logoutAction === 'current' ? (
+                <LoaderCircle size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <LogOut size={14} aria-hidden="true" />
+              )}
+              {logoutAction === 'current'
+                ? 'Выходим…'
+                : failedLogoutAction === 'current'
+                  ? 'Повторить выход'
+                  : 'Выйти'}
             </button>
-            <button type="button" className="btn btn--sm btn--danger" onClick={() => void logoutAll()}>
-              <ShieldOff size={14} aria-hidden="true" />
-              Выйти на всех устройствах
+            <button
+              type="button"
+              className="btn btn--sm btn--danger"
+              onClick={() => void performLogout('all')}
+              disabled={logoutAction !== null}
+              aria-busy={logoutAction === 'all'}
+            >
+              {logoutAction === 'all' ? (
+                <LoaderCircle size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <ShieldOff size={14} aria-hidden="true" />
+              )}
+              {logoutAction === 'all'
+                ? 'Завершаем сессии…'
+                : failedLogoutAction === 'all'
+                  ? 'Повторить выход на всех устройствах'
+                  : 'Выйти на всех устройствах'}
             </button>
           </div>
         </div>

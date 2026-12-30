@@ -83,6 +83,37 @@ export interface ToastMessage {
   message: string;
 }
 
+export interface LogoutResult {
+  status: 'server_revoked' | 'session_expired' | 'failed';
+  message?: string;
+}
+
+function logoutFailureMessage(error: unknown, scope: 'current' | 'all'): string {
+  const all = scope === 'all';
+  const unsupported = all
+    ? 'Выход на всех устройствах не выполнен: сервер вернул ошибку'
+    : 'Выход не выполнен: сервер вернул ошибку';
+  const notRevoked = all
+    ? 'Сессии на сервере не отозваны. Повторите попытку.'
+    : 'Сессия на сервере не отозвана. Повторите попытку.';
+  if (error instanceof ApiError) {
+    if (error.status === 0) {
+      return all
+        ? 'Выход на всех устройствах не подтверждён: нет связи с сервером. Сессии на сервере могут оставаться активными. Проверьте соединение и повторите попытку.'
+        : 'Выход не подтверждён: нет связи с сервером. Сессия на сервере может оставаться активной. Проверьте соединение и повторите попытку.';
+    }
+    if (error.status === 403) {
+      return all
+        ? 'Выход на всех устройствах не выполнен: сервер отклонил запрос (CSRF-токен). Сессии на сервере не отозваны. Повторите попытку или обновите страницу.'
+        : 'Выход не выполнен: сервер отклонил запрос (CSRF-токен). Сессия на сервере не отозвана. Повторите попытку или обновите страницу.';
+    }
+    return `${unsupported} ${error.status}. ${notRevoked}`;
+  }
+  return all
+    ? 'Выход на всех устройствах не подтверждён: запрос не доставлен. Сессии на сервере могут оставаться активными. Проверьте соединение и повторите попытку.'
+    : 'Выход не подтверждён: запрос не доставлен. Сессия на сервере может оставаться активной. Проверьте соединение и повторите попытку.';
+}
+
 interface AtlasContextValue {
   // authentication & session state
   user: AuthUser | null;
@@ -91,8 +122,8 @@ interface AtlasContextValue {
   registrationEnabled: boolean;
   login: (input: { email: string; password: string }) => Promise<void>;
   registerUser: (input: { email: string; display_name: string; password: string }) => Promise<void>;
-  logout: () => Promise<void>;
-  logoutAll: () => Promise<void>;
+  logout: () => Promise<LogoutResult>;
+  logoutAll: () => Promise<LogoutResult>;
   changePassword: (input: { current_password: string; new_password: string }) => Promise<void>;
   clearAuthNotice: () => void;
   workspaceRole: WorkspaceRole | null;
@@ -621,6 +652,7 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      authSeq.current += 1;
       setCsrfToken(null);
       setAuthUser(null);
       setAuthLoading(false);
@@ -637,9 +669,11 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   }, [activeUserId, refreshSystem, refreshWorkspaces]);
 
   const finishLogout = useCallback(() => {
+    authSeq.current += 1;
     setCsrfToken(null);
     setAuthUser(null);
     setAuthLoading(false);
+    setAuthNotice(null);
     resetDataState();
   }, [resetDataState]);
 
@@ -661,23 +695,34 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     [applyAuthSession, resetDataState],
   );
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (): Promise<LogoutResult> => {
     try {
       await api.logout();
-    } catch {
-      // Local session state must still be cleared; the server session expires
-      // on its own if the revocation request could not be delivered.
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        // The 401 handler already cleared local auth/data and set the expiry notice.
+        return { status: 'session_expired' };
+      }
+      return { status: 'failed', message: logoutFailureMessage(error, 'current') };
     }
     finishLogout();
+    return { status: 'server_revoked' };
   }, [finishLogout]);
 
-  const logoutAll = useCallback(async () => {
+  const logoutAll = useCallback(async (): Promise<LogoutResult> => {
     try {
       await api.logoutAll();
-    } catch {
-      // Cleared locally as above.
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setAuthNotice(
+          'Текущая сессия уже недействительна. Выход на всех устройствах не подтверждён: войдите снова, чтобы завершить остальные сессии.',
+        );
+        return { status: 'session_expired' };
+      }
+      return { status: 'failed', message: logoutFailureMessage(error, 'all') };
     }
     finishLogout();
+    return { status: 'server_revoked' };
   }, [finishLogout]);
 
   const changePassword = useCallback(
