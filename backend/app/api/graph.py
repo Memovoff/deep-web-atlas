@@ -26,7 +26,16 @@ from ..models import (
 from ..schemas import EdgeUpdate
 from ..services.demo import DEMO_DISCLAIMER, DEMO_WORKSPACE_ID
 from ..services.export import COVERAGE_STATEMENT
-from ..services.graph import edge_public, edge_style, iso_utc, node_public, safe_site
+from ..services.graph import (
+    edge_public,
+    edge_style,
+    get_node_context,
+    iso_utc,
+    load_node_contexts,
+    node_public,
+    page_public,
+    safe_site,
+)
 from .deps import SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["graph"])
@@ -50,11 +59,19 @@ def _parse_types(raw: str | None, valid: set[str], field: str) -> set[str]:
     return values
 
 
-def _matches_query(node: Node, tokens: list[str]) -> bool:
+def _matches_payload(payload: dict[str, Any], tokens: list[str]) -> bool:
     if not tokens:
         return True
     haystack = " ".join(
-        part for part in (node.title, node.description, node.url, node.domain, node.canonical_key) if part
+        str(part)
+        for part in (
+            payload.get("title"),
+            payload.get("description"),
+            payload.get("url"),
+            payload.get("domain"),
+            payload.get("canonical_key"),
+        )
+        if part
     ).casefold()
     return all(token in haystack for token in tokens)
 
@@ -131,6 +148,8 @@ async def _build_graph(
     node_type_filter = _parse_types(node_types_param, VALID_NODE_TYPES, "node_types")
     edge_type_filter = _parse_types(edge_types_param, VALID_EDGE_TYPES, "edge_types")
     workspace: Workspace | None = None
+    # Each scoped item: (public payload, role, tags).
+    scoped: list[tuple[dict[str, Any], str | None, list[str]]] = []
     if mode == "local":
         if not workspace_id:
             raise HTTPException(status_code=422, detail="Для локального режима нужен workspace_id")
@@ -139,26 +158,34 @@ async def _build_graph(
             raise HTTPException(status_code=404, detail="Исследование не найдено")
         rows = (
             await session.execute(
-                select(Node, WorkspaceNode.role, WorkspaceNode.tags)
+                select(Node, WorkspaceNode)
                 .join(WorkspaceNode, WorkspaceNode.node_id == Node.id)
                 .where(WorkspaceNode.workspace_id == workspace.id)
             )
         ).all()
-        scoped: list[tuple[Node, str | None, list[str]]] = [
-            (node, role, tags or []) for node, role, tags in rows
-        ]
+        page_rows = (await session.scalars(select(Page).where(Page.workspace_id == workspace.id))).all()
+        pages_map = {page.node_id: page for page in page_rows}
+        for node, membership in rows:
+            payload = node_public(
+                node,
+                ws_node=membership,
+                page=pages_map.get(node.id),
+                local=True,
+            )
+            scoped.append((payload, membership.role, list(membership.tags or [])))
     else:
         nodes = (await session.scalars(select(Node).where(Node.is_demo.is_(False)))).all()
-        scoped = [(node, None, []) for node in nodes]
+        for node in nodes:
+            scoped.append((node_public(node), None, []))
 
     tokens = [token.casefold() for token in q.split() if token.strip()]
-    filtered: list[tuple[Node, str | None, list[str]]] = []
-    for node, role, tags in scoped:
-        if node_type_filter and node.type not in node_type_filter:
+    filtered: list[tuple[dict[str, Any], str | None, list[str]]] = []
+    for payload, role, tags in scoped:
+        if node_type_filter and payload["type"] not in node_type_filter:
             continue
-        if not _matches_query(node, tokens):
+        if not _matches_payload(payload, tokens):
             continue
-        filtered.append((node, role, tags))
+        filtered.append((payload, role, tags))
     total_matched_nodes = len(filtered)
     limit_nodes = settings.graph_max_nodes if limit is None else limit
     limit_nodes = max(1, min(limit_nodes, 2000))
@@ -166,9 +193,9 @@ async def _build_graph(
     filtered = filtered[:limit_nodes]
 
     nodes_payload: list[dict[str, Any]] = []
-    for node, role, tags in filtered:
-        payload = node_public(node)
-        payload["label"] = node.title
+    for base_payload, role, tags in filtered:
+        payload = dict(base_payload)
+        payload["label"] = payload["title"]
         payload["role"] = role
         payload["tags"] = tags
         payload["degree"] = 0
@@ -453,12 +480,22 @@ async def get_node_detail(
     workspace: Workspace | None = None
     notes: list[dict[str, Any]] = []
     collections: list[dict[str, Any]] = []
+    membership: WorkspaceNode | None = None
+    page: Page | None = None
     if workspace_id:
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(status_code=404, detail="Исследование не найдено")
-        membership = await session.get(WorkspaceNode, (workspace_id, node.id))
+        membership = await session.scalar(
+            select(WorkspaceNode).where(
+                WorkspaceNode.workspace_id == workspace_id,
+                WorkspaceNode.node_id == node.id,
+            )
+        )
         role = membership.role if membership else None
+        page = await session.scalar(
+            select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node.id)
+        )
         note_rows = (
             await session.scalars(
                 select(Note)
@@ -491,30 +528,21 @@ async def get_node_detail(
             for collection in collection_rows
         ]
 
-    page = await session.get(Page, node.id)
-    page_payload: dict[str, Any] | None = None
-    if page is not None:
-        page_payload = {
-            "requested_url": page.requested_url,
-            "final_url": page.final_url,
-            "canonical_url": page.canonical_url,
-            "http_status": page.http_status,
-            "content_type": page.content_type,
-            "title": page.title,
-            "description": page.description,
-            "language": page.language,
-            "text_excerpt": (page.text_excerpt or "")[:4000],
-            "word_count": page.word_count,
-            "outlinks_count": page.outlinks_count,
-            "fetched_at": iso_utc(page.fetched_at),
-            "meta": page.meta or {},
-        }
+    page_payload = page_public(page) if page is not None else None
+    public_node = node_public(
+        node,
+        ws_node=membership,
+        page=page,
+        local=bool(workspace_id),
+    )
 
     source_stmt = select(Source).where(Source.node_id == node.id)
     if workspace_id:
-        source_stmt = source_stmt.where(
-            or_(Source.workspace_id == workspace_id, Source.workspace_id.is_(None))
-        )
+        # Strictly the selected workspace: legacy sources without an owner are
+        # not borrowed into a research.
+        source_stmt = source_stmt.where(Source.workspace_id == workspace_id)
+    else:
+        source_stmt = source_stmt.where(Source.workspace_id.is_(None))
     sources_rows = (await session.scalars(source_stmt.order_by(Source.retrieved_at.desc()))).all()
     sources = [
         {
@@ -562,27 +590,36 @@ async def get_node_detail(
         (edge.to_node_id if edge.from_node_id == node.id else edge.from_node_id) for edge in edges_raw
     }
     other_nodes: dict[str, Node] = {}
+    other_contexts: dict[str, tuple[WorkspaceNode | None, Page | None]] = {}
     if other_ids:
         rows = (await session.scalars(select(Node).where(Node.id.in_(other_ids)))).all()
         other_nodes = {item.id: item for item in rows}
+        if workspace_id:
+            other_contexts = await load_node_contexts(session, workspace_id, list(other_ids))
     edge_list: list[dict[str, Any]] = []
     for edge in edges_raw:
         other_id = edge.to_node_id if edge.from_node_id == node.id else edge.from_node_id
         other = other_nodes.get(other_id)
         payload = edge_public(edge)
         payload["direction"] = "outgoing" if edge.from_node_id == node.id else "incoming"
-        payload["other_node"] = (
-            {
+        if other is not None:
+            other_ws, other_page = other_contexts.get(other_id, (None, None))
+            other_public = node_public(
+                other,
+                ws_node=other_ws,
+                page=other_page,
+                local=bool(workspace_id),
+            )
+            payload["other_node"] = {
                 "id": other.id,
-                "title": other.title,
+                "title": other_public["title"],
                 "type": other.type,
                 "url": other.url,
                 "is_demo": other.is_demo,
-                "verification_status": other.verification_status,
+                "verification_status": other_public["verification_status"],
             }
-            if other
-            else None
-        )
+        else:
+            payload["other_node"] = None
         edge_list.append(payload)
     edge_list.sort(
         key=lambda item: (
@@ -593,7 +630,7 @@ async def get_node_detail(
     edge_list = edge_list[:300]
 
     return {
-        "node": node_public(node),
+        "node": public_node,
         "role": role,
         "workspace": (
             {"id": workspace.id, "title": workspace.title, "is_demo": workspace.is_demo}
@@ -627,10 +664,18 @@ async def get_edge_detail(edge_id: str, session: SessionDep) -> dict[str, Any]:
     if edge.workspace_id:
         evidence_stmt = evidence_stmt.where(Edge.workspace_id == edge.workspace_id)
     evidence_rows = (await session.scalars(evidence_stmt.order_by(Edge.discovered_at.asc()))).all()
+    if edge.workspace_id:
+        from_ws, from_page = await get_node_context(session, edge.workspace_id, from_node.id)
+        to_ws, to_page = await get_node_context(session, edge.workspace_id, to_node.id)
+        from_public = node_public(from_node, ws_node=from_ws, page=from_page, local=True)
+        to_public = node_public(to_node, ws_node=to_ws, page=to_page, local=True)
+    else:
+        from_public = node_public(from_node)
+        to_public = node_public(to_node)
     return {
         "edge": edge_public(edge),
-        "from": node_public(from_node),
-        "to": node_public(to_node),
+        "from": from_public,
+        "to": to_public,
         "workspace": (
             {"id": workspace.id, "title": workspace.title, "is_demo": workspace.is_demo}
             if workspace

@@ -204,7 +204,12 @@ export function GraphCanvas() {
   // ------------------------------------------------------------ build Sigma
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || !data) return undefined;
+    if (!container || !data) {
+      if (container) container.replaceChildren();
+      graphRef.current = null;
+      edgeByKeyRef.current = new Map();
+      return undefined;
+    }
 
     setCanvasError(null);
     let positions = layoutsRef.current.get(scopeKey);
@@ -386,6 +391,7 @@ export function GraphCanvas() {
         // Camera may already be torn down.
       }
       if (sigmaRef.current === sigma) sigmaRef.current = null;
+      if (graphRef.current === built.graph) graphRef.current = null;
       sigma.kill();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- callbacks are read through refs

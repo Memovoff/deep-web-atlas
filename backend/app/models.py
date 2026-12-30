@@ -90,9 +90,18 @@ class WorkspaceNode(Base):
         String(36), ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True
     )
     role: Mapped[str] = mapped_column(String(24), default="discovered", nullable=False)
+    # Workspace-scoped presentation/context of a global entity. Global Node fields
+    # must never be overwritten by one research's crawl or manual edit.
+    title: Mapped[str | None] = mapped_column(String(500))
+    description: Mapped[str | None] = mapped_column(Text)
+    # Logical reference to sources.id; the source itself is workspace-scoped.
+    source_id: Mapped[str | None] = mapped_column(String(36))
+    confidence: Mapped[float | None] = mapped_column(Float)
+    verification_status: Mapped[str | None] = mapped_column(String(24))
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
 class Source(Base):
@@ -120,7 +129,15 @@ class Source(Base):
 
 class Page(Base):
     __tablename__ = "pages"
+    __table_args__ = (
+        Index("ix_pages_node_id", "node_id"),
+        Index("ix_pages_workspace_content_hash", "workspace_id", "content_hash"),
+        Index("ix_pages_workspace_fetched_at", "workspace_id", "fetched_at"),
+    )
 
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
     node_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True
     )
@@ -288,6 +305,51 @@ class Note(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class LegacyPage(Base):
+    """Archived pre-0.1.1 page row whose workspace could not be proven.
+
+    Kept out of all workspace APIs; data is preserved for manual inspection or
+    recovery instead of being assigned to an arbitrary research.
+    """
+
+    __tablename__ = "legacy_pages"
+
+    node_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_id: Mapped[str | None] = mapped_column(String(36))
+    requested_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    final_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    canonical_url: Mapped[str | None] = mapped_column(String(2048))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    content_type: Mapped[str | None] = mapped_column(String(120))
+    title: Mapped[str | None] = mapped_column(String(500))
+    description: Mapped[str | None] = mapped_column(Text)
+    language: Mapped[str | None] = mapped_column(String(24))
+    text_excerpt: Mapped[str | None] = mapped_column(Text)
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    word_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    outlinks_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    etag: Mapped[str | None] = mapped_column(String(300))
+    last_modified: Mapped[str | None] = mapped_column(String(120))
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    legacy_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    archived_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class LegacyNodeSnapshot(Base):
+    """Archived pre-0.1.1 mutable Node fields that lacked an unambiguous owner."""
+
+    __tablename__ = "legacy_node_snapshots"
+
+    node_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    title: Mapped[str | None] = mapped_column(String(500))
+    description: Mapped[str | None] = mapped_column(Text)
+    source_id: Mapped[str | None] = mapped_column(String(36))
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    legacy_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    archived_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
 class ProviderConfig(Base):

@@ -17,13 +17,13 @@ from typing import Any
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
 from ..enums import EdgeType, VerificationStatus
 from ..models import Node, Note, Page, Workspace, WorkspaceNode, utcnow
-from .graph import ensure_edge
+from .graph import ensure_edge, node_public
 
 MAX_AI_RESPONSE_BYTES = 512_000
 ALLOWED_RELATION_TYPES = {
@@ -182,23 +182,31 @@ class AIService:
 
     async def _load_node_context(
         self, session: AsyncSession, workspace_id: str, node_id: str
-    ) -> tuple[Workspace, Node, str]:
+    ) -> tuple[Workspace, Node, dict[str, Any], str]:
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise AIError("workspace_not_found", "Исследование не найдено", status_code=404)
-        membership = await session.get(WorkspaceNode, (workspace_id, node_id))
+        membership = await session.scalar(
+            select(WorkspaceNode).where(
+                WorkspaceNode.workspace_id == workspace_id,
+                WorkspaceNode.node_id == node_id,
+            )
+        )
         if membership is None:
             raise AIError("node_not_in_workspace", "Узел не принадлежит этому исследованию", status_code=404)
         node = await session.get(Node, node_id)
         if node is None:
             raise AIError("node_not_found", "Узел не найден", status_code=404)
-        page = await session.get(Page, node_id)
+        page = await session.scalar(
+            select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node_id)
+        )
         page_text = ""
         if page is not None and page.text_excerpt:
             page_text = page.text_excerpt[:6000]
-        elif (node.meta or {}).get("demo_excerpt"):
-            page_text = str((node.meta or {}).get("demo_excerpt"))[:6000]
-        return workspace, node, page_text
+        # Only this workspace's overlay/page is used; no global mutable Node
+        # fields or another workspace's page can enter the model context.
+        view = node_public(node, ws_node=membership, page=page, local=True)
+        return workspace, node, view, page_text
 
     # ------------------------------------------------------------- node summary
     async def analyze_node(
@@ -210,8 +218,11 @@ class AIService:
         save_note: bool = False,
     ) -> dict[str, Any]:
         self._ensure_configured()
-        workspace, node, page_text = await self._load_node_context(session, workspace_id, node_id)
-        source_text = "\n".join(part for part in (node.title, node.url, node.description, page_text) if part)
+        workspace, node, node_view, page_text = await self._load_node_context(session, workspace_id, node_id)
+        node_title = str(node_view["title"])
+        node_url = node_view.get("url")
+        node_description = node_view.get("description")
+        source_text = "\n".join(part for part in (node_title, node_url, node_description, page_text) if part)
         system_prompt = (
             "Ты — аккуратный исследовательский ассистент. Верни строго JSON-объект без markdown "
             'со схемой: {"summary": string, "key_points": string[], "topics": string[], '
@@ -221,9 +232,9 @@ class AIService:
         )
         user_prompt = (
             f"Исследование: {workspace.title}\n"
-            f"Узел: {node.title} ({node.type})\n"
-            f"URL: {node.url or 'нет'}\n"
-            f"Описание: {node.description or 'нет'}\n"
+            f"Узел: {node_title} ({node.type})\n"
+            f"URL: {node_url or 'нет'}\n"
+            f"Описание: {node_description or 'нет'}\n"
             f"Текст страницы (фрагмент):\n{page_text or '(текст отсутствует)'}\n"
         )
         raw = await self._complete_json(system_prompt, user_prompt)
@@ -285,17 +296,26 @@ class AIService:
         max_candidates: int = 20,
     ) -> dict[str, Any]:
         self._ensure_configured()
-        workspace, focus, page_text = await self._load_node_context(session, workspace_id, node_id)
+        workspace, focus, focus_view, page_text = await self._load_node_context(
+            session, workspace_id, node_id
+        )
         rows = (
             await session.execute(
-                select(Node)
+                select(Node, WorkspaceNode, Page)
                 .join(WorkspaceNode, WorkspaceNode.node_id == Node.id)
+                .outerjoin(
+                    Page,
+                    and_(Page.workspace_id == workspace_id, Page.node_id == Node.id),
+                )
                 .where(WorkspaceNode.workspace_id == workspace_id, Node.id != focus.id)
-                .order_by(Node.type.asc(), Node.updated_at.desc())
+                .order_by(Node.type.asc(), WorkspaceNode.updated_at.desc(), Node.id.asc())
                 .limit(max_candidates)
             )
         ).all()
         candidates = [row[0] for row in rows]
+        candidate_views = [
+            node_public(node, ws_node=membership, page=page, local=True) for node, membership, page in rows
+        ]
         if not candidates:
             return {
                 "node_id": focus.id,
@@ -307,12 +327,16 @@ class AIService:
                 "disclaimer": "Предложения AI являются гипотезами и требуют проверки.",
             }
 
-        focus_text = "\n".join(part for part in (focus.description, page_text) if part)
+        focus_title = str(focus_view["title"])
+        focus_url = focus_view.get("url")
+        focus_description = focus_view.get("description")
+        focus_text = "\n".join(part for part in (focus_description, page_text) if part)
         candidate_lines: list[str] = []
-        for index, candidate in enumerate(candidates, start=1):
+        for index, candidate_view in enumerate(candidate_views, start=1):
             candidate_lines.append(
-                f"[{index}] ({candidate.type}) {candidate.title} | URL: {candidate.url or 'нет'} | "
-                f"Описание: {(candidate.description or 'нет')[:400]}"
+                f"[{index}] ({candidate_view['type']}) {candidate_view['title']} | "
+                f"URL: {candidate_view.get('url') or 'нет'} | "
+                f"Описание: {(candidate_view.get('description') or 'нет')[:400]}"
             )
         system_prompt = (
             "Ты помогаешь исследователю заметить возможные смысловые связи между узлами. "
@@ -328,7 +352,7 @@ class AIService:
         )
         user_prompt = (
             f"Текст выбранного узла (для дословных цитат):\n{focus_text[:4000] or '(нет текста)'}\n\n"
-            f"Выбранный узел: {focus.title} ({focus.type}), URL: {focus.url or 'нет'}\n\n"
+            f"Выбранный узел: {focus_title} ({focus.type}), URL: {focus_url or 'нет'}\n\n"
             "Кандидаты:\n" + "\n".join(candidate_lines)
         )
         raw = await self._complete_json(system_prompt, user_prompt)
@@ -338,9 +362,9 @@ class AIService:
 
         focus_norm = " ".join(focus_text.split()).casefold()
         candidate_norms = [
-            " ".join((candidate.description or "").split()).casefold() for candidate in candidates
+            " ".join(str(view.get("description") or "").split()).casefold() for view in candidate_views
         ]
-        allowed_evidence_url = focus.url
+        allowed_evidence_url = focus_url
         rejected = 0
         accepted: list[dict[str, Any]] = []
         seen_pairs: set[tuple[int, str]] = set()
@@ -360,6 +384,7 @@ class AIService:
                 rejected += 1
                 continue
             candidate = candidates[idx - 1]
+            candidate_view = candidate_views[idx - 1]
             if candidate.id == focus.id:
                 rejected += 1
                 continue
@@ -373,7 +398,8 @@ class AIService:
             if not (in_focus or in_candidate):
                 rejected += 1
                 continue
-            evidence_url = allowed_evidence_url or candidate.url
+            candidate_url = candidate_view.get("url")
+            evidence_url = allowed_evidence_url or candidate_url
             if not evidence_url:
                 rejected += 1
                 continue
@@ -383,9 +409,9 @@ class AIService:
             accepted.append(
                 {
                     "candidate_id": candidate.id,
-                    "candidate_title": candidate.title,
-                    "candidate_type": candidate.type,
-                    "candidate_url": candidate.url,
+                    "candidate_title": candidate_view["title"],
+                    "candidate_type": candidate_view["type"],
+                    "candidate_url": candidate_url,
                     "relation_type": relation_type,
                     "proposed_edge_type": EdgeType.HYPOTHESIS.value,
                     "rationale": rationale[:600],

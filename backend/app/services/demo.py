@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..enums import EdgeType, NodeType, SourceKind, VerificationStatus
@@ -20,6 +20,7 @@ from ..models import (
     Edge,
     Node,
     Note,
+    Page,
     Source,
     Workspace,
     WorkspaceNode,
@@ -651,9 +652,10 @@ async def seed_demo(session: AsyncSession, *, reset: bool = False) -> tuple[Work
                 meta={"demo": True},
             )
             session.add(node)
-        page_excerpt = spec.get("excerpt")
+        local_source_id: str | None = None
         if spec["type"] == NodeType.PAGE.value:
             source_id = _demo_id("source", key)
+            local_source_id = source_id
             source = await session.get(Source, source_id)
             if source is None:
                 source = Source(id=source_id)
@@ -668,31 +670,32 @@ async def seed_demo(session: AsyncSession, *, reset: bool = False) -> tuple[Work
             source.content_type = "text/html"
             source.retrieved_at = now
             source.meta = {"demo": True, "disclaimer": DEMO_DISCLAIMER}
-            node.source_id = source_id
             await session.flush()
-        else:
-            node.source_id = None
 
-        node.type = spec["type"]
-        node.canonical_key = f"demo:{key}"
-        node.url = spec.get("url")
-        node.domain = spec.get("domain")
-        node.title = spec["title"]
-        node.description = spec["description"]
-        node.confidence = 1.0 if spec["role"] in {"seed", "discovered"} else 0.8
-        node.verification_status = (
+        local_confidence = 1.0 if spec["role"] in {"seed", "discovered"} else 0.8
+        local_status = (
             VerificationStatus.CONFIRMED.value
             if spec["type"] in {"DOMAIN", "PAGE", "WEBSITE"}
             else VerificationStatus.UNVERIFIED.value
         )
+        node.type = spec["type"]
+        node.canonical_key = f"demo:{key}"
+        node.url = spec.get("url")
+        node.domain = spec.get("domain")
+        # Global node is identity only; all synthetic presentation lives in the
+        # demo workspace overlay/page below.
+        if spec["type"] == NodeType.PAGE.value:
+            node.title = spec["url"]
+            node.confidence = 0.6
+            node.verification_status = VerificationStatus.UNVERIFIED.value
+        else:
+            node.title = spec["title"]
+            node.confidence = local_confidence
+            node.verification_status = local_status
+        node.description = None
+        node.source_id = None
         node.is_demo = True
-        node.meta = {
-            "demo": True,
-            "disclaimer": DEMO_DISCLAIMER,
-            "crawled": spec["type"] == NodeType.PAGE.value,
-        }
-        if page_excerpt:
-            node.meta = {**node.meta, "demo_excerpt": page_excerpt}
+        node.meta = {"demo": True}
         node.discovered_at = node.discovered_at or now
         node.updated_at = now
         demo_nodes[key] = node
@@ -703,19 +706,31 @@ async def seed_demo(session: AsyncSession, *, reset: bool = False) -> tuple[Work
             link = WorkspaceNode(workspace_id=workspace.id, node_id=node.id)
             session.add(link)
         link.role = spec["role"]
+        link.title = spec["title"]
+        link.description = spec.get("description")
+        link.source_id = local_source_id
+        link.confidence = local_confidence
+        link.verification_status = local_status
         link.tags = ["демо"]
         link.meta = {"demo": True}
         link.added_at = now
+        link.updated_at = now
         await session.flush()
 
         if spec["type"] == NodeType.PAGE.value:
-            from ..models import Page
-
             text = spec.get("excerpt", spec["description"])
-            page = await session.get(Page, node.id)
+            page = await session.scalar(
+                select(Page).where(Page.workspace_id == workspace.id, Page.node_id == node.id)
+            )
             if page is None:
-                page = Page(node_id=node.id, requested_url=spec["url"], final_url=spec["url"])
+                page = Page(
+                    workspace_id=workspace.id,
+                    node_id=node.id,
+                    requested_url=spec["url"],
+                    final_url=spec["url"],
+                )
                 session.add(page)
+            page.source_id = local_source_id
             page.requested_url = spec["url"]
             page.final_url = spec["url"]
             page.canonical_url = spec["url"]
@@ -729,7 +744,7 @@ async def seed_demo(session: AsyncSession, *, reset: bool = False) -> tuple[Work
             page.word_count = len(text.split()) if text else 0
             page.outlinks_count = 0
             page.fetched_at = now
-            page.meta = {"demo": True}
+            page.meta = {"demo": True, "disclaimer": DEMO_DISCLAIMER}
             await session.flush()
 
     for spec in _EDGES:

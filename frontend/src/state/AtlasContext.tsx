@@ -189,15 +189,22 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const match = /^\/w\/([^/]+)\/?$/.exec(location.pathname);
   const workspaceId = match ? decodeURIComponent(match[1]) : null;
   const mode: Mode = workspaceId ? 'local' : 'global';
+  const scopeKey = `${mode}:${workspaceId ?? ''}`;
 
   const [system, setSystem] = useState<SystemInfo | null>(null);
   const [systemError, setSystemError] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(true);
 
-  const [graph, setGraph] = useState<GraphResponse | null>(null);
-  const [graphLoading, setGraphLoading] = useState(false);
-  const [graphError, setGraphError] = useState<string | null>(null);
+  // Graph and dossier responses are tagged with the scope they belong to.
+  // A response for another workspace/mode is never rendered while the next one
+  // is loading, which prevents stale content from flashing across scopes.
+  const [graphState, setGraphState] = useState<{
+    scopeKey: string;
+    data: GraphResponse | null;
+    loading: boolean;
+    error: string | null;
+  }>({ scopeKey: '', data: null, loading: false, error: null });
   const [graphVersion, setGraphVersion] = useState(0);
   const graphSeq = useRef(0);
 
@@ -207,13 +214,30 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   const [selection, setSelection] = useState<Selection | null>(null);
   const [history, setHistory] = useState<Selection[]>([]);
-  const [nodeDetail, setNodeDetail] = useState<NodeDetail | null>(null);
-  const [edgeDetail, setEdgeDetail] = useState<EdgeDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailState, setDetailState] = useState<{
+    key: string;
+    nodeDetail: NodeDetail | null;
+    edgeDetail: EdgeDetail | null;
+    loading: boolean;
+    error: string | null;
+  }>({ key: '', nodeDetail: null, edgeDetail: null, loading: false, error: null });
   const [detailVersion, setDetailVersion] = useState(0);
   const detailSeq = useRef(0);
   const [focusMode, setFocusMode] = useState(true);
+  const detailKey = `${scopeKey}|${
+    selection ? `${selection.kind}:${selection.id}` : 'none'
+  }`;
+  const graphStateMatches = graphState.scopeKey === scopeKey;
+  const graph = graphStateMatches ? graphState.data : null;
+  const graphLoading = graphStateMatches ? graphState.loading : true;
+  const graphError = graphStateMatches ? graphState.error : null;
+  const detailStateMatches = detailState.key === detailKey;
+  const nodeDetail = detailStateMatches ? detailState.nodeDetail : null;
+  const edgeDetail = detailStateMatches ? detailState.edgeDetail : null;
+  const detailLoading = detailStateMatches
+    ? detailState.loading
+    : Boolean(selection && selection.kind !== 'cluster');
+  const detailError = detailStateMatches ? detailState.error : null;
 
   const [leftOpen, setLeftOpen] = useState(() => {
     const { isTablet } = readViewport();
@@ -303,8 +327,14 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   // ------------------------------------------------------------- graph loading
   useEffect(() => {
     const seq = ++graphSeq.current;
-    setGraphLoading(true);
-    setGraphError(null);
+    setGraphState((previous) => ({
+      scopeKey,
+      // Same scope (filter/version refresh): keep the sheet until the new one
+      // arrives. New scope: drop the previous workspace's graph immediately.
+      data: previous.scopeKey === scopeKey ? previous.data : null,
+      loading: true,
+      error: null,
+    }));
     const edgeTypes = filters.edgeStyles.length
       ? filters.edgeStyles.flatMap((style) => STYLE_TO_EDGE_TYPES[style] ?? [])
       : undefined;
@@ -320,28 +350,26 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
       })
       .then((result) => {
         if (seq !== graphSeq.current) return;
-        setGraph(result);
+        setGraphState({ scopeKey, data: result, loading: false, error: null });
       })
       .catch((error) => {
         if (seq !== graphSeq.current) return;
-        setGraph(null);
-        setGraphError(errorMessage(error, 'Не удалось построить граф'));
-      })
-      .finally(() => {
-        if (seq === graphSeq.current) setGraphLoading(false);
+        setGraphState({
+          scopeKey,
+          data: null,
+          loading: false,
+          error: errorMessage(error, 'Не удалось построить граф'),
+        });
       });
-  }, [mode, workspaceId, filters, groupByDomain, graphVersion]);
+  }, [scopeKey, mode, workspaceId, filters, groupByDomain, graphVersion]);
 
   // Reset selection & panels when the research scope changes.
   const previousScope = useRef<string>('');
   useEffect(() => {
-    const scope = `${mode}:${workspaceId ?? ''}`;
-    if (previousScope.current === scope) return;
-    previousScope.current = scope;
+    if (previousScope.current === scopeKey) return;
+    previousScope.current = scopeKey;
     setSelection(null);
     setHistory([]);
-    setNodeDetail(null);
-    setEdgeDetail(null);
     setActiveJob(null);
     setJobs([]);
     setNotes([]);
@@ -361,7 +389,7 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
         // ignore
       }
     }
-  }, [mode, workspaceId]);
+  }, [scopeKey, workspaceId]);
 
   // ------------------------------------------------------------ workspace data
   const workspaceSeq = useRef(0);
@@ -577,44 +605,58 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const reloadDetail = useCallback(() => setDetailVersion((value) => value + 1), []);
 
   useEffect(() => {
-    setDetailError(null);
-    if (!selection) {
+    if (!selection || selection.kind === 'cluster') {
       detailSeq.current += 1;
-      setNodeDetail(null);
-      setEdgeDetail(null);
-      setDetailLoading(false);
-      return;
-    }
-    if (selection.kind === 'cluster') {
-      detailSeq.current += 1;
-      setNodeDetail(null);
-      setEdgeDetail(null);
-      setDetailLoading(false);
+      setDetailState({
+        key: detailKey,
+        nodeDetail: null,
+        edgeDetail: null,
+        loading: false,
+        error: null,
+      });
       return;
     }
     const seq = ++detailSeq.current;
-    setDetailLoading(true);
+    setDetailState({
+      key: detailKey,
+      nodeDetail: null,
+      edgeDetail: null,
+      loading: true,
+      error: null,
+    });
     const request =
       selection.kind === 'node'
         ? api.nodeDetail(selection.id, mode === 'local' ? workspaceId : null).then((detail) => {
             if (seq !== detailSeq.current) return;
-            setNodeDetail(detail);
-            setEdgeDetail(null);
+            setDetailState({
+              key: detailKey,
+              nodeDetail: detail,
+              edgeDetail: null,
+              loading: false,
+              error: null,
+            });
           })
         : api.edgeDetail(selection.id).then((detail) => {
             if (seq !== detailSeq.current) return;
-            setEdgeDetail(detail);
-            setNodeDetail(null);
+            setDetailState({
+              key: detailKey,
+              nodeDetail: null,
+              edgeDetail: detail,
+              loading: false,
+              error: null,
+            });
           });
-    request
-      .catch((error) => {
-        if (seq !== detailSeq.current) return;
-        setDetailError(errorMessage(error, 'Не удалось загрузить объект'));
-      })
-      .finally(() => {
-        if (seq === detailSeq.current) setDetailLoading(false);
+    request.catch((error) => {
+      if (seq !== detailSeq.current) return;
+      setDetailState({
+        key: detailKey,
+        nodeDetail: null,
+        edgeDetail: null,
+        loading: false,
+        error: errorMessage(error, 'Не удалось загрузить объект'),
       });
-  }, [selection, mode, workspaceId, detailVersion]);
+    });
+  }, [selection, mode, workspaceId, detailVersion, detailKey]);
 
   // ----------------------------------------------------------------- workspace
   const createWorkspace = useCallback(

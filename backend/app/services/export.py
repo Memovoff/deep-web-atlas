@@ -16,12 +16,13 @@ from ..models import (
     Edge,
     Node,
     Note,
+    Page,
     Source,
     Workspace,
     WorkspaceNode,
     utcnow,
 )
-from .graph import edge_style, iso_utc, node_public
+from .graph import edge_style, iso_utc, node_public, page_public
 
 COVERAGE_STATEMENT = (
     "Экспорт содержит только данные, сохранённые в этом исследовании. "
@@ -50,17 +51,22 @@ async def build_export(session: AsyncSession, workspace_id: str) -> dict[str, An
             select(Node, WorkspaceNode)
             .join(WorkspaceNode, WorkspaceNode.node_id == Node.id)
             .where(WorkspaceNode.workspace_id == workspace_id)
-            .order_by(Node.type.asc(), Node.title.asc())
         )
     ).all()
+    page_rows = (await session.scalars(select(Page).where(Page.workspace_id == workspace_id))).all()
+    pages_map = {page.node_id: page for page in page_rows}
     nodes: list[dict[str, Any]] = []
     node_titles: dict[str, str] = {}
     for node, membership in node_rows:
-        payload = node_public(node)
+        page = pages_map.get(node.id)
+        payload = node_public(node, ws_node=membership, page=page, local=True)
         payload["role"] = membership.role
         payload["tags"] = membership.tags or []
+        if page is not None:
+            payload["page"] = page_public(page)
         nodes.append(payload)
-        node_titles[node.id] = node.title
+        node_titles[node.id] = payload["title"]
+    nodes.sort(key=lambda item: (str(item["type"]), str(item["title"]).casefold(), item["id"]))
 
     edge_rows = (
         await session.scalars(
@@ -133,7 +139,7 @@ async def build_export(session: AsyncSession, workspace_id: str) -> dict[str, An
                 "items": [
                     {
                         "node_id": item.node_id,
-                        "node_title": node.title,
+                        "node_title": node_titles.get(node.id, node.url or node.id),
                         "node_url": node.url,
                         "note": item.note,
                         "added_at": iso_utc(item.added_at),
@@ -275,6 +281,10 @@ def export_to_markdown(payload: dict[str, Any]) -> str:
                 )
             if node.get("description"):
                 lines.append(f"  - {node['description']}")
+            page = node.get("page")
+            if page and page.get("text_excerpt"):
+                excerpt = " ".join(str(page["text_excerpt"]).split())[:400]
+                lines.append(f"  - Фрагмент страницы: {excerpt}")
         lines.append("")
 
     lines += ["## Связи и доказательства", ""]

@@ -430,14 +430,24 @@ async def test_workspace_research_flow(client: httpx.AsyncClient) -> None:
         await client.get("/api/graph", params={"mode": "local", "workspace_id": ws2["id"]})
     ).json()
     assert len(attached_graph["nodes"]) == 1 and attached_graph["edges"] == []
-    # Global search sees real data from both workspaces and local search stays scoped.
+    # Global search only exposes global identity fields, never a workspace's
+    # local title/description. A second workspace attaching the same node does
+    # not receive the first workspace's local title/description either.
     global_search = (await client.get("/api/search", params={"q": "ВОЗДУХ", "mode": "global"})).json()
-    assert global_search["count"] >= 1
-    assert all(result["is_demo"] is False for result in global_search["results"])
+    assert global_search["count"] == 0
+    global_identity = (await client.get("/api/search", params={"q": "example.com", "mode": "global"})).json()
+    assert global_identity["count"] >= 1
+    assert all(result["is_demo"] is False for result in global_identity["results"])
     local_ws2_search = (
         await client.get("/api/search", params={"q": "воздух", "mode": "local", "workspace_id": ws2["id"]})
     ).json()
-    assert local_ws2_search["count"] == 1
+    assert local_ws2_search["count"] == 0
+    local_ws2_identity = (
+        await client.get(
+            "/api/search", params={"q": "example.com", "mode": "local", "workspace_id": ws2["id"]}
+        )
+    ).json()
+    assert local_ws2_identity["count"] == 1
 
     # Export JSON and Markdown.
     export_resp = await client.get(f"/api/workspaces/{ws_id}/export", params={"format": "json"})

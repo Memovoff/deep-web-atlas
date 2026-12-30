@@ -38,7 +38,9 @@ from ..services.graph import (
     ensure_node,
     ensure_source,
     ensure_workspace_node,
+    get_node_context,
     iso_utc,
+    load_node_contexts,
     node_public,
     safe_site,
     workspace_stats,
@@ -196,6 +198,19 @@ def _note_payload(note: Note, node_title: str | None = None, node_url: str | Non
     }
 
 
+async def _note_node_fields(
+    session: AsyncSession, workspace_id: str, node_id: str | None
+) -> tuple[str | None, str | None]:
+    if not node_id:
+        return None, None
+    node = await session.get(Node, node_id)
+    if node is None:
+        return None, None
+    ws_node, page = await get_node_context(session, workspace_id, node_id)
+    payload = node_public(node, ws_node=ws_node, page=page, local=True)
+    return payload["title"], payload["url"]
+
+
 @router.get("/workspaces/{workspace_id}/notes")
 async def list_notes(
     workspace_id: str,
@@ -203,15 +218,28 @@ async def list_notes(
     node_id: str | None = None,
 ) -> list[dict[str, Any]]:
     await get_workspace_or_404(session, workspace_id)
-    stmt = (
-        select(Note, Node.title, Node.url)
-        .outerjoin(Node, Node.id == Note.node_id)
-        .where(Note.workspace_id == workspace_id)
-    )
+    stmt = select(Note).where(Note.workspace_id == workspace_id)
     if node_id:
         stmt = stmt.where(Note.node_id == node_id)
-    rows = (await session.execute(stmt.order_by(Note.updated_at.desc(), Note.id.asc()))).all()
-    return [_note_payload(note, title, url) for note, title, url in rows]
+    notes = (await session.scalars(stmt.order_by(Note.updated_at.desc(), Note.id.asc()))).all()
+    node_ids = [note.node_id for note in notes if note.node_id]
+    contexts = await load_node_contexts(session, workspace_id, node_ids)
+    nodes: dict[str, Node] = {}
+    if node_ids:
+        rows = (await session.scalars(select(Node).where(Node.id.in_(node_ids)))).all()
+        nodes = {node.id: node for node in rows}
+    payloads: list[dict[str, Any]] = []
+    for note in notes:
+        title: str | None = None
+        url: str | None = None
+        if note.node_id and note.node_id in nodes:
+            node = nodes[note.node_id]
+            ws_node, page = contexts.get(note.node_id, (None, None))
+            public = node_public(node, ws_node=ws_node, page=page, local=True)
+            title = public["title"]
+            url = public["url"]
+        payloads.append(_note_payload(note, title, url))
+    return payloads
 
 
 @router.post("/workspaces/{workspace_id}/notes", status_code=status.HTTP_201_CREATED)
@@ -238,7 +266,13 @@ async def create_note(workspace_id: str, body: NoteCreate, session: SessionDep) 
     workspace.updated_at = now
     await session.commit()
     await session.refresh(note)
-    return _note_payload(note, node.title if node else None, node.url if node else None)
+    title: str | None = None
+    url: str | None = None
+    if node is not None:
+        ws_node, page = await get_node_context(session, workspace_id, node.id)
+        public = node_public(node, ws_node=ws_node, page=page, local=True)
+        title, url = public["title"], public["url"]
+    return _note_payload(note, title, url)
 
 
 async def _get_note_or_404(session: AsyncSession, note_id: str) -> Note:
@@ -257,8 +291,8 @@ async def update_note(note_id: str, body: NoteUpdate, session: SessionDep) -> di
     note.updated_at = utcnow()
     await session.commit()
     await session.refresh(note)
-    node = await session.get(Node, note.node_id) if note.node_id else None
-    return _note_payload(note, node.title if node else None, node.url if node else None)
+    title, url = await _note_node_fields(session, note.workspace_id, note.node_id)
+    return _note_payload(note, title, url)
 
 
 @router.delete("/notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -281,6 +315,31 @@ async def _collection_payload(session: AsyncSession, collection: Collection) -> 
             .order_by(CollectionItem.added_at.desc())
         )
     ).all()
+    workspace_id = collection.workspace_id
+    contexts = (
+        await load_node_contexts(session, workspace_id, [node.id for _, node in rows]) if workspace_id else {}
+    )
+    items: list[dict[str, Any]] = []
+    for item, node in rows:
+        ws_node, page = contexts.get(node.id, (None, None))
+        public = node_public(
+            node,
+            ws_node=ws_node,
+            page=page,
+            local=bool(workspace_id),
+        )
+        items.append(
+            {
+                "node_id": item.node_id,
+                "title": public["title"],
+                "type": public["type"],
+                "url": public["url"],
+                "is_demo": public["is_demo"],
+                "verification_status": public["verification_status"],
+                "note": item.note,
+                "added_at": iso_utc(item.added_at),
+            }
+        )
     return {
         "id": collection.id,
         "workspace_id": collection.workspace_id,
@@ -289,19 +348,7 @@ async def _collection_payload(session: AsyncSession, collection: Collection) -> 
         "is_default": collection.is_default,
         "created_at": iso_utc(collection.created_at),
         "updated_at": iso_utc(collection.updated_at),
-        "items": [
-            {
-                "node_id": item.node_id,
-                "title": node.title,
-                "type": node.type,
-                "url": node.url,
-                "is_demo": node.is_demo,
-                "verification_status": node.verification_status,
-                "note": item.note,
-                "added_at": iso_utc(item.added_at),
-            }
-            for item, node in rows
-        ],
+        "items": items,
     }
 
 
@@ -457,6 +504,7 @@ async def create_manual_node(
             domain = safe_site(normalized_url)
         canonical_key = f"{node_type.value.lower()}:{body.title.strip().casefold()}"
 
+    input_description = (body.description or "").strip() or None
     node, created = await ensure_node(
         session,
         type=node_type,
@@ -464,24 +512,45 @@ async def create_manual_node(
         title=body.title,
         url=normalized_url,
         domain=domain,
-        description=(body.description or "").strip() or None,
+        description=input_description,
         confidence=0.7,
         verification_status=VerificationStatus.UNVERIFIED,
         is_demo=False,
         meta={"manual": True, **({"crawled": False} if node_type == NodeType.PAGE else {})},
     )
-    if not created:
-        if node.is_demo:
-            raise HTTPException(status_code=409, detail="Нельзя изменять демо-узел")
-        if body.description and not node.description:
-            node.description = body.description.strip()
-        # An existing node keeps its established title/description: re-adding the
-        # same canonical URL or topic simply attaches it to the workspace.
-        if node_type == NodeType.DOMAIN and not node.url and normalized_url:
-            node.url = normalized_url
-        node.updated_at = utcnow()
+    if not created and node.is_demo:
+        raise HTTPException(status_code=409, detail="Нельзя изменять демо-узел")
+    if node_type == NodeType.DOMAIN and not node.url and normalized_url:
+        node.url = normalized_url
     role = "discovered" if node_type == NodeType.PAGE else "manual"
-    membership, _ = await ensure_workspace_node(session, workspace.id, node.id, role=role)
+    membership = await session.scalar(
+        select(WorkspaceNode).where(
+            WorkspaceNode.workspace_id == workspace.id,
+            WorkspaceNode.node_id == node.id,
+        )
+    )
+    if membership is None:
+        membership, _ = await ensure_workspace_node(
+            session,
+            workspace.id,
+            node.id,
+            role=role,
+            title=body.title,
+            description=input_description,
+            confidence=0.7,
+            verification_status=VerificationStatus.UNVERIFIED,
+            meta={"manual": True, **({"crawled": False} if node_type == NodeType.PAGE else {})},
+        )
+    else:
+        # Existing membership keeps its established title/description: re-adding
+        # the same entity in this workspace only fills a missing description.
+        if input_description and not membership.description:
+            membership.description = input_description
+            membership.updated_at = utcnow()
+        if membership.confidence is None:
+            membership.confidence = 0.7
+        if membership.verification_status is None:
+            membership.verification_status = VerificationStatus.UNVERIFIED.value
     if normalized_url:
         source = await ensure_source(
             session,
@@ -489,18 +558,23 @@ async def create_manual_node(
             node_id=node.id,
             kind=SourceKind.MANUAL_URL,
             url=normalized_url,
-            title=node.title,
+            title=membership.title or body.title,
             status="manual",
             http_status=None,
             content_type=None,
             meta={"manual": True},
         )
-        if not node.source_id:
-            node.source_id = source.id
+        if membership.source_id is None:
+            membership.source_id = source.id
     workspace.updated_at = utcnow()
     await session.commit()
     await session.refresh(node)
-    return {"node": node_public(node), "created": created, "role": membership.role}
+    _, page = await get_node_context(session, workspace.id, node.id)
+    return {
+        "node": node_public(node, ws_node=membership, page=page, local=True),
+        "created": created,
+        "role": membership.role,
+    }
 
 
 @router.post("/workspaces/{workspace_id}/nodes/{node_id}/attach")
@@ -510,7 +584,14 @@ async def attach_node(workspace_id: str, node_id: str, session: SessionDep) -> d
     node = await session.get(Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="Узел не найден")
-    membership, created = await ensure_workspace_node(session, workspace.id, node.id, role="saved")
+    membership, created = await ensure_workspace_node(
+        session,
+        workspace.id,
+        node.id,
+        role="saved",
+        confidence=node.confidence,
+        verification_status=node.verification_status,
+    )
     workspace.updated_at = utcnow()
     await session.commit()
     return {

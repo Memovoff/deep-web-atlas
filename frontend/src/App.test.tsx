@@ -24,7 +24,7 @@ const ISO = '2026-12-20T10:00:00Z';
 
 const systemFixture: SystemInfo = {
   app_name: 'DEEP WEB ATLAS',
-  version: '0.1.0-mvp',
+  version: '0.1.1',
   environment: 'test',
   database: 'sqlite',
   ai: {
@@ -256,19 +256,32 @@ function baseEdges(workspaceId: string, isDemo: boolean): GraphEdge[] {
   ];
 }
 
+interface FakeWorkspaceContent {
+  titleSuffix?: string;
+  excerpt?: string;
+}
+
 interface FakeState {
   workspaces: Workspace[];
   edges: GraphEdge[];
   calls: { method: string; url: string; body?: unknown }[];
   jobStatus: 'running' | 'paused';
+  workspaceContent: Record<string, FakeWorkspaceContent>;
+  nodeDetailDelayMs: Record<string, number>;
 }
 
-function createFakeApi() {
+function createFakeApi(options?: {
+  extraWorkspaces?: Workspace[];
+  workspaceContent?: Record<string, FakeWorkspaceContent>;
+  nodeDetailDelayMs?: Record<string, number>;
+}) {
   const state: FakeState = {
-    workspaces: [ownWorkspace, demoWorkspace],
+    workspaces: [ownWorkspace, demoWorkspace, ...(options?.extraWorkspaces ?? [])],
     edges: baseEdges('ws-1', false),
     calls: [],
     jobStatus: 'running',
+    workspaceContent: options?.workspaceContent ?? {},
+    nodeDetailDelayMs: options?.nodeDetailDelayMs ?? {},
   };
 
   const json = (body: unknown, status = 200) =>
@@ -323,8 +336,16 @@ function createFakeApi() {
 
   function nodeDetail(id: string, workspaceId: string | null): NodeDetail | null {
     const isDemoWs = workspaceId === 'demo-atlas-workspace';
-    const node = baseNodes(isDemoWs).find((item) => item.id === id);
-    if (!node) return null;
+    const baseNode = baseNodes(isDemoWs).find((item) => item.id === id);
+    if (!baseNode) return null;
+    const content = workspaceId ? state.workspaceContent[workspaceId] : undefined;
+    const node = content
+      ? {
+          ...baseNode,
+          title: `${baseNode.title}${content.titleSuffix ?? ''}`,
+          description: content.excerpt ?? baseNode.description,
+        }
+      : baseNode;
     const ws = state.workspaces.find((item) => item.id === workspaceId);
     const edges = state.edges
       .filter((edge) => edge.workspace_id === workspaceId && (edge.from_node_id === id || edge.to_node_id === id))
@@ -362,6 +383,7 @@ function createFakeApi() {
               description: node.description,
               language: 'ru',
               text_excerpt:
+                content?.excerpt ??
                 'Реестр содержит открытые наблюдения за температурой и осадками. Данные доступны по лицензии, описанной в методике измерений.',
               word_count: 14,
               outlinks_count: 2,
@@ -485,10 +507,18 @@ function createFakeApi() {
     if (method === 'GET' && path === '/api/workspaces/demo-atlas-workspace/collections') {
       return json([]);
     }
+    if (method === 'GET' && /^\/api\/workspaces\/[^/]+\/(jobs|notes|collections)$/.test(path)) {
+      return json([]);
+    }
 
     const nodeMatch = /^\/api\/nodes\/([^/]+)$/.exec(path);
     if (method === 'GET' && nodeMatch) {
-      const detail = nodeDetail(decodeURIComponent(nodeMatch[1]), url.searchParams.get('workspace_id'));
+      const requestedWorkspace = url.searchParams.get('workspace_id');
+      const delay = requestedWorkspace ? state.nodeDetailDelayMs[requestedWorkspace] : undefined;
+      if (delay) {
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
+      const detail = nodeDetail(decodeURIComponent(nodeMatch[1]), requestedWorkspace);
       return detail ? json(detail) : json({ detail: 'Узел не найден' }, 404);
     }
     const edgeMatch = /^\/api\/edges\/([^/]+)$/.exec(path);
@@ -822,6 +852,69 @@ describe('DEEP WEB ATLAS interface', () => {
       expect(screen.queryByRole('complementary', { name: 'Досье объекта' })).not.toBeInTheDocument(),
     );
     expect(screen.queryByRole('button', { name: 'Закрыть панель' })).not.toBeInTheDocument();
+  });
+
+  it('does not leak stale dossier content when switching research workspaces or going global', async () => {
+    const user = userEvent.setup();
+    const secondWorkspace = makeWorkspace({
+      id: 'ws-2',
+      title: 'Второе исследование',
+      seed_url: 'https://second.example/',
+    });
+    createFakeApi({
+      extraWorkspaces: [secondWorkspace],
+      workspaceContent: {
+        'ws-1': { titleSuffix: ' — A', excerpt: 'CONTENT_A только первое исследование' },
+        'ws-2': { titleSuffix: ' — B', excerpt: 'CONTENT_B только второе исследование' },
+      },
+      nodeDetailDelayMs: { 'ws-2': 80 },
+    });
+    renderAt('/w/ws-1');
+
+    await screen.findByRole('heading', { name: 'Климатические данные', level: 1 });
+    await user.click(screen.getByRole('tab', { name: 'Слои' }));
+    await user.click(await screen.findByRole('button', { name: /Публичный реестр климатических данных/ }));
+
+    const dossier = screen.getByRole('complementary', { name: 'Досье объекта' });
+    expect(
+      await within(dossier).findByRole('heading', {
+        name: 'Публичный реестр климатических данных — A',
+      }),
+    ).toBeInTheDocument();
+    expect(within(dossier).getAllByText(/CONTENT_A/).length).toBeGreaterThan(0);
+
+    await user.click(screen.getByRole('tab', { name: 'Исследования' }));
+    const secondWorkspaceButton = (await screen.findByText('Второе исследование')).closest('button');
+    expect(secondWorkspaceButton).not.toBeNull();
+    await user.click(secondWorkspaceButton!);
+
+    await waitFor(() => expect(screen.queryByText(/CONTENT_A/)).not.toBeInTheDocument());
+    expect(screen.queryByRole('heading', { name: /— A/ })).not.toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Второе исследование', level: 1 })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Слои' }));
+    await user.click(
+      await within(screen.getByRole('complementary', { name: 'Журнал исследования' })).findByRole(
+        'button',
+        { name: /Публичный реестр климатических данных/ },
+      ),
+    );
+
+    const dossierB = screen.getByRole('complementary', { name: 'Досье объекта' });
+    expect(within(dossierB).queryByText(/CONTENT_A/)).not.toBeInTheDocument();
+    expect(within(dossierB).getByLabelText('Загружаем досье')).toBeInTheDocument();
+    expect(
+      await within(dossierB).findByRole('heading', {
+        name: 'Публичный реестр климатических данных — B',
+      }),
+    ).toBeInTheDocument();
+    expect(within(dossierB).getAllByText(/CONTENT_B/).length).toBeGreaterThan(0);
+    expect(within(dossierB).queryByText(/CONTENT_A/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Глобальный' }));
+    await waitFor(() => expect(screen.queryByText(/CONTENT_B/)).not.toBeInTheDocument());
+    expect(await screen.findByRole('heading', { name: 'Глобальный атлас', level: 1 })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /— B/ })).not.toBeInTheDocument();
   });
 
   it('opens the system dialog with honest capability limits', async () => {

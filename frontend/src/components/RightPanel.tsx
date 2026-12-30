@@ -34,6 +34,8 @@ export function RightPanel() {
     detailLoading,
     detailError,
     graph,
+    mode,
+    workspaceId,
     canGoBack,
     goBack,
     closeRight,
@@ -96,7 +98,10 @@ export function RightPanel() {
 
         {selection?.kind === 'cluster' &&
           (cluster ? (
-            <ClusterDossier key={cluster.id} cluster={cluster} />
+            <ClusterDossier
+              key={`${mode}:${workspaceId ?? ''}:${cluster.id}`}
+              cluster={cluster}
+            />
           ) : (
             <div className="dossier dossier--empty">
               <div className="dossier-empty__intro">
@@ -117,8 +122,18 @@ export function RightPanel() {
 
         {selection && selection.kind !== 'cluster' && (
           <>
-            {nodeDetailMatches && <NodeDossier key={nodeDetailMatches.node.id} detail={nodeDetailMatches} />}
-            {edgeDetailMatches && <EdgeDossier key={edgeDetailMatches.edge.id} detail={edgeDetailMatches} />}
+            {nodeDetailMatches && (
+              <NodeDossier
+                key={`${mode}:${workspaceId ?? ''}:${nodeDetailMatches.node.id}`}
+                detail={nodeDetailMatches}
+              />
+            )}
+            {edgeDetailMatches && (
+              <EdgeDossier
+                key={`${edgeDetailMatches.workspace?.id ?? ''}:${edgeDetailMatches.edge.id}`}
+                detail={edgeDetailMatches}
+              />
+            )}
             {!hasDetail && (detailLoading || !detailError) && <DetailSkeleton />}
             {!hasDetail && !detailLoading && detailError && (
               <div className="dossier dossier--empty">

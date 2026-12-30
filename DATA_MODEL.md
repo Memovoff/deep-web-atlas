@@ -1,33 +1,47 @@
 # Модель данных DEEP WEB ATLAS
 
-СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2 (`backend/app/models.py`),
-миграции — Alembic (`backend/alembic/versions/0001_initial_schema.py`). Все идентификаторы — UUID-строки (36
-символов), кроме автоинкрементного `crawl_events.id`. Даты — naive UTC в БД, в API — ISO-8601 со суффиксом `Z`.
+Версия схемы: **0.1.1** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages`).
+СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2
+(`backend/app/models.py`). Все идентификаторы — UUID-строки (36 символов), кроме автоинкрементного
+`crawl_events.id`. Даты — naive UTC в БД, в API — ISO-8601 с суффиксом `Z`.
 
 ## 1. Общая картина
 
 ```text
 Workspace 1──* WorkspaceNode *──1 Node
-    │                              ├──1 Page (для PAGE)
-    │                              ├──* Source
-    │                              └──* Edge (from/to)
+    │                              ├──* Page (workspace-scoped, PK: workspace_id + node_id)
+    │                              ├──* Source (workspace-scoped)
+    │                              └──* Edge (from/to, workspace-scoped)
     ├──* Edge (workspace-scoped)
     ├──* Source (workspace-scoped)
     ├──* CrawlJob 1──* CrawlTask
-    │                  └──1 CrawlEvent (через job)
+    │                  └──* CrawlEvent (через job)
     ├──* Note (опц. node_id)
     └──* Collection 1──* CollectionItem *──1 Node
+
+LegacyPage, LegacyNodeSnapshot — архив записей 0.1.0 без доказанного workspace (в API не отдаются)
 ```
 
-- **Узлы (`nodes`) — глобальные сущности атласа.** Канонический ключ (`canonical_key`) уникален: один и тот же
-  URL/домен/сущность переиспользуются разными исследованиями.
-- **Связи (`edges`) и источники (`sources`) принадлежат рабочей области** (`workspace_id`). Один и тот же
-  факт в разных исследованиях имеет отдельные доказательства и статусы проверки.
-- **Членство (`workspace_nodes`)** связывает узел с исследованием и хранит роль (`seed`, `discovered`, `manual`,
-  `saved`).
-- **Удаление рабочей области** каскадно удаляет её `workspace_nodes`, `edges`, `sources`, `crawl_jobs` (и их
-  задачи/события), `notes`, `collections` (и элементы). Сами узлы и страницы остаются в атласе. Для удаления
-  сиротских узлов пока нет автоматической очистки (осознанно: узлы общие).
+- **`Node` — только глобальная сущность/идентичность.** Канонический ключ (`canonical_key`) уникален:
+  один URL/домен/сущность переиспользуется разными исследованиями. `title` для `PAGE` — нейтральный URL
+  (для смысловых узлов — каноническое имя сущности), `description` и `source_id` у новых и мигрированных
+  узлов пусты, `meta` содержит только статические признаки (например, `{"demo": true}`). Обход, ручные
+  описания и AI больше не изменяют глобальные поля `Node`.
+- **`WorkspaceNode` — членство и контекст узла в конкретном исследовании.** Хранит роль, теги,
+  `meta`, а также `title`, `description`, `source_id`, `confidence`, `verification_status`, `updated_at`.
+  Это позволяет одному и тому же глобальному узлу выглядеть и иметь метаданные по-разному в разных
+  исследованиях без дублирования `Node`.
+- **`Page` — извлечённое содержимое страницы, изолированное по workspace.** Составной первичный ключ
+  `(workspace_id, node_id)`. Один `Node` может иметь независимые строки `Page` в разных исследованиях;
+  повторный обход меняет только строку своего исследования.
+- **`Source` и `Edge` принадлежат рабочей области** (`workspace_id`). Один и тот же факт в разных
+  исследованиях имеет отдельные источники, доказательства и статусы проверки.
+- **Удаление рабочей области** каскадно удаляет её `workspace_nodes`, `pages`, `edges`, `sources`,
+  `crawl_jobs` (и их задачи/события), `notes`, `collections` (и элементы). Общие `nodes` не удаляются;
+  автоматической очистки сиротских узлов нет (осознанно: узлы общие). Удаление одной работы не повреждает
+  данные другой.
+- **Legacy-таблицы** (`legacy_pages`, `legacy_node_snapshots`) сохраняют старые записи, происхождение
+  которых невозможно доказать. Они не участвуют в API графа/поиска/AI/экспорта.
 
 ## 2. Перечисления (`app/enums.py`)
 
@@ -35,7 +49,7 @@ Workspace 1──* WorkspaceNode *──1 Node
 | --- | --- | --- |
 | `NodeType` | `PAGE`, `DOMAIN`, `WEBSITE`, `TOPIC`, `PROJECT`, `ORGANIZATION`, `COMMUNITY`, `PERSON`, `CLUSTER` | `CLUSTER` существует только в агрегированном ответе `/api/graph?group=true`, в БД не сохраняется |
 | `EdgeType` | `LINKS_TO`, `SAME_DOMAIN`, `MENTIONS`, `ABOUT`, `AUTHORED_BY`, `REFERENCES`, `RELATED_TO`, `HYPOTHESIS` | `LINKS_TO`/`SAME_DOMAIN` создаёт только краулер |
-| `VerificationStatus` | `confirmed`, `unverified`, `hypothesis`, `rejected` | хранится в колонке `edges.status` |
+| `VerificationStatus` | `confirmed`, `unverified`, `hypothesis`, `rejected` | хранится в `edges.status` и в контексте `workspace_nodes.verification_status` |
 | `JobStatus` | `queued`, `running`, `paused`, `completed`, `failed`, `cancelled` | |
 | `TaskStatus` | `queued`, `running`, `fetched`, `skipped`, `error` | |
 | `WorkspaceNodeRole` | `seed`, `discovered`, `manual`, `saved` | |
@@ -53,6 +67,9 @@ Workspace 1──* WorkspaceNode *──1 Node
 
 ## 3. Таблицы
 
+Всего в метаданных SQLAlchemy **15 таблиц**: 13 рабочих/служебных (включая `provider_configs`) и 2
+legacy-архива.
+
 ### 3.1 `workspaces`
 | Поле | Тип | Примечание |
 | --- | --- | --- |
@@ -66,7 +83,7 @@ Workspace 1──* WorkspaceNode *──1 Node
 | `tags` | JSON | список строк |
 | `created_at` / `updated_at` | DateTime | |
 
-### 3.2 `nodes`
+### 3.2 `nodes` — глобальная идентичность
 | Поле | Тип | Примечание |
 | --- | --- | --- |
 | `id` | String(36) PK | |
@@ -74,25 +91,59 @@ Workspace 1──* WorkspaceNode *──1 Node
 | `canonical_key` | String(2200) UNIQUE NOT NULL | PAGE — нормализованный URL; DOMAIN — `domain:<site>`; смысловые — `<type>:<title.casefold()>` |
 | `url` | String(2048) | |
 | `domain` | String(255), индекс | site-домен (eTLD+1-подобный, см. `services/urls.py`) |
-| `title` | String(500) | |
-| `description` | Text | |
-| `source_id` | String(36) | основной источник (без FK для гибкости) |
-| `confidence` | Float | 0..1; краудер: PAGE 1.0 (загруженные) / 0.6 (найденные цели), смысловые вручную — 0.7 |
-| `verification_status` | String(24) | `confirmed` для узлов обхода |
+| `title` | String(500) | для `PAGE` — нейтральный URL; для смысловых — каноническое имя |
+| `description` | Text | в 0.1.1 не заполняется локальными данными; старые значения перенесены/архивированы миграцией |
+| `source_id` | String(36) | в 0.1.1 не используется для локального контекста; очищен миграцией |
+| `confidence` | Float | глобальное значение по умолчанию; для `PAGE` — 0.6 |
+| `verification_status` | String(24) | глобальное значение по умолчанию; для `PAGE` — `unverified` |
 | `is_demo` | Boolean, индекс | |
-| `meta` | JSON | `crawled`, `site_name`, `author`, `last_fetched_at`, `http_status`, `language`, `canonical_url`, `duplicate_of`, `manual`, `first_seen_from`, … |
-| `discovered_at` / `updated_at` | DateTime | `updated_at` индексирован |
+| `meta` | JSON | только статические/демо-признаки (`{"demo": true}`); локальные метаданные — в `WorkspaceNode`/`Page` |
+| `discovered_at` / `updated_at` | DateTime | `updated_at` индексирован; обход не перезаписывает его у существующего глобального узла |
 
 Индексы: `ix_nodes_type`, `ix_nodes_domain`, `ix_nodes_is_demo`, `ix_nodes_updated_at`; в PostgreSQL
 дополнительно GIN `ix_nodes_fts` (задел под полнотекстовый поиск).
 
-### 3.3 `workspace_nodes`
-Составной PK `(workspace_id, node_id)`; FK на `workspaces.id` и `nodes.id` с `ON DELETE CASCADE`; поля `role`,
-`tags` (JSON), `meta` (JSON), `added_at`. Индекс `ix_workspace_nodes_node_id`.
-Роль выставляется при создании: корневая страница обхода — `seed`, обнаруженные — `discovered`, ручные
-смысловые — `manual`, привязанные из глобального атласа — `saved`.
+### 3.3 `workspace_nodes` — членство и контекст в исследовании
+Составной PK `(workspace_id, node_id)`; FK на `workspaces.id` и `nodes.id` с `ON DELETE CASCADE`;
+индекс `ix_workspace_nodes_node_id`.
 
-### 3.4 `edges`
+| Поле | Примечание |
+| --- | --- |
+| `role` | `seed` / `discovered` / `manual` / `saved` |
+| `title`, `description` | локальные заголовок/описание (для PAGE с `Page` заголовок/описание берутся из `Page`) |
+| `source_id` | логическая ссылка на `sources.id` (источник этой рабочей области; без FK, чтобы не создавать цикл) |
+| `confidence`, `verification_status` | локальные значения; для `PAGE` обновляются обходом только своего исследования |
+| `tags`, `meta` | локальные теги и метаданные (например, `crawled`, `first_seen_from`, `demo`, `kind`) |
+| `added_at`, `updated_at` | время добавления и последнего локального обновления контекста |
+
+### 3.4 `pages` — содержимое страницы в разрезе исследования
+Составной PK `(workspace_id, node_id)`: одна актуальная запись страницы на пару «исследование + узел».
+FK `workspace_id → workspaces.id ON DELETE CASCADE`, `node_id → nodes.id ON DELETE CASCADE`.
+Индексы: `ix_pages_node_id`, `ix_pages_workspace_content_hash (workspace_id, content_hash)`,
+`ix_pages_workspace_fetched_at (workspace_id, fetched_at)`.
+
+Поля: `source_id` (логическая ссылка на источник обхода этой рабочей области), `requested_url`,
+`final_url`, `canonical_url`, `http_status`, `content_type`, `title`, `description`, `language`,
+`text_excerpt` (выдержка текста; до 4000 символов отдаётся в API), `content_hash` (SHA-256
+нормализованного текста), `word_count`, `outlinks_count`, `fetched_at`, `etag`, `last_modified`, `meta`.
+`meta` хранит локальные `duplicate_of`, `site_name`, `author`, `demo`/`disclaimer`. Полный HTML не
+хранится.
+
+- Повторный обход в workspace A обновляет только `(A, node_id)`; строка `(B, node_id)` не меняется.
+- Дедупликация по `content_hash` (при ≥ 30 словах) ищет совпадения **только в том же `workspace_id`**.
+- Удаление исследования удаляет его `pages`; строка другого исследования и общий `Node` сохраняются.
+- Для отсутствующей локальной `Page` API использует нейтральный fallback (заголовок из `WorkspaceNode`
+  или URL глобального `Node`, описание `null`), не подставляя содержимое другого исследования.
+
+### 3.5 `sources`
+`id` PK; `workspace_id`, `node_id` (FK с `ON DELETE CASCADE`); уникальность `(workspace_id, node_id, kind)`.
+Поля: `kind` (`crawl` / `manual_url` / `search` / `ai` / `demo`), `url`, `title`, `status`
+(`retrieved`, `manual`), `http_status`, `content_type`, `retrieved_at`, `meta`.
+Для страниц обхода источник обновляется при повторной загрузке только в своей рабочей области (тот же
+`workspace_id`, `node_id`, `kind=crawl`). Локальное досье отдаёт источники только выбранного
+`workspace_id`; глобальное досье не показывает источники исследований.
+
+### 3.6 `edges`
 | Поле | Тип | Примечание |
 | --- | --- | --- |
 | `id` | String(36) PK | |
@@ -105,146 +156,142 @@ Workspace 1──* WorkspaceNode *──1 Node
 | `confidence` | Float | 0..1 |
 | `status` (Python: `verification_status`) | String(24) NOT NULL | `confirmed` / `unverified` / `hypothesis` / `rejected` |
 | `workspace_id` | String(36) FK → `workspaces.id` ON DELETE CASCADE | |
-| `meta` | JSON | `anchor`, `is_external`, `manual`, `created_by`, `demo`, `ai_rationale`, `ai_evidence_quote`, `ai_suggested_type`, `requires_verification`, `verification_history`, … |
+| `meta` | JSON | `anchor`, `is_external`, `manual`, `created_by`, `demo`, `ai`-поля, `requires_verification`, `verification_history`, … |
 
 Ограничения и индексы: `UNIQUE (workspace_id, from_node_id, to_node_id, type, evidence_url)`
-(`uq_edges_identity`) — одна и та же связь с тем же доказательством не дублируется; индексы по `from_node_id`,
-`to_node_id`, `type`, `workspace_id`.
-
-**Семантика статусов:**
-- `LINKS_TO`: `confirmed` (ссылка найдена в HTML и подтверждена первоисточником автоматически).
-- `SAME_DOMAIN`: `confirmed` (структурный факт принадлежности домену).
-- Ручные смысловые связи: `unverified` по умолчанию; `HYPOTHESIS` — всегда `hypothesis`; пользователь может
-  перевести в любой статус, каждый переход пишется в `meta.verification_history`
-  (`{from, to, at, note}`; хранится последние 20 записей).
-- AI-связи: `hypothesis`, `detection_method="ai_analysis"`, `confidence` 0.05–0.45,
-  `meta.requires_verification=true`; дубликат (тот же `from/to/type/evidence_url`) переиспользуется.
-
-### 3.5 `sources`
-| Поле | Примечание |
-| --- | --- |
-| `id` PK | |
-| `workspace_id`, `node_id` | FK с ON DELETE CASCADE; уникальность `(workspace_id, node_id, kind)` |
-| `kind` | `crawl` / `manual_url` / `search` / `ai` / `demo` |
-| `url`, `title`, `status` (`retrieved`, `manual`), `http_status`, `content_type`, `retrieved_at`, `meta` | |
-
-Для страниц обхода источник обновляется при повторной загрузке (тот же `kind=crawl` и узел).
-
-### 3.6 `pages`
-1:1 с узлом типа `PAGE` (`node_id` PK, FK → `nodes.id` ON DELETE CASCADE). Хранит извлечённое содержимое:
-`source_id`, `requested_url`, `final_url`, `canonical_url`, `http_status`, `content_type`, `title`,
-`description`, `language`, `text_excerpt` (выдержка текста, до 4000 символов отдаётся в API), `content_hash`
-(SHA-256 нормализованного текста для дедупликации), `word_count`, `outlinks_count`, `fetched_at`, `etag`,
-`last_modified`, `meta`. Полный HTML не хранится — только извлечённые данные (снижение риска XSS и объёма).
+(`uq_edges_identity`); индексы по `from_node_id`, `to_node_id`, `type`, `workspace_id`.
+Семантика статусов прежняя: `LINKS_TO`/`SAME_DOMAIN` — `confirmed`; ручные — `unverified`, `HYPOTHESIS`
+— `hypothesis`; AI-связи — `HYPOTHESIS`/`ai_analysis`/уверенность 0.05–0.45/`requires_verification=true`.
 
 ### 3.7 Задания обхода: `crawl_jobs`, `crawl_tasks`, `crawl_events`
-
-**`crawl_jobs`**: `id`, `workspace_id` (FK CASCADE, индекс), `root_url`, `status`, `max_depth`, `max_pages`,
-`max_pages_per_domain`, `follow_external`, `request_delay_ms`, счётчики `pages_fetched`, `pages_failed`,
-`pages_skipped`, `nodes_discovered`, `error` (текст внутренней ошибки задания), `config` (JSON), `created_at`,
-`started_at`, `finished_at`, `updated_at`. В одной рабочей области допускается не более одного задания в
-статусе `queued`/`running`/`paused` (проверка в API).
-
-**`crawl_tasks`**: `id`, `job_id` (FK CASCADE), `url`, `normalized_url`, `url_hash` (SHA-256), `domain`, `depth`,
-`parent_url`, `status`, `error`, `discovered_at`, `processed_at`. Уникальность `(job_id, url_hash)`
-(`uq_crawl_tasks_job_url`) — одна страница не ставится в очередь дважды; индексы `(job_id, status)`,
-`(job_id, domain)`.
-
-**`crawl_events`**: `id` (autoincrement), `job_id` (FK CASCADE), `level` (`info`/`warning`/`error`),
-`event_type` (`job_created`, `job_started`, `job_paused`, `job_resumed`, `page_fetched`, `page_skipped`,
-`page_error`, `persist_error`, `job_completed`, `job_failed`, `job_cancelled`, …), `message`, `data` (JSON),
-`created_at`. Индекс `(job_id, id)`. API отдаёт последние 200 событий в хронологическом порядке.
+Без изменений по полям относительно 0.1.0:
+- **`crawl_jobs`**: `workspace_id` (FK CASCADE, индекс), `root_url`, `status`, лимиты, счётчики, `error`,
+  `config`, даты; не более одного активного/приостановленного задания на рабочую область (проверка в API).
+- **`crawl_tasks`**: `job_id` (FK CASCADE), URL/normalized/url_hash/domain/depth/parent_url/status/error,
+  даты; уникальность `(job_id, url_hash)`, индексы `(job_id, status)`, `(job_id, domain)`.
+- **`crawl_events`**: `id` autoincrement, `job_id` (FK CASCADE), `level`, `event_type`, `message`,
+  `data`, `created_at`; индекс `(job_id, id)`.
 
 ### 3.8 Заметки и коллекции
+- **`notes`**: `id`, `workspace_id` (FK CASCADE), `node_id` (FK CASCADE, nullable), `body` (≤ 8000),
+  даты; индекс `(workspace_id, node_id)`. Заголовок узла в API заметок берётся из контекста этой
+  рабочей области, а не из глобального `Node`.
+- **`collections`**: `id`, `workspace_id` (FK CASCADE), `name`, `description`, `is_default`, даты;
+  при создании исследования создаётся «Избранное».
+- **`collection_items`**: PK `(collection_id, node_id)`; FK CASCADE; `note`, `added_at`. Названия и
+  статусы узлов в ответе коллекции берутся из контекста её рабочей области.
 
-**`notes`**: `id`, `workspace_id` (FK CASCADE), `node_id` (FK CASCADE, nullable), `body` (до 8000 символов),
-`created_at`, `updated_at`; индекс `(workspace_id, node_id)`. Заметка с `node_id` отображается и в журнале
-исследования, и в досье узла. В демо-исследовании создание/изменение/удаление запрещено (409).
+### 3.9 Legacy-архив (не отдаётся API)
+- **`legacy_pages`**: PK `node_id`; копия полей старой `pages` (`source_id`, URL, `http_status`,
+  `content_type`, `title`, `description`, `language`, `text_excerpt`, `content_hash`, `word_count`,
+  `outlinks_count`, `fetched_at`, `etag`, `last_modified`, `meta`) + `legacy_reason`, `archived_at`.
+- **`legacy_node_snapshots`**: PK `node_id`; старые `title`, `description`, `source_id`, `meta` +
+  `legacy_reason`, `archived_at`.
+- Причины: `no_source`, `source_unresolved`, `source_conflict`, `node_missing`,
+  `ambiguous_membership`, `ambiguous_page_owner`, `page_owner_conflict`, `membership_missing`,
+  `no_membership`, `duplicate_workspace_node`, `forced_owner_missing`.
 
-**`collections`**: `id`, `workspace_id` (FK CASCADE), `name`, `description`, `is_default`, даты. При создании
-исследования создаётся коллекция «Избранное» (`is_default=true`).
+### 3.10 `provider_configs`
+Служебная таблица настроек провайдеров (без изменений).
 
-**`collection_items`**: PK `(collection_id, node_id)`; FK CASCADE на коллекцию и узел; `note` (текст),
-`added_at`. Добавлять можно только узлы, привязанные к рабочей области (`workspace_nodes`); для демо — запрещено.
+## 4. Правила разрешения данных (изоляция)
 
-## 4. Представление графа (`GET /api/graph`)
-
-1. **Отбор узлов:** по режиму (global — узлы не-демо рабочих областей; local — узлы данной рабочей области),
-   фильтру типов, текстовому фильтру `q` (все токены входят в title/description/url), сортировка и лимит
-   (`limit` или `GRAPH_MAX_NODES=600`). `truncated_nodes` сигнализирует об усечении.
-2. **Отбор связей:** связи только между выбранными узлами; в local — только данной рабочей области; в global —
-   все не-демо рабочие области; фильтр `edge_types`; по умолчанию исключаются `rejected` (если
-   `include_rejected=false`).
-3. **Слияние (merge) на чтении:** связи с одинаковыми `(from, to, type)` объединяются в одну запись:
-   `evidence_count`, `edge_ids`, `evidence[]` (до 20 подтверждений), лучшие `confidence`/`verification_status`
-   по приоритету `confirmed > unverified > hypothesis > rejected`; `id` — идентификатор лучшего ребра.
-   `edge.style` и `is_real_link` выводятся из типа.
-4. **Группировка (`group=true`):** узлы `PAGE`, `WEBSITE`, `DOMAIN` с известным доменом заменяются узлом
-   `CLUSTER` (`id=cluster:<domain>`, квадрат на карте). Мета кластера: `kind=domain_cluster`, `domain`,
-   `members` (до 40: `{id,title,type,url,is_demo}`), `members_total`, `type_counts`, `internal_edges`
-   (число не-`SAME_DOMAIN` связей, свёрнутых внутрь). Связи между кластерами/узлами сливаются по
-   `(from, to, type)`; внутренние связи не показываются. Семантические узлы (TOPIC, PROJECT, …) остаются
-   отдельными.
-5. **Мета ответа:** `matched_nodes`, `shown_nodes`, `matched_edges`, `shown_edges`, `truncated_*`,
-   `grouped_by_domain`, `limits`, `last_crawl_finished_at`, `coverage_statement` (для демо — `demo_disclaimer`),
-   `is_demo`. Степень (`degree`) узлов пересчитывается по показанным связям.
-
-`GET /api/nodes/{id}` (с необязательным `workspace_id`) возвращает узел, роль, рабочую область, страницу,
-источники, заметки (если задана рабочая область), членства во всех исследованиях, коллекции (в этой рабочей
-области) и инцидентные связи (до 300) с направлением и краткой карточкой второго конца. В глобальном режиме
-возвращаются связи всех не-демо исследований.
-
-`GET /api/edges/{id}` возвращает ребро, оба узла, рабочую область и все подтверждения (строки `edges` с теми
-же `from/to/type/workspace`). `PATCH /api/edges/{id}` меняет только статус проверки (и пишет историю);
-для демо — 409.
+1. **Локальный режим** (`workspace_id` задан в графе/досье/поиске/экспорте/AI):
+   - заголовок узла: `Page.title` → `WorkspaceNode.title` → нейтральный `Node.title`;
+   - описание: `Page.description` (если не NULL) → `WorkspaceNode.description` → `null`;
+   - `source_id`: `Page.source_id` → `WorkspaceNode.source_id`;
+   - `meta`: `WorkspaceNode.meta` + `Page.meta` и производные поля страницы (`crawled`, `last_fetched_at`,
+     `http_status`, `language`, `canonical_url`);
+   - `confidence`/`verification_status`: из `WorkspaceNode`, иначе для страницы `1.0/confirmed`, иначе
+     глобальные значения; `updated_at`: `Page.fetched_at` → `WorkspaceNode.updated_at` → `Node.updated_at`.
+   - `Page` и `Source` запрашиваются строго с `workspace_id`; чужой `workspace_id` в запросе не даёт
+     доступа к странице/источникам/связям/заметкам другого исследования.
+2. **Глобальный режим** (без `workspace_id`):
+   - отдаются только глобальные поля `Node` (нейтральный `title`, `description` из глобальной схемы,
+     `meta` без локальных данных); `page = null`, локальные `sources` не показываются;
+   - глобальный поиск ранжирует только глобальную идентичность (`title`/URL/domain/canonical_key), без
+     локальных описаний, заголовков страниц и текстов; демо-набор исключён;
+   - глобальный граф по-прежнему объединяет рёбра всех реальных (не-демо) исследований с провенансом в
+     `evidence[]`, но узлы не получают локальных заголовков/описаний/страниц.
+3. **Поиск:** локальный — по контексту выбранного исследования, включая `Page.text_excerpt`; глобальный
+   — только глобальная идентичность.
+4. **Экспорт:** JSON и Markdown содержат только данные выбранного исследования; в узел JSON добавлено
+   вложенное поле `page` (если в этом исследовании есть страница); названия в заметках/коллекциях/рёбрах
+   берутся из локального контекста.
+5. **AI:** `_load_node_context` читает `WorkspaceNode` + `Page` только текущего `workspace_id`; кандидаты
+   для связей — только узлы этой рабочей области с их локальными описаниями; текст демо берётся из
+   `Page.text_excerpt`, а не из глобального `Node.meta`.
+6. **Краулер:** результат пишется в `Page(workspace_id, node_id)`, `WorkspaceNode` и `Source` workspace
+   задания; глобальный `Node` создаётся нейтральным и не мутируется повторным обходом. Дедупликация
+   `content_hash` ограничена `workspace_id`. Ошибки/пустые страницы не перезаписывают чужие и прежние
+   локальные данные.
 
 ## 5. Инварианты и правила целостности
 
-1. `edges.workspace_id` всегда заполнен для связей, созданных через API/обход; оба конца должны существовать.
-   Членство концов в рабочей области проверяется для ручных связей (422, если узел не в исследовании).
+1. `edges.workspace_id` заполнен для связей API/обхода; концы принадлежат рабочей области (для ручных
+   связей проверяется членство, 422).
 2. `LINKS_TO` и `SAME_DOMAIN` не создаются через `POST /api/workspaces/{id}/edges` (422).
-3. Ручной узел не перезаписывает заголовок/описание существующего узла с тем же `canonical_key`; он лишь
-   привязывается к исследованию (при отсутствии описания — дополняет его).
-4. Дедупликация страниц: нормализованный URL (`canonical_key`) переиспользует существующий узел `PAGE`.
-   Если страница содержит ≥ 30 слов и её `content_hash` совпадает с уже загруженной страницей этой же
-   рабочей области (с другим `canonical_key`), узел помечается `meta.duplicate_of` / `page.meta.duplicate_of`,
-   а ссылки с такой страницы не расширяют очередь и не создают новых связей. Извлечённый `<link rel=canonical>`
-   сохраняется в `pages.canonical_url`, но не подменяет URL загрузки. (См.
-   `services/crawler.py::_apply_outcome_in_session`.)
-5. Демо-объекты (`is_demo=true` у узлов/связей, `meta.demo=true` у связей) не изменяются и не показываются в
-   глобальном графе; демо-рабочая область не принимает мутации (409), кроме удаления.
-6. Все внешние ключи включены (`PRAGMA foreign_keys=ON` в SQLite; FK в PostgreSQL); каскады описаны выше.
+3. Глобальный `Node` не перезаписывается ручным добавлением/обходом другого исследования; локальные
+   title/description/meta/source_id живут в `WorkspaceNode`/`Page`.
+4. `Page` уникальна по `(workspace_id, node_id)`; дедупликация текста — в пределах workspace.
+5. Демо-объекты (`is_demo=true`, `meta.demo=true`) не изменяются и не показываются в глобальном графе;
+   демо-рабочая область не принимает мутации (409), кроме удаления.
+6. Внешние ключи включены (`PRAGMA foreign_keys=ON` в SQLite; FK в PostgreSQL); каскады описаны выше.
 7. Время: `utcnow()` — naive UTC; сериализация — `iso_utc` (`YYYY-MM-DDTHH:MM:SSZ`).
 
-## 6. Миграции
+## 6. Миграция 0.1.0 → 0.1.1 (`0002_workspace_isolated_pages`)
 
-- `0001_initial_schema.py` создаёт все 12 таблиц, индексы и уникальные ограничения; для PostgreSQL добавляет
-  GIN-индекс `ix_nodes_fts`; для SQLite использует `batch_alter_table` при изменениях.
-- `alembic/env.py` берёт URL из `ALEMBIC_DATABASE_URL` или `Settings().database_url`; приводит
-  `postgresql://` к `postgresql+asyncpg://`.
-- Проверено: `alembic upgrade head` → `alembic check` (нет новых операций) → `downgrade base` → `upgrade head`
-  на временной SQLite-БД. На PostgreSQL миграция не запускалась (нет сервера в среде).
+- Историческая `0001_initial_schema.py` не изменялась.
+- **Атрибуция страницы:** проверяются `pages.source_id` и `nodes.source_id`. Каждая непустая ссылка
+  должна указывать на существующий `Source` с существующим workspace и совпадающим `node_id`. Если все
+  валидные ссылки указывают ровно один workspace — строка переносится в `pages(workspace_id, node_id)`;
+  отсутствие ссылок, битая/чужая ссылка или конфликт workspace — строка сохраняется в `legacy_pages`
+  (без копирования во все исследования).
+- **Контекст узла:** старые `Node.title/description/source_id/meta` переносятся в `WorkspaceNode`
+  только при однозначном владельце (валидный `Source` или единственное членство; для `PAGE` — согласие с
+  владельцем страницы). Иначе снимок сохраняется в `legacy_node_snapshots`, а глобальный `Node`
+  очищается до нейтральной идентичности.
+- **Прочее:** создаются индексы/внешние ключи, `workspace_nodes` получает новые колонки и `updated_at`
+  (NOT NULL); существующие исследования, связи, источники, заметки, коллекции, задания не удаляются.
+- **Откат `downgrade`:** восстанавливает схему и строки `pages` 0.1.0 (по одной на `node_id`). Если в
+  новой схеме у узла было несколько страниц, основная выбирается по свежести, а остальные сохраняются в
+  `meta["_atlas_downgrade_0002"]`; повторный `upgrade` восстанавливает их. Это техническая страховка
+  отката, а не продуктовая история снимков.
+- Проверено тестами на SQLite со старой схемой `0001`: `upgrade → check → downgrade → upgrade`,
+  сохранение связей/источников/заметок/коллекций, каскад удаления workspace, composite PK/FK/индексы.
+  На PostgreSQL миграция написана переносимо (Alembic operations + отражённые типизированные таблицы,
+  без диалектных SQL-запросов), но в среде без PostgreSQL не запускалась.
 
 ## 7. Примеры (сокращённо)
 
 ```json
-// Узел в ответе /api/graph
+// Узел локального исследования (ответ /api/graph?mode=local)
 {
   "id": "…", "type": "PAGE", "canonical_key": "https://example.com/",
   "title": "Example Domain", "url": "https://example.com/", "domain": "example.com",
-  "description": null, "confidence": 1.0, "verification_status": "confirmed",
-  "is_demo": false, "degree": 1, "meta": {"crawled": true},
+  "description": "Описание из обхода этого исследования",
+  "source_id": "…", "confidence": 1.0, "verification_status": "confirmed",
+  "is_demo": false, "degree": 1,
+  "meta": {"crawled": true, "last_fetched_at": "2026-12-30T12:00:00Z", "http_status": 200},
   "role": "seed", "tags": []
 }
 
-// Связь (после слияния) в ответе /api/graph
+// Тот же узел в глобальном атласе (без workspace-контекста)
 {
-  "id": "…", "from_node_id": "…", "to_node_id": "…", "type": "LINKS_TO",
-  "style": "link", "is_real_link": true,
-  "evidence_url": "https://example.com/",
-  "evidence_snippet": "More information...",
-  "detection_method": "html_anchor", "confidence": 1.0,
-  "verification_status": "confirmed", "workspace_id": "…",
-  "evidence_count": 1, "edge_ids": ["…"], "evidence": [{ "edge_id": "…", "…": "…" }]
+  "id": "…", "type": "PAGE", "canonical_key": "https://example.com/",
+  "title": "https://example.com/", "description": null, "source_id": null,
+  "meta": {}, "confidence": 0.6, "verification_status": "unverified"
+}
+
+// Досье локального исследования (/api/nodes/{id}?workspace_id=…)
+{
+  "node": { "…": "локальный контекст" },
+  "page": {
+    "requested_url": "https://example.com/", "final_url": "https://example.com/",
+    "title": "Example Domain", "description": "…", "language": "en",
+    "text_excerpt": "…", "word_count": 120, "fetched_at": "2026-12-30T12:00:00Z",
+    "meta": {"site_name": "Example"}
+  },
+  "sources": [{ "workspace_id": "…", "kind": "crawl", "url": "https://example.com/" }]
 }
 ```

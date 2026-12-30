@@ -8,7 +8,7 @@ DEEP WEB ATLAS — локальный исследовательский атл�
 дедупликация → граф с провенансом → интерактивная карта (Sigma.js). Интерфейс русскоязычный; код,
 идентификаторы и комментарии — на английском, пользовательские строки — на русском.
 
-Версия MVP: `0.1.0-mvp`.
+Версия: `0.1.1` (тег MVP: `v0.1.0-mvp`).
 
 ## Стек и жёсткие ограничения
 
@@ -35,7 +35,8 @@ backend/app/
   config.py          Settings (pydantic-settings, env/.env)
   db.py              async engine, сессии, прагмы SQLite, init_database
   models.py          SQLAlchemy: Workspace, Node, WorkspaceNode, Edge, Source, Page,
-                     CrawlJob, CrawlTask, CrawlEvent, Note, Collection, CollectionItem
+                     CrawlJob, CrawlTask, CrawlEvent, Note, Collection, CollectionItem,
+                     ProviderConfig, LegacyPage, LegacyNodeSnapshot
   schemas.py         Pydantic-схемы запросов
   enums.py           NodeType, EdgeType, VerificationStatus, JobStatus, TaskStatus, роли, методы
   api/               system.py, workspaces.py, crawl.py, graph.py, search.py, ai.py, deps.py
@@ -52,7 +53,7 @@ backend/app/
     export.py        JSON/Markdown-экспорт и COVERAGE_STATEMENT
     redis_bridge.py  очередь Redis + JSON-кэш, fallback при недоступности
   worker.py          python -m app.worker — потребитель Redis-очереди
-backend/alembic/     env.py + versions/0001_initial_schema.py
+backend/alembic/     env.py + versions/0001_initial_schema.py, 0002_workspace_isolated_pages.py
 backend/tests/       pytest (asyncio_mode=auto): API, юниты, краулер, AI, БД
 frontend/src/
   App.tsx, main.tsx  каркас: TopBar, LeftPanel, MapPlate, RightPanel, BottomBar, Toasts
@@ -101,8 +102,13 @@ npm run build        # tsc --noEmit && vite build → dist/
    смысловые (`MENTIONS`, `ABOUT`, `AUTHORED_BY`, `REFERENCES`, `RELATED_TO`, `HYPOTHESIS`).
 3. **`HYPOTHESIS` всегда имеет статус `hypothesis`**; AI-связи дополнительно помечаются
    `detection_method="ai_analysis"`, `confidence ≤ 0.45`, `meta.requires_verification = True`.
-4. **Рабочие области.** Узлы общие (канонический ключ уникален глобально). Связи и источники принадлежат
-   рабочей области. Привязка узла к исследованию — `WorkspaceNode`. Глобальный граф исключает демо-набор.
+4. **Рабочие области.** Узлы общие (канонический ключ уникален глобально), но глобальный `Node` хранит
+   только идентичность: нейтральный `title`, без локальных `description`/`source_id`/`meta`. Контекст узла
+   (`title`, `description`, `source_id`, `confidence`, `verification_status`, `meta`, `updated_at`) живёт в
+   `WorkspaceNode`, содержимое страницы — в `Page` с PK `(workspace_id, node_id)`. Связи, источники, страницы,
+   заметки и коллекции принадлежат рабочей области; поиск, досье, AI и экспорт используют только контекст
+   выбранного `workspace_id`, глобальные API — только глобальную идентичность. Глобальный граф исключает
+   демо-набор. Неатрибутированные старые данные — только в `legacy_pages`/`legacy_node_snapshots` (не в API).
 5. **Демо-набор только для чтения.** `demo-atlas-workspace` (`is_demo=True`, узлы/связи с `is_demo`/`meta.demo`):
    любые мутации, кроме удаления самого исследования, отклоняются с HTTP 409. Демо не попадает в глобальный
    граф и в результаты глобального поиска.
@@ -141,7 +147,12 @@ npm run build        # tsc --noEmit && vite build → dist/
 
 - Все запросы к БД асинхронные (`AsyncSession`). Для SQLite-специфичных вещей — проверка `is_sqlite`.
 - Схема БД меняется только через новую миграцию Alembic (`alembic revision --autogenerate` после правки
-  моделей; проверьте сгенерированный файл). Не редактируйте применённую миграцию `0001`.
+  моделей; проверьте сгенерированный файл). Не редактируйте применённые миграции `0001` и `0002`.
+- Изоляция исследований: `Page` имеет PK `(workspace_id, node_id)`; глобальный `Node` — только идентичность;
+  локальные `title/description/source_id/meta/confidence/verification_status` — в `WorkspaceNode`/`Page`.
+  Любой новый локальный запрос/сериализация обязаны фильтроваться по `workspace_id`; глобальные ответы не
+  должны использовать локальный контекст. Легаси-таблицы (`legacy_pages`, `legacy_node_snapshots`) в API не
+  отдаются.
 - Ошибки валидации Pydantic переводятся в понятные русские сообщения в `main.py`.
 - `DATE`/`DateTime`: в БД — naive UTC, в API — ISO-строка с `Z` (`iso_utc`).
 - Долгие операции не блокируют event loop: сеть и парсинг — асинхронно/в потоке; тяжёлый парсинг — см.
@@ -158,6 +169,9 @@ npm run build        # tsc --noEmit && vite build → dist/
   мокается (jsdom без WebGL).
 - Перед завершением задачи прогоните: `pytest`, `ruff check`, `bandit`, `npm run typecheck`, `npm run test`,
   `npm run build`. Не заявляйте, что проверка пройдена, если она не запускалась.
+- Тесты изоляции и миграции: `tests/test_workspace_isolation.py`, `tests/test_migration_0002.py`. При
+  изменении моделей/миграций проверяйте `alembic upgrade head`, `alembic check`, `downgrade 0001` и повторный
+  `upgrade head` на временной SQLite-базе; не редактируйте `0001_initial_schema.py`.
 
 ## Особенности локальной среды (Windows)
 

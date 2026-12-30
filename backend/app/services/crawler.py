@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import Settings
@@ -37,7 +38,6 @@ from ..models import (
     Node,
     Page,
     Workspace,
-    WorkspaceNode,
     utcnow,
 )
 from .graph import (
@@ -663,14 +663,15 @@ class CrawlManager:
         content_hash = parsed.content_hash
         duplicate_of_node_id: str | None = None
         duplicate_of_key: str | None = None
-        if parsed.word_count >= 30:
+        if parsed.word_count >= 30 and content_hash:
+            # Content deduplication is scoped to the job's workspace: identical
+            # text in another research must never influence this graph.
             duplicate_row = (
                 await session.execute(
                     select(Page.node_id, Node.canonical_key)
-                    .join(WorkspaceNode, WorkspaceNode.node_id == Page.node_id)
                     .join(Node, Node.id == Page.node_id)
                     .where(
-                        WorkspaceNode.workspace_id == workspace_id,
+                        Page.workspace_id == workspace_id,
                         Page.content_hash == content_hash,
                         Node.canonical_key != final_url,
                     )
@@ -681,7 +682,8 @@ class CrawlManager:
                 duplicate_of_node_id = duplicate_row[0]
                 duplicate_of_key = duplicate_row[1]
 
-        # Upsert the PAGE node for the final URL.
+        # Global PAGE node: identity only. Crawl fields are persisted below in
+        # the workspace-scoped Page/WorkspaceNode rows and never mutate Node.
         page_node, node_created = await ensure_node(
             session,
             type=NodeType.PAGE,
@@ -697,42 +699,6 @@ class CrawlManager:
         )
         if node_created:
             added_nodes += 1
-        page_node.title = (parsed.title or page_node.title or final_url)[:500]
-        if parsed.description:
-            page_node.description = parsed.description
-        page_node.url = final_url
-        page_node.domain = site
-        page_node.type = NodeType.PAGE.value
-        page_node.verification_status = VerificationStatus.CONFIRMED.value
-        page_node.confidence = 1.0
-        page_node.is_demo = False
-        node_meta = dict(page_node.meta or {})
-        node_meta.update(
-            {
-                "crawled": True,
-                "last_fetched_at": now.replace(microsecond=0).isoformat() + "Z",
-                "http_status": fetched.status_code,
-                "language": parsed.language,
-                "canonical_url": parsed.canonical_url,
-            }
-        )
-        if parsed.meta.get("site_name"):
-            node_meta["site_name"] = parsed.meta["site_name"]
-        if parsed.meta.get("author"):
-            node_meta["author"] = parsed.meta["author"]
-        if duplicate_of_node_id:
-            node_meta["duplicate_of"] = duplicate_of_node_id
-        else:
-            node_meta.pop("duplicate_of", None)
-        page_node.meta = node_meta
-        page_node.updated_at = now
-
-        role = WorkspaceNodeRole.SEED if task.depth == 0 else WorkspaceNodeRole.DISCOVERED
-        _, ws_created = await ensure_workspace_node(session, workspace_id, page_node.id, role=role)
-        if not ws_created and task.depth == 0:
-            ws_node = await session.get(WorkspaceNode, (workspace_id, page_node.id))
-            if ws_node is not None and ws_node.role != WorkspaceNodeRole.SEED.value:
-                ws_node.role = WorkspaceNodeRole.SEED.value
 
         source = await ensure_source(
             session,
@@ -746,29 +712,57 @@ class CrawlManager:
             content_type=fetched.content_type,
             meta={"requested_url": task.url, "final_url": final_url},
         )
-        page_node.source_id = source.id
 
-        page = await session.get(Page, page_node.id)
-        if page is None:
-            page = Page(node_id=page_node.id, requested_url=task.url, final_url=final_url)
-            session.add(page)
-        page.requested_url = task.url
-        page.final_url = final_url
-        page.canonical_url = parsed.canonical_url
-        page.http_status = fetched.status_code
-        page.content_type = fetched.content_type
-        page.title = parsed.title or None
-        page.description = parsed.description or None
-        page.language = parsed.language
-        page.text_excerpt = parsed.excerpt
-        page.content_hash = content_hash
-        page.word_count = parsed.word_count
-        page.outlinks_count = len(parsed.links)
-        page.fetched_at = now
         headers_lower = {str(k).lower(): str(v) for k, v in fetched.headers.items()}
-        page.etag = headers_lower.get("etag")
-        page.last_modified = headers_lower.get("last-modified")
-        page.meta = {"duplicate_of": duplicate_of_node_id} if duplicate_of_node_id else {}
+        page_meta: dict[str, Any] = {}
+        if duplicate_of_node_id:
+            page_meta["duplicate_of"] = duplicate_of_node_id
+        if parsed.meta.get("site_name"):
+            page_meta["site_name"] = parsed.meta["site_name"]
+        if parsed.meta.get("author"):
+            page_meta["author"] = parsed.meta["author"]
+
+        page_values: dict[str, Any] = {
+            "source_id": source.id,
+            "requested_url": task.url,
+            "final_url": final_url,
+            "canonical_url": parsed.canonical_url,
+            "http_status": fetched.status_code,
+            "content_type": fetched.content_type,
+            "title": parsed.title or None,
+            "description": parsed.description or None,
+            "language": parsed.language,
+            "text_excerpt": parsed.excerpt,
+            "content_hash": content_hash,
+            "word_count": parsed.word_count,
+            "outlinks_count": len(parsed.links),
+            "fetched_at": now,
+            "etag": headers_lower.get("etag"),
+            "last_modified": headers_lower.get("last-modified"),
+            "meta": page_meta,
+        }
+        await _upsert_workspace_page(
+            session, workspace_id=workspace_id, node_id=page_node.id, values=page_values
+        )
+
+        role = WorkspaceNodeRole.SEED if task.depth == 0 else WorkspaceNodeRole.DISCOVERED
+        ws_node, _ = await ensure_workspace_node(
+            session,
+            workspace_id,
+            page_node.id,
+            role=role,
+            title=parsed.title or final_url,
+            description=parsed.description or None,
+            source_id=source.id,
+            confidence=1.0,
+            verification_status=VerificationStatus.CONFIRMED,
+            meta={"crawled": True},
+            update_context=True,
+            replace_context=True,
+            updated_at=now,
+        )
+        if task.depth == 0 and ws_node.role != WorkspaceNodeRole.SEED.value:
+            ws_node.role = WorkspaceNodeRole.SEED.value
 
         task.status = TaskStatus.FETCHED.value
         task.error = None
@@ -884,7 +878,17 @@ class CrawlManager:
             )
             if created:
                 added_nodes += 1
-            await ensure_workspace_node(session, workspace_id, target_node.id)
+            # Placeholder anchor/title belongs to this workspace only; if the
+            # target already has a crawled page or membership here, keep it.
+            await ensure_workspace_node(
+                session,
+                workspace_id,
+                target_node.id,
+                title=link.anchor or link.url,
+                confidence=0.6,
+                verification_status=VerificationStatus.UNVERIFIED,
+                meta={"crawled": False, "first_seen_from": final_url},
+            )
 
             await ensure_edge(
                 session,
@@ -950,6 +954,40 @@ class CrawlManager:
         )
         if not queued_left:
             await self._complete_job(session, job)
+
+
+async def _upsert_workspace_page(
+    session: AsyncSession,
+    *,
+    workspace_id: str,
+    node_id: str,
+    values: dict[str, Any],
+) -> Page:
+    """Create or update one workspace's page row; never touches other scopes."""
+    page = await session.scalar(
+        select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node_id)
+    )
+    if page is not None:
+        for key, value in values.items():
+            setattr(page, key, value)
+        return page
+    page = Page(workspace_id=workspace_id, node_id=node_id, **values)
+    try:
+        async with session.begin_nested():
+            session.add(page)
+            await session.flush()
+    except IntegrityError:
+        # Concurrent persistence for the same (workspace, node): update the
+        # winner's row inside this transaction instead of failing the task.
+        existing = await session.scalar(
+            select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node_id)
+        )
+        if existing is None:
+            raise
+        for key, value in values.items():
+            setattr(existing, key, value)
+        return existing
+    return page
 
 
 async def create_crawl_job(

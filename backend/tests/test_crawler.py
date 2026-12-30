@@ -256,7 +256,13 @@ async def test_crawl_flow_dedup_provenance_and_limits(tmp_path: Path) -> None:
             if edge["from_node_id"] == root["id"] and edge["to_node_id"] == a_page["id"]
         )
         assert global_link["evidence_url"] == "https://site.test/"
-        global_search = (await client.get("/api/search", params={"q": "проект", "mode": "global"})).json()
+        # Global search matches identity (URL/domain) and must not expose a
+        # workspace-local page title as if it were global metadata.
+        global_local_title = (
+            await client.get("/api/search", params={"q": "проект", "mode": "global"})
+        ).json()
+        assert global_local_title["count"] == 0
+        global_search = (await client.get("/api/search", params={"q": "site.test", "mode": "global"})).json()
         assert global_search["count"] >= 1
 
 

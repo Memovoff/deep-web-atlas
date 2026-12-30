@@ -16,7 +16,7 @@ from ..enums import (
     VerificationStatus,
     WorkspaceNodeRole,
 )
-from ..models import Edge, Node, Source, WorkspaceNode, utcnow
+from ..models import Edge, Node, Page, Source, WorkspaceNode, utcnow
 from .urls import InvalidURL, normalize_url, site_domain
 
 EDGE_STYLE_BY_TYPE: dict[str, str] = {
@@ -51,24 +51,155 @@ def iso_utc(value: datetime | None) -> str | None:
     return value.replace(microsecond=0).isoformat() + "Z"
 
 
-def node_public(node: Node, *, degree: int | None = None) -> dict[str, Any]:
+def _local_node_meta(ws_node: WorkspaceNode | None, page: Page | None) -> dict[str, Any]:
+    meta = dict(ws_node.meta or {}) if ws_node is not None else {}
+    if page is not None:
+        meta.update(page.meta or {})
+        meta["crawled"] = True
+        meta["last_fetched_at"] = iso_utc(page.fetched_at)
+        if page.http_status is not None:
+            meta["http_status"] = page.http_status
+        if page.language:
+            meta["language"] = page.language
+        if page.canonical_url:
+            meta["canonical_url"] = page.canonical_url
+    return meta
+
+
+def node_public(
+    node: Node,
+    *,
+    ws_node: WorkspaceNode | None = None,
+    page: Page | None = None,
+    local: bool = False,
+    degree: int | None = None,
+) -> dict[str, Any]:
+    """Serialize a global node using only the selected workspace context.
+
+    In local mode the display fields come from WorkspaceNode/Page rows of that
+    workspace (or neutral identity fields when none exist). Global mode never
+    overlays workspace-local data: it exposes only the global identity fields.
+    """
+    if local:
+        title: str | None = None
+        if page is not None and page.title:
+            title = page.title
+        elif ws_node is not None and ws_node.title:
+            title = ws_node.title
+        elif page is not None:
+            title = page.requested_url or page.final_url
+        if not title:
+            title = node.title
+        if page is not None and page.description is not None:
+            description: str | None = page.description
+        elif ws_node is not None and ws_node.description is not None:
+            description = ws_node.description
+        else:
+            description = None
+        source_id = (page.source_id if page is not None and page.source_id else None) or (
+            ws_node.source_id if ws_node is not None else None
+        )
+        confidence = (
+            ws_node.confidence
+            if ws_node is not None and ws_node.confidence is not None
+            else (1.0 if page is not None else node.confidence)
+        )
+        if ws_node is not None and ws_node.verification_status:
+            verification_status = ws_node.verification_status
+        else:
+            verification_status = "confirmed" if page is not None else node.verification_status
+        meta = _local_node_meta(ws_node, page)
+        updated_at = (
+            page.fetched_at
+            if page is not None and page.fetched_at is not None
+            else (ws_node.updated_at if ws_node is not None and ws_node.updated_at else node.updated_at)
+        )
+    else:
+        title = node.title
+        description = node.description
+        source_id = None
+        confidence = node.confidence
+        verification_status = node.verification_status
+        meta = dict(node.meta or {})
+        updated_at = node.updated_at
     return {
         "id": node.id,
         "type": node.type,
         "canonical_key": node.canonical_key,
-        "title": node.title,
+        "title": title,
         "url": node.url,
         "domain": node.domain,
-        "description": node.description,
-        "source_id": node.source_id,
-        "confidence": node.confidence,
-        "verification_status": node.verification_status,
+        "description": description,
+        "source_id": source_id,
+        "confidence": confidence,
+        "verification_status": verification_status,
         "is_demo": node.is_demo,
-        "meta": node.meta or {},
+        "meta": meta,
         "discovered_at": iso_utc(node.discovered_at),
-        "updated_at": iso_utc(node.updated_at),
+        "updated_at": iso_utc(updated_at),
         "degree": degree,
     }
+
+
+def page_public(page: Page) -> dict[str, Any]:
+    return {
+        "requested_url": page.requested_url,
+        "final_url": page.final_url,
+        "canonical_url": page.canonical_url,
+        "http_status": page.http_status,
+        "content_type": page.content_type,
+        "title": page.title,
+        "description": page.description,
+        "language": page.language,
+        "text_excerpt": (page.text_excerpt or "")[:4000],
+        "word_count": page.word_count,
+        "outlinks_count": page.outlinks_count,
+        "fetched_at": iso_utc(page.fetched_at),
+        "meta": page.meta or {},
+    }
+
+
+async def get_node_context(
+    session: AsyncSession, workspace_id: str, node_id: str
+) -> tuple[WorkspaceNode | None, Page | None]:
+    ws_node = await session.scalar(
+        select(WorkspaceNode).where(
+            WorkspaceNode.workspace_id == workspace_id,
+            WorkspaceNode.node_id == node_id,
+        )
+    )
+    page = await session.scalar(
+        select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node_id)
+    )
+    return ws_node, page
+
+
+async def load_node_contexts(
+    session: AsyncSession, workspace_id: str, node_ids: list[str]
+) -> dict[str, tuple[WorkspaceNode | None, Page | None]]:
+    """Batch-load memberships and pages for one workspace only."""
+    if not node_ids:
+        return {}
+    unique_ids = list(dict.fromkeys(node_ids))
+    ws_rows = (
+        await session.scalars(
+            select(WorkspaceNode).where(
+                WorkspaceNode.workspace_id == workspace_id,
+                WorkspaceNode.node_id.in_(unique_ids),
+            )
+        )
+    ).all()
+    page_rows = (
+        await session.scalars(
+            select(Page).where(
+                Page.workspace_id == workspace_id,
+                Page.node_id.in_(unique_ids),
+            )
+        )
+    ).all()
+    ws_map = {row.node_id: row for row in ws_rows}
+    page_map = {row.node_id: row for row in page_rows}
+    return {node_id: (ws_map.get(node_id), page_map.get(node_id)) for node_id in unique_ids}
 
 
 def edge_public(edge: Edge) -> dict[str, Any]:
@@ -108,25 +239,39 @@ async def ensure_node(
     is_demo: bool = False,
     meta: dict[str, Any] | None = None,
 ) -> tuple[Node, bool]:
-    """Fetch a node by canonical key or insert it. Returns (node, created)."""
+    """Fetch a node by canonical key or insert a neutral global identity.
+
+    Workspace-specific presentation fields belong to WorkspaceNode/Page and are
+    deliberately ignored for newly created global nodes. Existing nodes are
+    never mutated here, so one research cannot overwrite another's context.
+    """
     existing = await session.scalar(select(Node).where(Node.canonical_key == canonical_key))
     if existing is not None:
         return existing, False
 
     node_type = NodeType(type).value
     status = VerificationStatus(verification_status).value
+    if node_type == NodeType.PAGE.value:
+        # A PAGE's global label is its URL; title/description/status are local.
+        node_title = (url or canonical_key)[:500]
+        node_status = VerificationStatus.UNVERIFIED.value
+        node_confidence = 0.6
+    else:
+        node_title = (title or canonical_key)[:500]
+        node_status = status
+        node_confidence = confidence
     node = Node(
         type=node_type,
         canonical_key=canonical_key,
         url=url,
         domain=domain,
-        title=(title or canonical_key)[:500],
-        description=description,
-        source_id=source_id,
-        confidence=confidence,
-        verification_status=status,
+        title=node_title,
+        description=None,
+        source_id=None,
+        confidence=node_confidence,
+        verification_status=node_status,
         is_demo=is_demo,
-        meta=meta or {},
+        meta={"demo": True} if is_demo else {},
     )
     try:
         async with session.begin_nested():
@@ -148,6 +293,14 @@ async def ensure_workspace_node(
     role: WorkspaceNodeRole | str = WorkspaceNodeRole.DISCOVERED,
     tags: list[str] | None = None,
     meta: dict[str, Any] | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    source_id: str | None = None,
+    confidence: float | None = None,
+    verification_status: VerificationStatus | str | None = None,
+    update_context: bool = False,
+    replace_context: bool = False,
+    updated_at: datetime | None = None,
 ) -> tuple[WorkspaceNode, bool]:
     existing = await session.scalar(
         select(WorkspaceNode).where(
@@ -156,13 +309,48 @@ async def ensure_workspace_node(
         )
     )
     if existing is not None:
+        if update_context:
+            if replace_context:
+                existing.title = title[:500] if title else None
+                existing.description = description
+                existing.source_id = source_id
+                existing.confidence = confidence
+                existing.verification_status = (
+                    VerificationStatus(verification_status).value if verification_status else None
+                )
+            else:
+                if title is not None:
+                    existing.title = title[:500]
+                if description is not None:
+                    existing.description = description
+                if source_id is not None:
+                    existing.source_id = source_id
+                if confidence is not None:
+                    existing.confidence = confidence
+                if verification_status is not None:
+                    existing.verification_status = VerificationStatus(verification_status).value
+            if meta is not None:
+                merged = dict(existing.meta or {})
+                merged.update(meta)
+                existing.meta = merged
+            existing.updated_at = updated_at or utcnow()
         return existing, False
+    role_value = WorkspaceNodeRole(role).value
+    status_value = VerificationStatus(verification_status).value if verification_status else None
+    now = updated_at or utcnow()
     link = WorkspaceNode(
         workspace_id=workspace_id,
         node_id=node_id,
-        role=WorkspaceNodeRole(role).value,
+        role=role_value,
+        title=title[:500] if title else None,
+        description=description,
+        source_id=source_id,
+        confidence=confidence,
+        verification_status=status_value,
         tags=tags or [],
         meta=meta or {},
+        added_at=now,
+        updated_at=now,
     )
     try:
         async with session.begin_nested():
@@ -313,11 +501,28 @@ async def ensure_domain_node(
         url=url,
         domain=site_value,
         description=f"Домен {site_value}",
+        confidence=1.0,
         verification_status=VerificationStatus.CONFIRMED,
         is_demo=is_demo,
         meta={"kind": "domain_node"},
     )
-    await ensure_workspace_node(session, workspace_id, node.id)
+    ws_node, ws_created = await ensure_workspace_node(session, workspace_id, node.id)
+    if ws_created:
+        ws_node.title = site_value[:500]
+        ws_node.description = f"Домен {site_value}"
+        ws_node.confidence = 1.0
+        ws_node.verification_status = VerificationStatus.CONFIRMED.value
+        ws_node.meta = {**(ws_node.meta or {}), "kind": "domain_node"}
+        ws_node.updated_at = utcnow()
+    else:
+        if ws_node.title is None:
+            ws_node.title = site_value[:500]
+        if ws_node.description is None:
+            ws_node.description = f"Домен {site_value}"
+        if ws_node.confidence is None:
+            ws_node.confidence = 1.0
+        if ws_node.verification_status is None:
+            ws_node.verification_status = VerificationStatus.CONFIRMED.value
     return node, created
 
 

@@ -5,12 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
-from ..models import Node, WorkspaceNode
-from .graph import iso_utc, node_public
+from ..models import Node, Page, WorkspaceNode
+from .graph import node_public
 from .urls import InvalidURL, normalize_url
 
 
@@ -31,38 +31,58 @@ async def search_nodes(
     node_types: list[str] | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """Unicode-aware search inside the atlas graph (never touches the web)."""
+    """Unicode-aware search inside the atlas graph (never touches the web).
+
+    Local search ranks only the selected workspace's context (WorkspaceNode +
+    its Page). Global search uses global identity fields only and never picks
+    titles/descriptions from an arbitrary local research.
+    """
     tokens = [token.casefold() for token in query.split() if token.strip()]
     if not tokens:
         return []
 
-    stmt = select(Node)
+    entries: list[tuple[dict[str, Any], str]] = []
     if mode == "local":
         if not workspace_id:
             return []
-        stmt = stmt.join(WorkspaceNode, WorkspaceNode.node_id == Node.id).where(
-            WorkspaceNode.workspace_id == workspace_id
-        )
-    else:
-        stmt = stmt.where(Node.is_demo.is_(False))
-    if node_types:
-        stmt = stmt.where(Node.type.in_(node_types))
-    stmt = stmt.order_by(Node.updated_at.desc()).limit(3000)
-    candidates = (await session.scalars(stmt)).all()
-
-    scored: list[tuple[float, Node]] = []
-    for node in candidates:
-        haystack_title = (node.title or "").casefold()
-        haystack_all = " ".join(
-            part
-            for part in (
-                node.title,
-                node.description,
-                node.url,
-                node.domain,
-                node.canonical_key,
+        stmt = (
+            select(Node, WorkspaceNode, Page)
+            .join(WorkspaceNode, WorkspaceNode.node_id == Node.id)
+            .outerjoin(
+                Page,
+                and_(Page.workspace_id == workspace_id, Page.node_id == Node.id),
             )
-            if part
+            .where(WorkspaceNode.workspace_id == workspace_id)
+        )
+        if node_types:
+            stmt = stmt.where(Node.type.in_(node_types))
+        stmt = stmt.order_by(WorkspaceNode.updated_at.desc(), Node.updated_at.desc(), Node.id.asc()).limit(
+            3000
+        )
+        rows = (await session.execute(stmt)).all()
+        for node, membership, page in rows:
+            payload = node_public(node, ws_node=membership, page=page, local=True)
+            page_text = (page.text_excerpt or "") if page is not None else ""
+            entries.append((payload, page_text))
+    else:
+        stmt = select(Node).where(Node.is_demo.is_(False))
+        if node_types:
+            stmt = stmt.where(Node.type.in_(node_types))
+        stmt = stmt.order_by(Node.updated_at.desc(), Node.id.asc()).limit(3000)
+        candidates = (await session.scalars(stmt)).all()
+        for node in candidates:
+            entries.append((node_public(node), ""))
+
+    scored: list[tuple[float, dict[str, Any], str]] = []
+    for payload, page_text in entries:
+        title = str(payload.get("title") or "")
+        description = str(payload.get("description") or "")
+        url = str(payload.get("url") or "")
+        domain = str(payload.get("domain") or "")
+        canonical_key = str(payload.get("canonical_key") or "")
+        haystack_title = title.casefold()
+        haystack_all = " ".join(
+            part for part in (title, description, url, domain, canonical_key, page_text) if part
         ).casefold()
         if not all(token in haystack_all for token in tokens):
             continue
@@ -74,27 +94,33 @@ async def search_nodes(
                 score += 6
             elif token in haystack_title:
                 score += 4
-            if node.url and token in node.url.casefold():
+            if url and token in url.casefold():
                 score += 1.5
-            if node.description and token in node.description.casefold():
+            if description and token in description.casefold():
                 score += 1
-        score += min(float(node.confidence or 0), 1.0)
-        scored.append((score, node))
-    scored.sort(key=lambda item: (-item[0], item[1].title.casefold()))
+            if page_text and token in page_text.casefold():
+                score += 0.5
+        score += min(float(payload.get("confidence") or 0), 1.0)
+        scored.append((score, payload, page_text))
+    scored.sort(key=lambda item: (-item[0], str(item[1].get("title") or "").casefold()))
 
     results: list[dict[str, Any]] = []
-    for score, node in scored[: max(1, min(limit, 50))]:
-        payload = node_public(node)
-        payload["score"] = round(score, 2)
-        payload["snippet"] = _snippet(node, tokens)
-        payload["updated_at"] = iso_utc(node.updated_at)
-        results.append(payload)
+    for score, payload, page_text in scored[: max(1, min(limit, 50))]:
+        result = dict(payload)
+        result["score"] = round(score, 2)
+        result["snippet"] = _snippet(result, page_text, tokens)
+        results.append(result)
     return results
 
 
-def _snippet(node: Node, tokens: list[str], max_len: int = 180) -> str:
-    for field in (node.description, node.url, node.title):
-        if not field:
+def _snippet(payload: dict[str, Any], page_text: str, tokens: list[str], max_len: int = 180) -> str:
+    for field in (
+        payload.get("description"),
+        page_text,
+        payload.get("url"),
+        payload.get("title"),
+    ):
+        if not field or not isinstance(field, str):
             continue
         lowered = field.casefold()
         positions = [lowered.find(token) for token in tokens if token in lowered]
@@ -102,7 +128,7 @@ def _snippet(node: Node, tokens: list[str], max_len: int = 180) -> str:
             start = max(0, min(positions) - 50)
             fragment = field[start : start + max_len]
             return ("…" if start > 0 else "") + fragment + ("…" if start + max_len < len(field) else "")
-    text = node.description or node.url or node.title
+    text = str(payload.get("description") or page_text or payload.get("url") or payload.get("title") or "")
     return text[:max_len] + ("…" if len(text) > max_len else "")
 
 

@@ -66,12 +66,15 @@ export function SearchBox() {
   useEffect(() => {
     if (previousScope.current === scopeKey) return;
     previousScope.current = scopeKey;
+    seqRef.current += 1;
     lastAppliedRef.current = null;
     setValue('');
     setResults([]);
     setSearchedQuery('');
+    setSearching(false);
     setActiveIndex(-1);
     setOpen(false);
+    setWebLoading(false);
     setWebData(null);
     setWebError(null);
   }, [scopeKey]);
