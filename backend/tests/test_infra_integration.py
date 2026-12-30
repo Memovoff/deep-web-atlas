@@ -79,7 +79,8 @@ async def test_postgres_migrations_isolation_snapshots_and_cascade(tmp_path: Pat
             await crawl(a_id)
             fetcher.pages[url] = {"html": page_html("PG_B", "PG_DESC_B", "PG_CONTENT_B")}
             await crawl(b_id)
-            await crawl(a_id)  # repeat A; B must stay isolated
+            fetcher.pages[url] = {"html": page_html("PG_A2", "PG_DESC_A2", "PG_CONTENT_A2")}
+            await crawl(a_id)  # repeat A with new content; B must stay isolated
 
             graph_a = (await client.get("/api/graph", params={"mode": "local", "workspace_id": a_id})).json()
             node_id = next(
@@ -91,10 +92,10 @@ async def test_postgres_migrations_isolation_snapshots_and_cascade(tmp_path: Pat
             assert any(node["id"] == node_id and node["title"] == "PG_B" for node in graph_b["nodes"])
             detail_a = (await client.get(f"/api/nodes/{node_id}", params={"workspace_id": a_id})).json()
             detail_b = (await client.get(f"/api/nodes/{node_id}", params={"workspace_id": b_id})).json()
-            assert "PG_CONTENT_A" in detail_a["page"]["text_excerpt"]
+            assert "PG_CONTENT_A2" in detail_a["page"]["text_excerpt"]
             assert "PG_CONTENT_B" not in detail_a["page"]["text_excerpt"]
             assert "PG_CONTENT_B" in detail_b["page"]["text_excerpt"]
-            assert "PG_CONTENT_A" not in detail_b["page"]["text_excerpt"]
+            assert "PG_CONTENT_A2" not in detail_b["page"]["text_excerpt"]
             history = (
                 await client.get(f"/api/nodes/{node_id}/history", params={"workspace_id": a_id})
             ).json()
