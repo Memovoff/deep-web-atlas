@@ -207,8 +207,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate compose configuration
-        run: docker compose config -q
+      - name: Validate compose configuration and loopback-only API publishing
+        run: |
+          docker compose config -q
+          docker compose config --format json > compose-config.json
+          API_PORT=18080 docker compose config --format json > compose-config-custom.json
+          python - <<'PY'
+          import json
+
+          for path, expected in (('compose-config.json', '8000'), ('compose-config-custom.json', '18080')):
+              data = json.load(open(path, encoding='utf-8'))
+              ports = data['services']['app'].get('ports', [])
+              assert len(ports) == 1, (path, ports)
+              port = ports[0]
+              assert port.get('host_ip') == '127.0.0.1', (path, port)
+              assert str(port.get('published')) == expected, (path, port)
+              assert int(port.get('target')) == 8000, (path, port)
+              for service in ('postgres', 'redis', 'worker'):
+                  assert not data['services'][service].get('ports'), (path, service)
+          print('Compose config publishes API only on 127.0.0.1 (default and custom API_PORT)')
+          PY
 
       - name: Build images
         run: docker compose build

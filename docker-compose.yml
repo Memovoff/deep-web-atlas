@@ -67,7 +67,10 @@ services:
       SEARCH_PROVIDER: "${SEARCH_PROVIDER:-}"
       SEARCH_API_KEY: "${SEARCH_API_KEY:-}"
     ports:
-      - "${API_PORT:-8000}:8000"
+      # Local-only publish: the API has no authentication, so bind to host
+      # loopback by default. Inside the Compose network app still listens on
+      # 0.0.0.0:8000 for the worker, SPA and container healthcheck.
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
