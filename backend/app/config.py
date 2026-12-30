@@ -19,9 +19,23 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DEEP WEB ATLAS"
-    app_version: str = "0.2.2"
+    app_version: str = "0.3.0"
     app_env: str = "development"
     log_level: str = "INFO"
+
+    # 0.3.0 authentication and multi-user isolation.
+    allow_registration: bool = True
+    session_cookie_name: str = "atlas_session"
+    session_cookie_secure: bool = False
+    session_ttl_hours: int = Field(default=168, ge=1, le=24 * 365)
+    auth_rate_limit_enabled: bool = True
+    auth_rate_limit_window_s: int = Field(default=300, ge=1, le=86_400)
+    auth_login_max_attempts: int = Field(default=10, ge=1, le=1000)
+    auth_register_max_attempts: int = Field(default=5, ge=1, le=1000)
+    auth_password_max_attempts: int = Field(default=5, ge=1, le=1000)
+    argon2_time_cost: int = Field(default=2, ge=1, le=10)
+    argon2_memory_cost_kib: int = Field(default=19_456, ge=1024, le=1_048_576)
+    argon2_parallelism: int = Field(default=1, ge=1, le=16)
 
     # SQLite is the zero-config local mode. PostgreSQL is the recommended shared mode:
     # postgresql+asyncpg://atlas:atlas@localhost:5432/atlas
@@ -114,6 +128,16 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def session_ttl_seconds(self) -> int:
+        return int(self.session_ttl_hours) * 3600
+
+    @property
+    def session_cookie_is_secure(self) -> bool:
+        # Explicit opt-in: local Compose/loopback serves plain HTTP; deployments
+        # behind HTTPS must set SESSION_COOKIE_SECURE=true (see SECURITY.md).
+        return bool(self.session_cookie_secure)
 
     @property
     def ai_configured(self) -> bool:

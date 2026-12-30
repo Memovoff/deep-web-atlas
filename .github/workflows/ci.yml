@@ -70,7 +70,7 @@ jobs:
       - name: Lint (ruff)
         run: |
           python -m ruff check app tests scripts
-          python -m ruff format --check app tests scripts alembic/versions/0003_reliability_history_review.py alembic/versions/0004_reliability_hardening.py
+          python -m ruff format --check app tests scripts alembic/versions/0003_reliability_history_review.py alembic/versions/0004_reliability_hardening.py alembic/versions/0005_security_multiuser_isolation.py
 
       - name: Security static analysis (bandit)
         run: python -m bandit -q -r app
@@ -78,8 +78,11 @@ jobs:
       - name: Dependency audit (pip-audit)
         run: python -m pip_audit --progress-spinner off
 
-      - name: Migrations on PostgreSQL (upgrade → check → downgrade 0003/0002 → upgrade)
+      - name: Migrations on PostgreSQL (upgrade → check → downgrade 0004/0003/0002 → upgrade)
         run: |
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m alembic downgrade 0004
           python -m alembic upgrade head
           python -m alembic check
           python -m alembic downgrade 0003
@@ -170,11 +173,19 @@ jobs:
           done
           echo "Server failed to start"; cat ../server.log; exit 1
 
+      - name: Prepare ephemeral smoke credentials
+        run: |
+          echo "SMOKE_EMAIL=smoke-${GITHUB_RUN_ID}@example.test" >> "$GITHUB_ENV"
+          echo "SMOKE_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(24))')" >> "$GITHUB_ENV"
+
       - name: Reproducible HTTP load check
         run: |
           python backend/scripts/load_check.py \
             --base-url http://127.0.0.1:8000 \
             --workspace-id demo-atlas-workspace \
+            --email "$SMOKE_EMAIL" \
+            --password "$SMOKE_PASSWORD" \
+            --register \
             --requests 80 \
             --concurrency 4 \
             --out load-report.json
@@ -183,7 +194,11 @@ jobs:
         working-directory: frontend
         run: |
           command -v google-chrome || command -v google-chrome-stable || command -v chromium || true
-          node scripts/a11y-audit.mjs --url http://127.0.0.1:8000/ --out ../a11y-report.json
+          node scripts/a11y-audit.mjs \
+            --url http://127.0.0.1:8000/ \
+            --email "$SMOKE_EMAIL" \
+            --password "$SMOKE_PASSWORD" \
+            --out ../a11y-report.json
 
       - name: Upload smoke reports
         if: always()
@@ -252,10 +267,32 @@ jobs:
 
       - name: Worker and Redis smoke checks
         run: |
-          curl -fsS http://127.0.0.1:8000/api/system > system.json
           python - <<'PY'
+          import http.cookiejar
           import json
-          data = json.load(open('system.json', encoding='utf-8'))
+          import secrets
+          import urllib.request
+
+          base = 'http://127.0.0.1:8000'
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+          payload = json.dumps({
+              'email': 'docker-smoke@example.test',
+              'display_name': 'Docker smoke',
+              'password': secrets.token_urlsafe(24),
+          }).encode('utf-8')
+          request = urllib.request.Request(
+              f'{base}/api/auth/register',
+              data=payload,
+              method='POST',
+              headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
+          )
+          with opener.open(request, timeout=15) as response:
+              assert response.status == 201
+              auth = json.loads(response.read().decode('utf-8'))
+              assert auth['user']['email'] == 'docker-smoke@example.test'
+          with opener.open(f'{base}/api/system', timeout=15) as response:
+              data = json.loads(response.read().decode('utf-8'))
           assert data['database'] == 'postgresql', data['database']
           assert data['health']['status'] == 'healthy', data['health']
           for component in ('database', 'redis', 'worker'):

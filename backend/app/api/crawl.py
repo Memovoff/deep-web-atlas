@@ -8,19 +8,23 @@ from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import delete, func, select, update
 
 from ..enums import JobStatus, TaskStatus
-from ..models import CrawlEvent, CrawlJob, CrawlReservation, CrawlTask, utcnow
+from ..models import CrawlEvent, CrawlJob, CrawlReservation, CrawlTask, User, Workspace, utcnow
 from ..schemas import CrawlCreate, CrawlRerunRequest
+from ..services.authz import (
+    require_workspace_read,
+    require_workspace_write,
+)
 from ..services.job_state import ACTIVE_JOB_STATUSES, apply_job_status
 from ..services.reservations import (
     CrawlConflictError,
     create_reserved_crawl_job,
 )
-from .deps import ManagerDep, SessionDep, SettingsDep
-from .workspaces import MUTATION_BLOCKED_DEMO, get_workspace_or_404
+from .deps import CurrentUserDep, ManagerDep, SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["crawl"])
 
 ACTIVE_STATUSES = set(ACTIVE_JOB_STATUSES)
+JOB_NOT_FOUND = "Задача обхода не найдена"
 
 
 async def _get_job_or_404(session: SessionDep, job_id: str) -> CrawlJob:
@@ -28,8 +32,23 @@ async def _get_job_or_404(session: SessionDep, job_id: str) -> CrawlJob:
     # session, so the request session must refresh any cached identity.
     job = await session.get(CrawlJob, job_id, populate_existing=True)
     if job is None:
-        raise HTTPException(status_code=404, detail="Задача обхода не найдена")
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND)
     return job
+
+
+async def _get_accessible_job(
+    session: SessionDep, job_id: str, user: User, *, write: bool = False
+) -> tuple[CrawlJob, Workspace]:
+    job = await _get_job_or_404(session, job_id)
+    if write:
+        workspace, _role = await require_workspace_write(
+            session, job.workspace_id, user, not_found_detail=JOB_NOT_FOUND
+        )
+    else:
+        workspace, _role = await require_workspace_read(
+            session, job.workspace_id, user, not_found_detail=JOB_NOT_FOUND
+        )
+    return job, workspace
 
 
 @router.post("/workspaces/{workspace_id}/crawl", status_code=status.HTTP_201_CREATED)
@@ -39,10 +58,9 @@ async def start_crawl(
     session: SessionDep,
     settings: SettingsDep,
     manager: ManagerDep,
+    user: CurrentUserDep,
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    if workspace.is_demo:
-        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
 
     if body.max_depth > settings.crawl_max_depth_cap:
         raise HTTPException(
@@ -108,6 +126,7 @@ async def start_crawl(
             max_pages_per_domain=min(body.max_pages_per_domain, body.max_pages),
             follow_external=body.follow_external,
             request_delay_ms=delay_ms,
+            created_by_user_id=user.id,
         )
     except CrawlConflictError as exc:
         raise HTTPException(status_code=409, detail=exc.message) from exc
@@ -158,13 +177,11 @@ async def rerun_job(
     session: SessionDep,
     settings: SettingsDep,
     manager: ManagerDep,
+    user: CurrentUserDep,
     body: CrawlRerunRequest | None = None,
 ) -> dict[str, Any]:
-    source_job = await _get_job_or_404(session, job_id)
+    source_job, workspace = await _get_accessible_job(session, job_id, user, write=True)
     source_job_id = source_job.id
-    workspace = await get_workspace_or_404(session, source_job.workspace_id)
-    if workspace.is_demo:
-        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
     request = body or CrawlRerunRequest()
     max_depth = request.max_depth if request.max_depth is not None else source_job.max_depth
     max_pages = request.max_pages if request.max_pages is not None else source_job.max_pages
@@ -238,6 +255,7 @@ async def rerun_job(
             request_delay_ms=delay_ms,
             extra_urls=normalized_urls[1:],
             config={"trigger": "rerun", "rerun_of": source_job_id},
+            created_by_user_id=user.id,
             extra_event=(
                 "rerun_created",
                 f"Повторный запуск обхода {source_job_id}",
@@ -258,8 +276,10 @@ async def rerun_job(
 
 
 @router.get("/workspaces/{workspace_id}/jobs")
-async def list_jobs(workspace_id: str, session: SessionDep, limit: int = 20) -> list[dict[str, Any]]:
-    await get_workspace_or_404(session, workspace_id)
+async def list_jobs(
+    workspace_id: str, session: SessionDep, user: CurrentUserDep, limit: int = 20
+) -> list[dict[str, Any]]:
+    await require_workspace_read(session, workspace_id, user)
     limit = max(1, min(limit, 100))
     jobs = (
         await session.scalars(
@@ -275,8 +295,8 @@ async def list_jobs(workspace_id: str, session: SessionDep, limit: int = 20) -> 
 
 
 @router.get("/crawl/jobs/{job_id}")
-async def get_job(job_id: str, session: SessionDep) -> dict[str, Any]:
-    job = await _get_job_or_404(session, job_id)
+async def get_job(job_id: str, session: SessionDep, user: CurrentUserDep) -> dict[str, Any]:
+    job, _workspace = await _get_accessible_job(session, job_id, user, write=False)
     stats = {status_value: 0 for status_value in (t.value for t in TaskStatus)}
     rows = (
         await session.execute(
@@ -302,8 +322,10 @@ async def get_job(job_id: str, session: SessionDep) -> dict[str, Any]:
 
 
 @router.post("/crawl/jobs/{job_id}/pause")
-async def pause_job(job_id: str, session: SessionDep, manager: ManagerDep) -> dict[str, Any]:
-    job = await _get_job_or_404(session, job_id)
+async def pause_job(
+    job_id: str, session: SessionDep, manager: ManagerDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    job, _workspace = await _get_accessible_job(session, job_id, user, write=True)
     if job.status == JobStatus.PAUSED.value:
         from ..services.crawler import serialize_job
 
@@ -325,8 +347,10 @@ async def pause_job(job_id: str, session: SessionDep, manager: ManagerDep) -> di
 
 
 @router.post("/crawl/jobs/{job_id}/resume")
-async def resume_job(job_id: str, session: SessionDep, manager: ManagerDep) -> dict[str, Any]:
-    job = await _get_job_or_404(session, job_id)
+async def resume_job(
+    job_id: str, session: SessionDep, manager: ManagerDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    job, _workspace = await _get_accessible_job(session, job_id, user, write=True)
     if job.status != JobStatus.PAUSED.value:
         raise HTTPException(status_code=409, detail="Продолжить можно только приостановленный обход")
     # Resume clears ownership/lease so either the same inline control or any
@@ -345,8 +369,10 @@ async def resume_job(job_id: str, session: SessionDep, manager: ManagerDep) -> d
 
 
 @router.post("/crawl/jobs/{job_id}/cancel")
-async def cancel_job(job_id: str, session: SessionDep, manager: ManagerDep) -> dict[str, Any]:
-    job = await _get_job_or_404(session, job_id)
+async def cancel_job(
+    job_id: str, session: SessionDep, manager: ManagerDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    job, _workspace = await _get_accessible_job(session, job_id, user, write=True)
     if job.status not in ACTIVE_STATUSES:
         raise HTTPException(status_code=409, detail="Обход уже завершён")
     now = utcnow()

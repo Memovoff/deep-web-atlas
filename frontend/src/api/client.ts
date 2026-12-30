@@ -1,6 +1,8 @@
 import type {
   AIAnalyzeResult,
   AIRelationsResult,
+  AuthSessionInfo,
+  AuthSessionResponse,
   Collection,
   CompareResponse,
   CrawlCreate,
@@ -25,6 +27,8 @@ import type {
   SystemInfo,
   WebSearchResponse,
   Workspace,
+  WorkspaceMember,
+  WorkspaceRole,
 } from './types';
 
 export class ApiError extends Error {
@@ -35,6 +39,24 @@ export class ApiError extends Error {
     this.status = status;
   }
 }
+
+let csrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+const AUTH_NO_HANDLER_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/me',
+]);
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 type QueryValue = string | number | boolean | null | undefined;
 
@@ -50,18 +72,31 @@ function withQuery(path: string, params?: Record<string, QueryValue>): string {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (!SAFE_METHODS.has(method) && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
   let response: Response;
   try {
     response = await fetch(path, {
       ...init,
-      headers: {
-        Accept: 'application/json',
-        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(init?.headers ?? {}),
-      },
+      credentials: 'include',
+      headers,
     });
   } catch {
     throw new ApiError(0, 'Сервер API недоступен. Проверьте, что backend запущен (порт 8000).');
+  }
+  if (response.status === 401) {
+    const barePath = path.split('?')[0];
+    if (!AUTH_NO_HANDLER_PATHS.has(barePath)) {
+      csrfToken = null;
+      unauthorizedHandler?.();
+    }
   }
   if (response.status === 204) return undefined as T;
   const raw = await response.text();
@@ -105,10 +140,43 @@ export interface GraphQuery {
 }
 
 export const api = {
+  authMe: () => request<AuthSessionResponse>('/api/auth/me'),
+  register: (body: { email: string; display_name: string; password: string }) =>
+    request<AuthSessionResponse>('/api/auth/register', jsonBody(body)),
+  login: (body: { email: string; password: string }) =>
+    request<AuthSessionResponse>('/api/auth/login', jsonBody(body)),
+  logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
+  logoutAll: () => request<void>('/api/auth/logout-all', { method: 'POST' }),
+  changePassword: (body: { current_password: string; new_password: string }) =>
+    request<AuthSessionResponse>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  authSessions: () => request<AuthSessionInfo[]>('/api/auth/sessions'),
+  revokeSession: (sessionId: string) =>
+    request<void>(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+
   system: () => request<SystemInfo>('/api/system'),
   workspaces: () => request<Workspace[]>('/api/workspaces'),
   createWorkspace: (body: { title: string; query?: string; description?: string }) =>
     request<Workspace>('/api/workspaces', jsonBody(body)),
+  members: (workspaceId: string) =>
+    request<WorkspaceMember[]>(`/api/workspaces/${encodeURIComponent(workspaceId)}/members`),
+  addMember: (workspaceId: string, body: { email: string; role: WorkspaceRole }) =>
+    request<WorkspaceMember>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/members`,
+      jsonBody(body),
+    ),
+  updateMember: (workspaceId: string, userId: string, role: WorkspaceRole) =>
+    request<WorkspaceMember>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'PATCH', body: JSON.stringify({ role }) },
+    ),
+  removeMember: (workspaceId: string, userId: string) =>
+    request<void>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+    ),
   updateWorkspace: (id: string, body: { title?: string; query?: string | null; description?: string | null }) =>
     request<Workspace>(`/api/workspaces/${encodeURIComponent(id)}`, {
       method: 'PATCH',

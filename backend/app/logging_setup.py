@@ -37,6 +37,8 @@ _SENSITIVE_KEYS = {
     "set-cookie",
     "x-api-key",
     "x-auth-token",
+    "csrf",
+    "csrf_token",
     "credential",
     "credentials",
     "private_key",
@@ -61,7 +63,7 @@ _DROP_KEYS = {
     "request_body",
 }
 _KEY_SENSITIVE_RE = re.compile(
-    r"(token|secret|password|passwd|pwd|api[_-]?key|apikey|authorization|cookie|"
+    r"(token|secret|password|passwd|pwd|api[_-]?key|apikey|authorization|cookie|csrf|"
     r"credential|private[_-]?key|(?:^|[_-])auth(?:$|[_-])|session[_-]?id|dsn)",
     re.IGNORECASE,
 )

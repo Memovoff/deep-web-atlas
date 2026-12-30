@@ -58,6 +58,15 @@ class WorkspaceNodeRole(StrEnum):
     MANUAL = "manual"
 
 
+class WorkspaceRole(StrEnum):
+    """Workspace-scoped authorization roles (least privilege to most)."""
+
+    VIEWER = "viewer"
+    MEMBER = "member"
+    ADMIN = "admin"
+    OWNER = "owner"
+
+
 class SourceKind(StrEnum):
     CRAWL = "crawl"
     MANUAL_URL = "manual_url"

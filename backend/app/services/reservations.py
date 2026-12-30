@@ -116,6 +116,7 @@ async def create_reserved_crawl_job(
     config: dict[str, Any] | None = None,
     seed_url: str | None = None,
     extra_event: tuple[str, str, dict[str, Any]] | None = None,
+    created_by_user_id: str | None = None,
     mutate: Callable[[AsyncSession, CrawlJob, CrawlTask], Awaitable[None]] | None = None,
     max_attempts: int = 8,
 ) -> tuple[CrawlJob, CrawlTask]:
@@ -161,6 +162,7 @@ async def create_reserved_crawl_job(
                     max_pages_per_domain=max_pages_per_domain,
                     follow_external=follow_external,
                     request_delay_ms=request_delay_ms,
+                    created_by_user_id=created_by_user_id,
                 )
                 for extra_url in extra:
                     site = safe_site(extra_url)

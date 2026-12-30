@@ -28,6 +28,10 @@ function parseArgs(argv) {
     chrome: process.env.CHROME_PATH || '',
     out: '',
     timeout: 30000,
+    email: process.env.ATLAS_A11Y_EMAIL || '',
+    password: process.env.ATLAS_A11Y_PASSWORD || '',
+    name: 'Accessibility audit',
+    register: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
@@ -44,9 +48,74 @@ function parseArgs(argv) {
     } else if (key === '--timeout' && value) {
       args.timeout = Number(value);
       i += 1;
+    } else if (key === '--email' && value) {
+      args.email = value;
+      i += 1;
+    } else if (key === '--password' && value) {
+      args.password = value;
+      i += 1;
+    } else if (key === '--name' && value) {
+      args.name = value;
+      i += 1;
+    } else if (key === '--register') {
+      args.register = true;
     }
   }
   return args;
+}
+
+function extractSessionCookie(headers) {
+  const values = typeof headers.getSetCookie === 'function'
+    ? headers.getSetCookie()
+    : [headers.get('set-cookie') || ''];
+  for (const header of values) {
+    if (!header) continue;
+    const first = header.split(';')[0];
+    if (first.startsWith('atlas_session=')) {
+      return first.slice('atlas_session='.length);
+    }
+  }
+  return '';
+}
+
+async function authenticateBrowser(client, baseUrl, args) {
+  if (!args.email || !args.password) {
+    throw new Error(
+      'Authentication required: pass --email/--password or set ATLAS_A11Y_EMAIL/ATLAS_A11Y_PASSWORD',
+    );
+  }
+  const origin = new URL(baseUrl).origin;
+  let response = await fetch(`${origin}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ email: args.email, password: args.password }),
+  });
+  if (response.status === 401 && args.register) {
+    response = await fetch(`${origin}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        email: args.email,
+        display_name: args.name,
+        password: args.password,
+      }),
+    });
+  }
+  if (!response.ok) {
+    throw new Error(`Authentication failed with HTTP ${response.status}`);
+  }
+  const cookieValue = extractSessionCookie(response.headers);
+  if (!cookieValue) throw new Error('Authentication response did not set atlas_session cookie');
+  await client.send('Network.enable');
+  await client.send('Network.setCookie', {
+    name: 'atlas_session',
+    value: cookieValue,
+    url: origin,
+    path: '/',
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: origin.startsWith('https:'),
+  });
 }
 
 function findChrome(explicit) {
@@ -383,6 +452,7 @@ async function main() {
     await client.send('Page.enable');
     await client.send('Runtime.enable');
     await client.send('Log.enable');
+    await authenticateBrowser(client, args.url, args);
 
     const consoleErrors = [];
     client.on('Runtime.exceptionThrown', (params) => {
@@ -423,6 +493,7 @@ async function main() {
 
     const report = {
       url: args.url,
+      authenticatedAs: args.email,
       generatedAt: new Date().toISOString(),
       chrome: chromePath,
       viewports: audits,

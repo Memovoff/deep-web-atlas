@@ -3,6 +3,99 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — по
 [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.3.0] — 2026-12-30
+
+**Security & Multi-user Isolation.** Серверная модель `User → Workspace → Project Data`: регистрация/вход/
+выход, cookie-сессии с отзывом, Argon2id-пароли, CSRF-защита, rate limit auth-эндпоинтов, роли
+`owner`/`admin`/`member`/`viewer` и централизованная проверка доступа для всех API, включая id-only маршруты.
+Добавлена миграция `0005_security_multiuser_isolation`; данные 0.2.x сохраняются, первый зарегистрированный
+пользователь однократно принимает бесхозные рабочие области, legacy `workspace_id = NULL` остаются
+недоступными, а worker/планировщик перепроверяют права инициатора перед выполнением.
+
+### Добавлено
+
+- **Аутентификация и сессии.** `backend/app/api/auth.py`, `services/auth.py`, `services/passwords.py`:
+  `POST /api/auth/register|login|logout|logout-all|change-password`, `GET /api/auth/me|sessions`,
+  `DELETE /api/auth/sessions/{id}`. Пароли — только Argon2id-хеши (`argon2-cffi==25.1.0`, параметры
+  `ARGON2_*`, политика длины 10–128), неизвестный email проверяется dummy-хешем, ошибки входа единообразны.
+  Сессионный токен — 48 случайных байт в HttpOnly/SameSite=Lax cookie `atlas_session` (Secure по
+  `SESSION_COOKIE_SECURE`), в БД только SHA-256-хеш, `expires_at`/`revoked_at`; logout отзывает сессию,
+  logout-all — все, смена пароля отзывает все и ротирует cookie/CSRF. CSRF-заголовок `X-CSRF-Token` обязателен
+  для всех небезопасных методов (domain-separated SHA-256 от raw token, constant-time). Rate limiter
+  (`429` + `Retry-After`) для register/login/change-password; `ALLOW_REGISTRATION` отключает регистрацию.
+- **Роли и авторизация.** `WorkspaceRole` и `services/authz.py`: `owner` (удаление workspace, управление
+  владельцами/админами, полный доступ), `admin` (запись, метаданные, управление member/viewer), `member`
+  (запись исследовательских данных), `viewer` (чтение/экспорт). Защита последнего владельца (409), demo —
+  неявный read-only viewer для всех аутентифицированных, сброс/удаление только owner (409/403). API членства:
+  `GET/POST /api/workspaces/{id}/members`, `PATCH/DELETE .../members/{user_id}`. Все рабочие области, заметки,
+  коллекции, узлы/связи, обходы, снимки, история, сравнение, review, расписания, экспорт, AI, поиск и
+  id-маршруты проверяют членство/роль; не-член получает uniform 404, нехватка права — 403, demo-мутация — 409.
+  Глобальный граф/поиск/досье ограничены доступными пользователю не-демо работами; `attach` не позволяет
+  привязать чужой угаданный узел; коллекции показывают только узлы своей работы; `/api/system` считает задания
+  в доступных работах, `/api/metrics` требует вход; `/api/health` остаётся публичным для healthcheck.
+- **UI аутентификации.** `AuthScreen` (вход/регистрация, безопасные ошибки, тема, 390px), `AccountDialog`
+  (профиль, смена пароля, выход, выход на всех устройствах), индикатор загрузки сессии и кнопка выхода в
+  `TopBar`; `api/client.ts` использует `credentials: 'include'` и CSRF-токен из памяти (не localStorage);
+  глобальный обработчик 401 очищает состояние. Logout/смена пользователя/истёкшая сессия сбрасывают граф,
+  досье, заметки, коллекции, задания, фильтры, selection/history, sequence-счётчики и
+  `localStorage.atlas.lastWorkspace`. Viewer/не-owner не видят удаление/обходы в UI (сервер всё равно проверяет).
+- **Worker/scheduler revalidation.** `crawl_jobs.created_by_user_id`/`crawl_schedules.created_by_user_id`
+  (nullable FK SET NULL) заполняются API; `CrawlManager` перед claim/подготовкой и `scheduler` перед тиком
+  проверяют активность пользователя, не-demo workspace и право записи. При отзыве доступа job переходит в
+  `failed` с событием `job_authorization_revoked`, задачи — в `skipped`, резервация удаляется; расписание
+  отключается (`disabled`, безопасный `last_error`). Legacy-задачи без инициатора допускаются только для
+  workspace без участников или с активным writer. Redis хранит только job_id; права всегда проверяются по БД.
+- **Миграция `0005_security_multiuser_isolation`.** Таблицы `users`, `sessions`, `workspace_members`,
+  `instance_state` (singleton) и колонки/индексы `created_by_user_id` в `crawl_jobs`/`crawl_schedules`.
+  Первый зарегистрированный пользователь однократно (атомарный `UPDATE instance_state`) получает `owner` всех
+  существующих workspace без участников (включая demo); последующие пользователи — только приглашения и
+  read-only demo. NULL-workspace legacy-строки сохраняются, но недоступны API. `downgrade 0004` удаляет только
+  auth-таблицы/колонки инициаторов, сохраняя данные.
+- **Безопасность/наблюдаемость.** CORS с `allow_credentials=true` только для явного allowlist и заголовков
+  `Accept/Content-Type/X-CSRF-Token`; все `/api/*` ответы `Cache-Control: no-store`/`Pragma: no-cache`, добавлен
+  `X-Permitted-Cross-Domain-Policies: none`; санитайзер логов дополнительно редактирует `csrf`/`csrf_token`;
+  логи auth-событий не содержат паролей/токенов/cookie/CSRF; `argon2-cffi` и bindings добавлены в
+  `requirements.txt`/`pyproject.toml` (Argon2id). SSRF/robots/сетевые проверки не изменялись.
+- **Документация/скрипты.** `README.md`, `SECURITY.md`, `ARCHITECTURE.md`, `DATA_MODEL.md`, `AGENTS.md`,
+  `ROADMAP.md`, `PRODUCT_SPEC.md`, `.env.example`, `docker-compose.yml` обновлены под 0.3.0; `load_check.py`
+  получил cookie/CSRF-аутентификацию (`--email/--password/--register`), `a11y-audit.mjs` логинится через
+  `/api/auth/login`/`register` и устанавливает cookie в Chrome; smoke/Docker CI обновлены.
+
+### Тесты
+
+- Backend: `tests/test_auth.py` (Argon2id, cookie-флаги, CSRF, logout/смена пароля/отзыв/истечение, rate limit,
+  uniform login, отсутствие секретов в логах), `tests/test_membership_roles.py` (матрица ролей, последний
+  owner, demo read-only/сброс), `tests/test_multi_user_isolation.py` (A/B на всех API/id-маршрутах, attach,
+  глобальные границы, NULL legacy, коллекции), `tests/test_authz_background.py` + Redis-тест в
+  `test_infra_integration.py` (revalidation worker/scheduler), `tests/test_migration_0005.py` (сохранение
+  0.2.x, первый пользователь, NULL legacy, downgrade/upgrade), обновлённые `test_security_headers.py`
+  (CORS/credentials/no-store). Существующие тесты переведены на авто-аутентифицированный fixture с CSRF;
+  добавлен `running_unsigned_client` для негативных проверок.
+- Frontend: `src/Auth.test.tsx` (вход/регистрация/ошибка входа/смена пароля/logout-all/очистка состояния между
+  пользователями/401-истечение сессии), расширен `src/api/client.test.ts` (credentials, CSRF на мутациях,
+  обработчик 401); обновлены `App.test.tsx` (auth/me mock и роли) и общие тесты.
+
+### Остаточные ограничения
+
+- Нет TLS в самом приложении (используйте HTTPS reverse-proxy и `SESSION_COOKIE_SECURE=true`), нет email-
+  подтверждения/восстановления пароля/MFA/удаления аккаунта/глобального администратора; rate limit
+  auth-эндпоинтов — in-memory одного процесса; demo-workspace общий read-only для всех аутентифицированных;
+  приглашение по email доступно только для уже зарегистрированного аккаунта. Первый зарегистрированный
+  пользователь получает бесхозные workspace 0.2.x — не открывайте регистрацию посторонним до создания своего
+  аккаунта. Прямой доступ к БД/файлам/env обходит приложение. Полный список — в [SECURITY.md](SECURITY.md).
+
+### Проверено локально (0.3.0)
+
+- Backend: `pytest` — **148 passed, 5 skipped** (skip — реальные PostgreSQL/Redis тесты, выполняются в CI);
+  `ruff check`, `ruff format --check`, `bandit`, `pip-audit` — без замечаний; SQLite Alembic
+  `upgrade head`/`check`/`downgrade 0004`/`upgrade`/`downgrade 0003/0002`/`upgrade` — PASS.
+- Frontend: `npm run typecheck`, `vitest` — **52 passed**, `npm run build`, `npm audit --audit-level=high` —
+  0 уязвимостей.
+- Smoke: `load_check.py` с auth/CSRF (20 запросов, 0 ошибок), Chrome CDP axe-аудит под аутентификацией PASS
+  (1440/1024/390 + системный диалог, 0 нарушений/ошибок консоли), `docker compose config` только
+  loopback-публикация `127.0.0.1`. Реальные PostgreSQL 17/Redis 8/Docker Compose и Redis-worker revalidation
+  проверяются в CI workflow на PR (локальный Docker daemon недоступен).
+
 ## [0.2.2] — 2026-12-30
 
 **Workspace Scope Finalization & Pre-Merge Verification.** Закрыт дефект R-06 (workspace scope API связей) из

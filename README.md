@@ -4,8 +4,8 @@
 страниц → граф связей с доказательствами → интерактивная карта, где у каждой связи виден первоисточник,
 метод обнаружения, дата, уверенность и статус проверки.
 
-Версия: **0.2.2** (Workspace Scope Finalization; база 0.2.0–0.2.1 — Reliability & Verification / Hardening) ·
-Интерфейс на русском языке · Локальный запуск без обязательных внешних сервисов.
+Версия: **0.3.0** (Security & Multi-user Isolation; база 0.2.0–0.2.2 — Reliability / Workspace Scope) ·
+Интерфейс на русском языке · Локальный запуск без обязательных внешних сервисов (аккаунты и роли уже включены).
 **Репозиторий:** <https://github.com/Memovoff/deep-web-atlas> (ветка `main`; тег MVP `v0.1.0-mvp`).
 
 > Это не зеркало интернета и не замена поисковой системе. Атлас показывает только то, что вы сознательно
@@ -84,8 +84,20 @@
   не-демо связи с provenance и `workspace_id`, не показывая локальные заголовки и legacy-связи без workspace.
   Frontend передаёт `workspace_id` из маршрута (локально) или выбранной связи (глобально) и сбрасывает старое
   досье/историю при смене исследования.
+- **Аккаунты, роли и multi-user изоляция (0.3.0).** Регистрация/вход/выход, серверные cookie-сессии с
+  отзывом (logout, logout-all, смена пароля отзывает остальные сессии), Argon2id-хеши паролей, CSRF-заголовок
+  `X-CSRF-Token` для мутаций, rate limit на auth-эндпоинты и безопасные ошибки. Роли workspace: `owner`
+  (всё, включая удаление и управление владельцами), `admin` (запись, метаданные, управление member/viewer),
+  `member` (запись исследовательских данных), `viewer` (только чтение/экспорт). Все API и id-маршруты
+  проверяют членство в workspace централизованно (`services/authz.py`); чужой workspace/объект → uniform 404,
+  недостаточно прав → 403, demo-мутации → 409. Глобальный граф/поиск/досье объединяют только доступные
+  пользователю не-демо работы; legacy-строки с `workspace_id = NULL` недоступны; worker и планировщик
+  перепроверяют права инициатора задания/расписания перед выполнением. Первый зарегистрированный пользователь
+  однократно получает существующие бесхозные работы 0.2.x (включая demo) как `owner`; последующие пользователи
+  видят demo только для чтения и приглашаются в работы по email. Подробнее — [SECURITY.md](SECURITY.md).
 - **Демо-набор.** Синтетический граф (21 объект, 35 связей, все 8 типов узлов и связей) на зарезервированных
-  доменах `.example`. Явно помечен как демо, доступен только для чтения и исключён из глобального атласа.
+  доменах `.example`. Явно помечен как демо, доступен только для чтения (общий read-only для всех
+  аутентифицированных пользователей) и исключён из глобального атласа.
 - **Необязательные интеграции.** AI-анализ через любой OpenAI-совместимый `/chat/completions` (строгая
   валидация, удаление неизвестных URL, гипотезы только с дословной цитатой, только статус `HYPOTHESIS`);
   внешний веб-поиск (`brave` / `tavily`) как подсказки для стартовых URL. Без ключей обе функции выключены,
@@ -187,6 +199,28 @@ backend.
 обновления пересоберите frontend (`npm run build`) и перезапустите backend; существующие данные, снимки,
 история проверок и резервации сохраняются.
 
+### Обновление 0.2.2 → 0.3.0
+
+Миграция `0005_security_multiuser_isolation` добавляет таблицы `users`, `sessions`, `workspace_members`,
+`instance_state` и nullable-колонки `created_by_user_id` в `crawl_jobs`/`crawl_schedules`; существующие
+данные 0.2.x сохраняются, `workspace_id = NULL` legacy-строки остаются недоступны API. После обновления
+пересоберите frontend (`npm run build`), сделайте резервную копию БД и выполните Alembic из `backend`:
+
+```powershell
+Copy-Item data\atlas.db data\atlas-0.2.2.backup.db
+.\.venv\Scripts\python.exe -m alembic current        # ожидается 0004
+.\.venv\Scripts\python.exe -m alembic upgrade head   # 0004 → 0005
+.\.venv\Scripts\python.exe -m alembic check          # без расхождений
+```
+
+При первом открытии UI зарегистрируйте первый аккаунт: он однократно становится `owner` всех существующих
+рабочих областей без участников (включая demo), чтобы данные 0.2.x не потерялись. Последующие пользователи
+получают только demo read-only и приглашения участников в конкретные исследования. Пароли и сессионные
+cookie передаются по сети — за пределами loopback используйте HTTPS reverse-proxy и
+`SESSION_COOKIE_SECURE=true`. `alembic downgrade 0004` удаляет учетные записи/сессии/членство и колонки
+инициаторов, сохраняя остальные данные (после отката API снова работает без аутентификации — только для
+локального восстановления).
+
 Для разработки интерфейса с горячей перезагрузкой:
 
 ```powershell
@@ -213,6 +247,12 @@ npm run dev        # http://localhost:5173, /api проксируется на 1
 | `WORKER_HEARTBEAT_INTERVAL_S`, `WORKER_HEARTBEAT_TIMEOUT_S` | `5`, `30` | Heartbeat Redis-воркера в БД и порог свежести |
 | `AI_MODEL`, `OPENAI_API_KEY` | пусто | Включают AI-анализ (любой OpenAI-совместимый endpoint через `AI_BASE_URL`) |
 | `SEARCH_PROVIDER`, `SEARCH_API_KEY` | пусто | Включают внешний веб-поиск (`brave` или `tavily`) |
+| `ALLOW_REGISTRATION` | `true` | Разрешить публичную регистрацию; `false` — только существующие аккаунты |
+| `SESSION_COOKIE_NAME`, `SESSION_TTL_HOURS` | `atlas_session`, `168` | Имя HttpOnly cookie сессии и срок жизни (часы) |
+| `SESSION_COOKIE_SECURE` | `false` | `true` обязательно за HTTPS reverse-proxy (Secure cookie) |
+| `AUTH_RATE_LIMIT_ENABLED`, `AUTH_RATE_LIMIT_WINDOW_S` | `true`, `300` | Встроенный лимит попыток регистрации/входа/смены пароля (в памяти процесса) |
+| `AUTH_LOGIN_MAX_ATTEMPTS`, `AUTH_REGISTER_MAX_ATTEMPTS`, `AUTH_PASSWORD_MAX_ATTEMPTS` | `10`, `5`, `5` | Число попыток в окне лимита |
+| `ARGON2_TIME_COST`, `ARGON2_MEMORY_COST_KIB`, `ARGON2_PARALLELISM` | `2`, `19456`, `1` | Параметры Argon2id-хеширования паролей |
 
 Полный список — в [.env.example](.env.example).
 
@@ -232,10 +272,11 @@ docker compose up --build
   HTTP-запросов. В Compose переданы настройки планировщика, снимков и heartbeat (см. `docker-compose.yml`).
 
 Интерфейс: <http://127.0.0.1:8000/> (порт хоста задаётся `API_PORT`). API публикуется **только на
-`127.0.0.1`** (`127.0.0.1:${API_PORT:-8000}:8000`): у приложения нет аутентификации, поэтому привязка к
-loopback — безопасное значение по умолчанию. Внутри Compose-сети `app` по-прежнему слушает `0.0.0.0:8000`,
-так что worker, SPA и healthcheck работают без изменений; менять привязку на внешние интерфейсы без
-reverse-proxy с аутентификацией/TLS нельзя. Подробнее — [SECURITY.md](SECURITY.md).
+`127.0.0.1`** (`127.0.0.1:${API_PORT:-8000}:8000`): аутентификация и RBAC уже включены, но loopback остаётся
+безопасным значением по умолчанию для локального HTTP (без TLS). Внутри Compose-сети `app` по-прежнему
+слушает `0.0.0.0:8000`, так что worker, SPA и healthcheck работают без изменений; для публикации на внешние
+интерфейсы используйте reverse-proxy с TLS и установите `SESSION_COOKIE_SECURE=true`. Подробнее —
+[SECURITY.md](SECURITY.md).
 
 > **Статус проверки:** локально проверены SQLite-режим, Alembic-миграции (SQLite) и весь код, включая
 > браузерную проверку 0.2.0; **Docker Compose, PostgreSQL 17 и Redis 8 в этой среде в рантайме не
@@ -347,10 +388,11 @@ ATLAS/
 
 Интеграционные тесты PostgreSQL/Redis включаются переменными `TEST_DATABASE_URL` и `TEST_REDIS_URL`; без
 них два теста `tests/test_infra_integration.py` пропускаются (`skipped`). Нагрузочная проверка (только
-stdlib; создаёт и удаляет временное исследование, внешние сайты не обходит):
+stdlib; логинится (или регистрирует smoke-аккаунт с `--register`), создаёт и удаляет временное исследование,
+внешние сайты не обходит):
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\load_check.py --base-url http://127.0.0.1:8000 --workspace-id demo-atlas-workspace --requests 80 --concurrency 4 --out ..\.cache\load-report.json
+.\.venv\Scripts\python.exe scripts\load_check.py --base-url http://127.0.0.1:8000 --workspace-id demo-atlas-workspace --email smoke@example.test --password <local-password> --register --requests 80 --concurrency 4 --out ..\.cache\load-report.json
 ```
 
 Из каталога `frontend`:
@@ -359,8 +401,8 @@ stdlib; создаёт и удаляет временное исследован
 npm run typecheck
 npm run test
 npm run build
-npm run a11y         # против http://127.0.0.1:8000/ (нужен Chrome; путь можно задать CHROME_PATH)
-node scripts/a11y-audit.mjs --url http://127.0.0.1:8000/ --out path\to\report.json
+npm run a11y         # против http://127.0.0.1:8000/ (нужен Chrome и ATLAS_A11Y_EMAIL/ATLAS_A11Y_PASSWORD)
+node scripts/a11y-audit.mjs --url http://127.0.0.1:8000/ --email smoke@example.test --password <local-password> --out path\to\report.json
 ```
 
 `npm run a11y` использует `axe-core` (devDependency) и Chrome через DevTools Protocol: проверяет 1440, 1024 и
@@ -377,7 +419,7 @@ $env:ALEMBIC_DATABASE_URL="sqlite+aiosqlite:///./data/alembic_check.db"
 ```
 
 CI (`.github/workflows/ci.yml`) запускает: backend на Python 3.12 и 3.13 с сервисами `postgres:17-alpine` и
-`redis:8-alpine` (ruff, bandit, pip-audit, Alembic `upgrade/check/downgrade 0003/upgrade/downgrade 0002/upgrade`,
+`redis:8-alpine` (ruff, bandit, pip-audit, Alembic `upgrade/check/downgrade 0004/0003/0002/upgrade`,
 pytest с реальными интеграционными тестами PostgreSQL/Redis), frontend на Node 22 (typecheck, vitest+axe,
 build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` + `a11y-audit.mjs`) и Docker Compose
 (`config`, `build`, `up --wait`, health/worker/Redis-проверки, `volatile-lru`/AOF и рестарт Redis с проверкой
@@ -385,65 +427,43 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
 
 ## Что проверено, а что нет
 
-**Проверено для 0.2.2 в этой среде (Windows, Python 3.13 venv, Node 22.14, SQLite):**
+**Проверено для 0.3.0 в этой среде (Windows, Python 3.13 venv, Node 22.14, SQLite):**
 
-- **Backend:** `pytest` — **133 passed, 4 skipped** (skipped — реальные PostgreSQL/Redis тесты
+- **Backend:** `pytest` — **148 passed, 5 skipped** (skip — реальные PostgreSQL/Redis тесты
   `tests/test_infra_integration.py`, требующие `TEST_DATABASE_URL`/`TEST_REDIS_URL`; в CI они выполняются).
-  В наборе: API, SSRF/robots (не изменялись), краулер на фейковом fetcher (условный GET/304,
-  403/429/5xx/timeout/robots без удаления, 404/410 с удалением), снимки/ссылки, сравнение и частичные
-  прогоны, повтор, расписания (due-тик, гонка, missed-tick без серии догоняющих запусков, остановка цикла,
-  ошибка enqueue), review queue/batch/аудит, health/heartbeat, миграции `0002`–`0004` и регрессии
-  0.2.1–0.2.2: `test_secret_sanitization.py` (обычные логи, traceback, вложенные события, worker/Redis-ошибки),
-  `test_leases_and_state.py` (машина состояний, lease claim/guard/renew/recover/release, гонка двух
-  менеджеров, stale-воркер, resume во время in-flight fetch), `test_queue_reliability.py`
-  (идемпотентность, сверка БД↔Redis, потеря очереди, `preserve`, ошибка enqueue и inline-fallback),
-  `test_reservations.py` (8 параллельных стартов → 1×201 и 7×409, гонка API+планировщика+run-now,
-  self-heal устаревших резерваций, рестарт с requeue), `test_scheduler_hardening.py`,
-  `test_snapshot_workspace_isolation.py`, `test_edge_workspace_isolation.py` (R-06: A/B detail/history/PATCH,
-  422/404 без раскрытия, одинаковые глобальные узлы, batch confirm/reject, очередь, экспорт, глобальный
-  граф, legacy NULL-edge, demo 409, испорченное cross-workspace событие), `test_compose_config.py`
-  (итоговый `docker compose config`: `host_ip=127.0.0.1`, default/`API_PORT=18080`, внутренние сервисы без
-  ports) и `test_migration_0004.py`.
-  `ruff check app tests scripts`, `ruff format --check`, `bandit -q -r app scripts`, `pip-audit` — без замечаний.
-  `docker compose config -q` и `docker compose config --format json` (default и `API_PORT=18080`) — PASS,
-  `host_ip=127.0.0.1`.
-- **Alembic:** миграции `0002`–`0004` на SQLite/PostgreSQL, включая `upgrade head` → `check` →
-  `downgrade 0003` → `upgrade head` → `check` и проверку на копии локальной рабочей базы 0.2.0 с сохранением
-  данных. В 0.2.2 новых миграций нет; `0001`–`0004` не изменялись.
-- **Frontend:** `tsc --noEmit`, `vitest` — **45 passed** (включая `client.test.ts` на `workspace_id` и
-  404/422, проверку `?workspace_id=ws-1` для detail/PATCH снимка и связи, переключение ws-1 → ws-2 без старого
-  досье, отображение истории после batch confirm/comment/reject), production-сборка Vite; `npm audit` —
-  0 уязвимостей.
-- **Локальный Chrome CDP axe-аудит 0.2.2:** PASS на 1440/1024/390 и в системном диалоге — 0 нарушений,
- 0 ошибок консоли, без горизонтального переполнения.
-- **CI 0.2.2 (GitHub Actions):** workflow [run 52822900732](https://github.com/Memovoff/deep-web-atlas/actions/runs/52822900732)
-  на коммите `9a98719` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
-  Redis 8 — **137 passed** в каждом (включая R-06 edge-isolation, compose-config, leases и все PG/Redis
-  интеграционные тесты), ruff/bandit/pip-audit, Alembic
-  `upgrade/check → downgrade 0003 → upgrade/check → downgrade 0002/upgrade/check`; frontend Node 22 —
-  45 passed/typecheck/build/npm audit; smoke (load check + браузерный axe); Docker Compose (PostgreSQL 17 +
-  Redis 8 + app + worker) — проверка loopback-публикации API (`127.0.0.1`, default/`API_PORT=18080`),
-  health/worker/Redis, `volatile-lru`/`appendonly yes`, маркер в `atlas:crawl:queue` пережил рестарт Redis,
-  стек вернулся в `healthy`. Предыдущий run `52817450624` на `d9c40be` также прошёл 5/5 (134 passed ×2).
-- **CI 0.2.1 (GitHub Actions, история):** workflow [run 52804686948](https://github.com/Memovoff/deep-web-atlas/actions/runs/52804686948)
-  на коммите `cbe5088` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
-  Redis 8 — **132 passed** в каждом (включая новые PG/Redis тесты: гонка резерваций, concurrent claim,
-  `volatile-lru` вытеснение при сохранении queue-ключа, потеря очереди и сверка), Alembic
-  `upgrade/check → downgrade 0003 → upgrade/check → downgrade 0002 → upgrade/check` на PostgreSQL 17;
-  frontend Node 22; smoke (load check + браузерный axe через Chrome CDP); Docker Compose (PostgreSQL 17 +
-  Redis 8 + app + worker) — включая проверку `volatile-lru`/`appendonly yes`, остановку воркера, маркер в
-  `atlas:crawl:queue`, рестарт Redis с сохранением маркера и восстановление `healthy` после старта воркера
-  (`Queue after Redis restart: restart-persistence-marker`, `Stack healthy after Redis restart`).
-- **Ранее (0.2.0):** браузерный axe-аудит 1440/1024/390, load check (80 запросов, 0 ошибок, p95 79.2 ms) и
-  Chrome CDP-сценарии проверены на 0.2.0; в 0.2.1 smoke (load + axe) повторно пройден в CI.
+  В наборе: все регрессии 0.2.0–0.2.2 (SSRF/robots, краулер, снимки/сравнение, review, расписания,
+  lease/резервации/очередь, изоляция workspace/edge) + новые `test_auth.py` (Argon2id, cookie-флаги, CSRF,
+  logout/смена пароля/отзыв/expire, rate limit, uniform login, отсутствие секретов в логах),
+  `test_membership_roles.py` (матрица owner/admin/member/viewer, последний owner, demo read-only/сброс),
+  `test_multi_user_isolation.py` (A/B на всех API и id-маршрутах, attach, глобальные границы, legacy NULL,
+  коллекции), `test_authz_background.py` (worker/scheduler revalidation и legacy-инициатор),
+  `test_migration_0005.py`, обновлённые `test_security_headers.py` (CORS/credentials/no-store) и
+  Redis-worker revalidation тест в `test_infra_integration.py`. `ruff check app tests scripts`,
+  `ruff format --check`, `bandit -q -r app`, `pip-audit` — без замечаний; `docker compose config -q` и
+  `--format json` (default/`API_PORT`) подтверждают loopback-публикацию `host_ip=127.0.0.1`.
+- **Alembic:** на SQLite проверены `upgrade head`, `check`, `downgrade 0004` → `upgrade head` → `check`,
+  downgrade `0003`/`0002` → `upgrade head`; `test_migration_0005.py` проверяет сохранение данных 0.2.x,
+  одноразовое принятие workspace первым пользователем, недоступность NULL legacy-строк и обратимый
+  downgrade до `0004` с повторным upgrade. Исторические `0001`–`0004` не изменялись.
+- **Frontend:** `tsc --noEmit`, `vitest` — **52 passed** (включая `Auth.test.tsx`: вход/регистрация/ошибка
+  входа/смена пароля/logout-all/очистка данных между пользователями/401-истечение/axe экранов входа и
+  регистрации; `client.test.ts`: `credentials: 'include'`, CSRF на мутациях, обработчик 401; обновлённые
+  `App.test.tsx`), production-сборка Vite; `npm audit --audit-level=high` — 0 уязвимостей.
+- **Локальный smoke 0.3.0:** `backend/scripts/load_check.py` с регистрацией/логином/CSRF выполнил 20
+  запросов (concurrency 2) — `passed=true`, 0 ошибок, create/read/delete workspace успешны; Chrome CDP
+  axe-аудит `frontend/scripts/a11y-audit.mjs` под аутентифицированной сессией — PASS на 1440/1024/390 и в
+  системном диалоге (0 нарушений, 0 ошибок консоли, без горизонтального переполнения).
+- **CI 0.3.0 (GitHub Actions):** workflow обновлён (ruff/format включая `0005`, Alembic downgrade
+  0004/0003/0002, backend 3.12/3.13 с PostgreSQL 17/Redis 8, frontend, smoke с auth load_check/a11y, Docker
+  Compose с auth smoke/loopback/Redis restart). Результат запуска на PR фиксируется в описании PR и финальном
+  отчёте.
 
-**НЕ ПРОВЕРЕНО локально (ограничения среды; проверено в CI):**
+**НЕ ПРОВЕРЕНО локально (ограничения среды; проверяется в CI):**
 
 - **PostgreSQL 17, Redis 8 и Docker Compose локально в рантайме — NOT RUN.** Docker daemon на локальной
   машине недоступен (`npipe:////./pipe/dockerDesktopLinuxEngine`, WSL2 не установлен), локальных
-  PostgreSQL/Redis нет. Реальные PostgreSQL 17/Redis 8 интеграционные тесты, Compose-стек и рестарт Redis
-  проверены в CI (run 52822900732 на коде `9a98719`); на локальной машине с Docker рекомендуется повторить
-  `docker compose up --build`.
+  PostgreSQL/Redis нет. Реальные PostgreSQL 17/Redis 8 интеграционные тесты (включая атомарные миграции
+  0005 и Redis-worker revalidation), Compose-стек и рестарт Redis выполняются в CI workflow на PR.
 - **Живые AI- и веб-поиск-провайдеры (NOT RUN):** ключи не задавались; сценарии проверены с моками
   транспорта. UI-блок AI при выключенной интеграции проверен в браузере.
 
@@ -471,8 +491,10 @@ git push origin main
 
 ## Ограничения и безопасность
 
-- Проект рассчитан на **локальное использование одним исследователем**: аутентификации и разграничения доступа
-  нет, поэтому не выставляйте его в открытый интернет без обратного прокси с аутентификацией.
+- Проект поддерживает **локальные аккаунты, роли и multi-user изоляцию** (`owner`/`admin`/`member`/`viewer`),
+  но не содержит встроенного TLS/восстановления пароля/MFA и распределённого rate limit. Не выставляйте его в
+  открытый интернет без HTTPS reverse-proxy, `SESSION_COOKIE_SECURE=true` и внешнего ограничения запросов;
+  первый зарегистрированный пользователь принимает существующие бесхозные работы 0.2.x.
 - Обход — только публичные HTTP(S)-ресурсы; `robots.txt`, задержки и лимиты обязательны. Подробности угроз и
   мер — в [SECURITY.md](SECURITY.md).
 - Покрытие интернета не заявляется; данные ограничены выполненными обходами и ручными добавлениями.

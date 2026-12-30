@@ -48,6 +48,7 @@ from ..models import (
     WorkspaceNode,
     utcnow,
 )
+from .authz import authorize_job_execution
 from .graph import (
     ensure_edge,
     ensure_node,
@@ -594,6 +595,10 @@ class CrawlManager:
                 if latest.status == JobStatus.PAUSED.value:
                     return "paused"
                 return "busy"
+            allowed, reason = await authorize_job_execution(session, claimed)
+            if not allowed:
+                await self._deny_unauthorized_job(session, claimed, reason)
+                return "unauthorized"
             # A new owner (or restart after crash) requeues a task that was RUNNING
             # when the previous lease was lost; committed outcomes are untouched.
             await session.execute(
@@ -614,6 +619,50 @@ class CrawlManager:
             await session.commit()
             return "claimed"
 
+    async def _deny_unauthorized_job(self, session: AsyncSession, job: CrawlJob, reason: str) -> None:
+        """Stop a job whose initiating user lost write access to the workspace."""
+        now = utcnow()
+        apply_job_status(
+            job,
+            JobStatus.FAILED.value,
+            now=now,
+            error="Доступ к исследованию отозван: выполнение обхода остановлено.",
+        )
+        job.finished_at = now
+        await session.execute(
+            update(CrawlTask)
+            .where(
+                CrawlTask.job_id == job.id,
+                CrawlTask.status.in_([TaskStatus.QUEUED.value, TaskStatus.RUNNING.value]),
+            )
+            .values(
+                status=TaskStatus.SKIPPED.value,
+                error="authorization_revoked",
+                processed_at=now,
+            )
+        )
+        await session.execute(delete(CrawlReservation).where(CrawlReservation.job_id == job.id))
+        add_event(
+            session,
+            job.id,
+            "job_authorization_revoked",
+            "Обход остановлен: у инициатора больше нет прав на изменение исследования.",
+            level="warning",
+            data={"reason": reason},
+        )
+        metrics.inc("crawls_finished_total")
+        await session.commit()
+        log_event(
+            logger,
+            "crawl_job_authorization_revoked",
+            level=logging.WARNING,
+            service="crawler",
+            crawl_job_id=job.id,
+            workspace_id=job.workspace_id,
+            result="denied",
+            reason=reason,
+        )
+
     async def _claim_next(self, job_id: str) -> TaskSnapshot | object | None:
         async with self.session_factory() as session:
             # The conditional UPDATE is the first statement in the transaction:
@@ -625,6 +674,10 @@ class CrawlManager:
                 latest = await session.get(CrawlJob, job_id)
                 if latest is not None and latest.status == JobStatus.PAUSED.value:
                     return _PAUSED
+                return None
+            allowed, reason = await authorize_job_execution(session, job)
+            if not allowed:
+                await self._deny_unauthorized_job(session, job, reason)
                 return None
             # We now own the job again/continuously: any task left RUNNING from
             # a rejected stale outcome or pre-lease crash must be retried.
@@ -1943,6 +1996,7 @@ async def create_crawl_job(
     max_pages_per_domain: int,
     follow_external: bool,
     request_delay_ms: int,
+    created_by_user_id: str | None = None,
 ) -> tuple[CrawlJob, CrawlTask]:
     normalized = normalize_url(url)
     site = safe_site(normalized)
@@ -1958,6 +2012,7 @@ async def create_crawl_job(
         max_pages_per_domain=min(max_pages_per_domain, max_pages),
         follow_external=follow_external,
         request_delay_ms=request_delay_ms,
+        created_by_user_id=created_by_user_id,
         config={
             "user_agent": settings.crawler_user_agent,
             "max_redirects": settings.crawler_max_redirects,

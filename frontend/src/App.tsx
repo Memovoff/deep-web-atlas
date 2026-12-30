@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { PanelLeftOpen, PanelRightOpen } from 'lucide-react';
+import { LoaderCircle, PanelLeftOpen, PanelRightOpen } from 'lucide-react';
 import { useAtlas } from './state/AtlasContext';
 import { TopBar } from './components/TopBar';
 import { LeftPanel } from './components/LeftPanel';
@@ -7,8 +7,34 @@ import { MapPlate } from './components/MapPlate';
 import { RightPanel } from './components/RightPanel';
 import { BottomBar } from './components/BottomBar';
 import { Toasts } from './components/Toasts';
+import { AuthScreen } from './components/AuthScreen';
+import { BrandMark } from './components/BrandMark';
 
 export default function App() {
+  const { authLoading, user } = useAtlas();
+  if (authLoading) {
+    return (
+      <div className="auth-shell">
+        <main className="auth-card auth-card--loading" role="status" aria-live="polite">
+          <div className="auth-brand">
+            <BrandMark size={42} />
+            <div>
+              <p className="eyebrow">DEEP WEB ATLAS</p>
+              <p className="auth-loading-line">
+                <LoaderCircle size={16} className="spin" aria-hidden="true" />
+                Проверяем сессию…
+              </p>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+  if (!user) return <AuthScreen />;
+  return <AtlasApp />;
+}
+
+function AtlasApp() {
   const { leftOpen, rightOpen, toggleLeft, toggleRight, closeLeft, closeRight } = useAtlas();
   const drawerRef = useRef<{ side: 'left' | 'right' | null; trigger: HTMLElement | null }>({
     side: null,

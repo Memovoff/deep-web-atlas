@@ -7,6 +7,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .enums import EdgeType, NodeType
+from .services.auth import normalize_email
+from .services.passwords import validate_password_policy
 
 
 def _strip_required(value: str) -> str:
@@ -14,6 +16,61 @@ def _strip_required(value: str) -> str:
     if not cleaned:
         raise ValueError("Значение не может быть пустым")
     return cleaned
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    display_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=10, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, value: str) -> str:
+        return normalize_email(value)
+
+    @field_validator("display_name")
+    @classmethod
+    def _display_name(cls, value: str) -> str:
+        return _strip_required(value)
+
+    @field_validator("password")
+    @classmethod
+    def _password(cls, value: str) -> str:
+        return validate_password_policy(value)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=256)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, value: str) -> str:
+        return normalize_email(value)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=10, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _new_password(cls, value: str) -> str:
+        return validate_password_policy(value)
+
+
+class WorkspaceMemberAdd(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    role: Literal["viewer", "member", "admin", "owner"] = "member"
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, value: str) -> str:
+        return normalize_email(value)
+
+
+class WorkspaceMemberUpdate(BaseModel):
+    role: Literal["viewer", "member", "admin", "owner"]
 
 
 class WorkspaceCreate(BaseModel):

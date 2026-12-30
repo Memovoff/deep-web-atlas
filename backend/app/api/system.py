@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 
 from ..enums import JobStatus
 from ..models import CrawlJob, CrawlSchedule, utcnow
+from ..services.authz import accessible_workspace_ids
 from ..services.demo import DEMO_DISCLAIMER, DEMO_WORKSPACE_ID
 from ..services.export import COVERAGE_STATEMENT
 from ..services.graph import iso_utc
@@ -19,7 +20,7 @@ from ..services.heartbeat import (
     worker_heartbeat_age_seconds,
 )
 from ..services.metrics import metrics as global_metrics
-from .deps import AIDep, RedisDep, SessionDep, SettingsDep
+from .deps import AIDep, CurrentUserDep, RedisDep, SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -31,7 +32,11 @@ ACTIVE_JOB_STATUSES = (
 
 
 async def _health_components(
-    session: SessionDep, settings: SettingsDep, redis: RedisDep
+    session: SessionDep,
+    settings: SettingsDep,
+    redis: RedisDep,
+    *,
+    workspace_ids: list[str] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     now = utcnow()
     database_status = "healthy"
@@ -63,20 +68,17 @@ async def _health_components(
         queue_length = await redis.queue_length()
         processing_length = await redis.processing_length()
 
-    active_jobs = int(
-        await session.scalar(
-            select(func.count()).select_from(CrawlJob).where(CrawlJob.status.in_(ACTIVE_JOB_STATUSES))
-        )
-        or 0
+    job_stmt = select(func.count()).select_from(CrawlJob).where(CrawlJob.status.in_(ACTIVE_JOB_STATUSES))
+    schedule_stmt = (
+        select(func.count())
+        .select_from(CrawlSchedule)
+        .where(CrawlSchedule.enabled.is_(True), CrawlSchedule.next_run_at <= now)
     )
-    due_schedules = int(
-        await session.scalar(
-            select(func.count())
-            .select_from(CrawlSchedule)
-            .where(CrawlSchedule.enabled.is_(True), CrawlSchedule.next_run_at <= now)
-        )
-        or 0
-    )
+    if workspace_ids is not None:
+        job_stmt = job_stmt.where(CrawlJob.workspace_id.in_(workspace_ids))
+        schedule_stmt = schedule_stmt.where(CrawlSchedule.workspace_id.in_(workspace_ids))
+    active_jobs = int(await session.scalar(job_stmt) or 0)
+    due_schedules = int(await session.scalar(schedule_stmt) or 0)
 
     heartbeat_row = await get_worker_heartbeat(session)
     heartbeat_age = worker_heartbeat_age_seconds(heartbeat_row, now=now)
@@ -159,7 +161,8 @@ async def health(session: SessionDep, settings: SettingsDep, ai: AIDep, redis: R
 
 
 @router.get("/metrics")
-async def metrics_endpoint() -> dict[str, Any]:
+async def metrics_endpoint(user: CurrentUserDep) -> dict[str, Any]:
+    del user
     return {
         "generated_at": iso_utc(utcnow()),
         "metrics": global_metrics.snapshot(),
@@ -169,10 +172,17 @@ async def metrics_endpoint() -> dict[str, Any]:
 
 @router.get("/system")
 async def system_info(
-    session: SessionDep, settings: SettingsDep, ai: AIDep, redis: RedisDep
+    session: SessionDep,
+    settings: SettingsDep,
+    ai: AIDep,
+    redis: RedisDep,
+    user: CurrentUserDep,
 ) -> dict[str, Any]:
     ai_info = ai.status()
-    overall, components, counts = await _health_components(session, settings, redis)
+    workspace_ids = await accessible_workspace_ids(session, user, include_demo=True)
+    overall, components, counts = await _health_components(
+        session, settings, redis, workspace_ids=workspace_ids
+    )
     redis_connected = bool(components["redis"]["connected"])
     queue_length = int(components["redis"]["queue_length"])
     return {

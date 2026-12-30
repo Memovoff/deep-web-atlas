@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import Settings
 from ..models import CrawlJob, CrawlSchedule, utcnow
 from ..schemas import ScheduleUpsert
+from ..services.authz import require_workspace_read, require_workspace_write
 from ..services.crawler import serialize_job
 from ..services.graph import iso_utc
 from ..services.reservations import CrawlConflictError, create_reserved_crawl_job
@@ -20,8 +21,7 @@ from ..services.scheduler import (
     validate_timezone,
 )
 from ..services.urls import InvalidURL
-from .deps import ManagerDep, SessionDep, SettingsDep
-from .workspaces import MUTATION_BLOCKED_DEMO, get_workspace_or_404
+from .deps import CurrentUserDep, ManagerDep, SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["schedules"])
 
@@ -94,8 +94,8 @@ def _validate_schedule_limits(body: ScheduleUpsert, settings: Settings) -> None:
 
 
 @router.get("/workspaces/{workspace_id}/schedule")
-async def get_schedule(workspace_id: str, session: SessionDep) -> dict[str, Any] | None:
-    await get_workspace_or_404(session, workspace_id)
+async def get_schedule(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> dict[str, Any] | None:
+    await require_workspace_read(session, workspace_id, user)
     schedule = await _get_schedule(session, workspace_id)
     return schedule_public(schedule) if schedule is not None else None
 
@@ -107,10 +107,9 @@ async def upsert_schedule(
     session: SessionDep,
     settings: SettingsDep,
     manager: ManagerDep,
+    user: CurrentUserDep,
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    if workspace.is_demo:
-        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     _validate_schedule_limits(body, settings)
     try:
         timezone = validate_timezone(body.timezone)
@@ -157,12 +156,14 @@ async def upsert_schedule(
             follow_external=body.follow_external,
             request_delay_ms=delay_ms,
             next_run_at=next_run_at(now, body.interval_minutes),
+            created_by_user_id=user.id,
             created_at=now,
             updated_at=now,
         )
         session.add(schedule)
     else:
         schedule = existing
+        schedule.created_by_user_id = user.id
         interval_changed = schedule.interval_minutes != body.interval_minutes
         was_enabled = schedule.enabled
         schedule.root_url = normalized
@@ -186,10 +187,8 @@ async def upsert_schedule(
 
 
 @router.delete("/workspaces/{workspace_id}/schedule", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_schedule(workspace_id: str, session: SessionDep) -> Response:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    if workspace.is_demo:
-        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+async def delete_schedule(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> Response:
+    await require_workspace_write(session, workspace_id, user)
     schedule = await _get_schedule(session, workspace_id)
     if schedule is None:
         raise HTTPException(status_code=404, detail="Расписание не найдено")
@@ -204,10 +203,9 @@ async def run_schedule_now(
     session: SessionDep,
     settings: SettingsDep,
     manager: ManagerDep,
+    user: CurrentUserDep,
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    if workspace.is_demo:
-        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     schedule = await _get_schedule(session, workspace_id)
     if schedule is None:
         raise HTTPException(status_code=422, detail="Сначала сохраните расписание")
@@ -251,6 +249,7 @@ async def run_schedule_now(
             follow_external=follow_external,
             request_delay_ms=request_delay_ms,
             config={"trigger": "schedule_manual", "schedule_id": schedule_id},
+            created_by_user_id=user.id,
             mutate=_mark_manual_run,
         )
     except CrawlConflictError as exc:

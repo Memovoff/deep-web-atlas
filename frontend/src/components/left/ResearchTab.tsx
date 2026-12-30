@@ -24,6 +24,9 @@ export function ResearchTab() {
     openWorkspace,
     createWorkspace,
     deleteWorkspace,
+    canWrite,
+    canDeleteWorkspace,
+    workspaceRole,
   } = useAtlas();
 
   const [title, setTitle] = useState('');
@@ -115,7 +118,7 @@ export function ResearchTab() {
             >
               <FileText size={14} aria-hidden="true" /> Markdown
             </a>
-            {!workspace.is_demo && (
+            {!workspace.is_demo && canDeleteWorkspace && (
               <ConfirmButton
                 title="Удалить исследование"
                 confirmLabel="Удалить?"
@@ -135,11 +138,22 @@ export function ResearchTab() {
         </section>
       )}
 
-      {mode === 'local' && workspace && !workspace.is_demo && (
+      {mode === 'local' && workspace && !workspace.is_demo && canWrite && (
         <>
           <CrawlCard />
           <ScheduleCard />
         </>
+      )}
+      {mode === 'local' && workspace && !workspace.is_demo && !canWrite && (
+        <p className="notice" role="status">
+          Ваша роль в этом исследовании — наблюдатель. Данные доступны для чтения и экспорта;
+          изменения и обходы отключены.
+        </p>
+      )}
+      {mode === 'local' && workspaceRole && (
+        <p className="hint" data-testid="workspace-role">
+          Ваша роль: {workspaceRole === 'owner' ? 'владелец' : workspaceRole === 'admin' ? 'администратор' : workspaceRole === 'member' ? 'участник' : 'наблюдатель'}.
+        </p>
       )}
 
       <section className="panel-section" aria-labelledby="researches-title">
@@ -209,7 +223,7 @@ export function ResearchTab() {
                     </span>
                   </span>
                 </button>
-                {!item.is_demo && (
+                {!item.is_demo && item.role === 'owner' && (
                   <div className="index-row__actions">
                     <ConfirmButton
                       title={`Удалить исследование «${item.title}»`}

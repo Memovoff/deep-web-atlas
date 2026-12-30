@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..config import Settings
 from ..logging_setup import log_event, redact_text
 from ..models import CrawlJob, CrawlSchedule, Workspace, utcnow
+from .authz import authorize_schedule_execution
 from .crawler import CrawlManager, create_crawl_job
 from .job_state import ACTIVE_JOB_STATUSES
 from .metrics import metrics
@@ -75,6 +76,8 @@ async def run_due_schedules(
     started: list[str] = []
     for schedule_id in due_ids:
         # Validate the target outside the claim transaction (DNS/SSRF checks).
+        denied_reason: str | None = None
+        workspace_id = ""
         async with session_factory() as lookup_session:
             schedule = await lookup_session.get(CrawlSchedule, schedule_id)
             workspace = (
@@ -87,18 +90,53 @@ async def run_due_schedules(
             root_url = schedule.root_url
             workspace_id = schedule.workspace_id
             interval_minutes = schedule.interval_minutes
-            active_job = await lookup_session.scalar(
-                select(CrawlJob.id)
-                .where(
-                    CrawlJob.workspace_id == workspace_id,
-                    CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
-                )
-                .limit(1)
+            allowed, denied_reason_value = await authorize_schedule_execution(
+                lookup_session, schedule, workspace
             )
-            if active_job:
-                # Never overlap crawls in one workspace; leave the schedule due
-                # so it runs after the active job finishes.
-                continue
+            if not allowed:
+                denied_reason = denied_reason_value
+            else:
+                active_job = await lookup_session.scalar(
+                    select(CrawlJob.id)
+                    .where(
+                        CrawlJob.workspace_id == workspace_id,
+                        CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
+                    )
+                    .limit(1)
+                )
+                if active_job:
+                    # Never overlap crawls in one workspace; leave the schedule due
+                    # so it runs after the active job finishes.
+                    continue
+        if denied_reason is not None:
+            async with session_factory() as session:
+                await session.execute(
+                    update(CrawlSchedule)
+                    .where(
+                        CrawlSchedule.id == schedule_id,
+                        CrawlSchedule.enabled.is_(True),
+                    )
+                    .values(
+                        enabled=False,
+                        status="disabled",
+                        last_error=(
+                            "Расписание отключено: у инициатора больше нет прав на изменение исследования."
+                        ),
+                        updated_at=moment,
+                    )
+                )
+                await session.commit()
+            log_event(
+                logger,
+                "schedule_authorization_revoked",
+                level=logging.WARNING,
+                service="scheduler",
+                crawl_schedule_id=schedule_id,
+                workspace_id=workspace_id,
+                result="disabled",
+                reason=denied_reason,
+            )
+            continue
         try:
             await manager.validate_target(root_url)
         except Exception as exc:  # invalid URL / private target / DNS error
@@ -171,6 +209,7 @@ async def run_due_schedules(
                     max_pages_per_domain=min(schedule.max_pages_per_domain, schedule.max_pages),
                     follow_external=schedule.follow_external,
                     request_delay_ms=schedule.request_delay_ms,
+                    created_by_user_id=schedule.created_by_user_id,
                 )
                 reservation.job_id = job.id
             except CrawlConflictError:

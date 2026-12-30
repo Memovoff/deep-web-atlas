@@ -6,17 +6,19 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..enums import EdgeType, NodeType, SourceKind, VerificationStatus
+from ..enums import EdgeType, NodeType, SourceKind, VerificationStatus, WorkspaceRole
 from ..models import (
     Collection,
     CollectionItem,
     CrawlJob,
     Node,
     Note,
+    User,
     Workspace,
+    WorkspaceMember,
     WorkspaceNode,
     utcnow,
 )
@@ -28,9 +30,21 @@ from ..schemas import (
     NoteCreate,
     NoteUpdate,
     WorkspaceCreate,
+    WorkspaceMemberAdd,
+    WorkspaceMemberUpdate,
     WorkspaceUpdate,
 )
 from ..services import export as export_service
+from ..services.authz import (
+    MUTATION_BLOCKED_DEMO,
+    accessible_workspace_ids,
+    accessible_workspaces,
+    explicit_workspace_role,
+    require_workspace_admin,
+    require_workspace_owner,
+    require_workspace_read,
+    require_workspace_write,
+)
 from ..services.demo import seed_demo
 from ..services.graph import (
     edge_public,
@@ -46,28 +60,14 @@ from ..services.graph import (
     workspace_stats,
 )
 from ..services.urls import InvalidURL, hostname_of, normalize_url, site_domain
-from .deps import SessionDep
+from .deps import CurrentUserDep, SessionDep
 
 router = APIRouter(prefix="/api", tags=["workspaces"])
 
-MUTATION_BLOCKED_DEMO = (
-    "Демо-исследование доступно только для просмотра. Создайте новое исследование, чтобы добавлять данные."
-)
 
-
-async def get_workspace_or_404(session: AsyncSession, workspace_id: str) -> Workspace:
-    workspace = await session.get(Workspace, workspace_id)
-    if workspace is None:
-        raise HTTPException(status_code=404, detail="Исследование не найдено")
-    return workspace
-
-
-def _reject_demo(workspace: Workspace) -> None:
-    if workspace.is_demo:
-        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
-
-
-async def workspace_payload(session: AsyncSession, workspace: Workspace) -> dict[str, Any]:
+async def workspace_payload(
+    session: AsyncSession, workspace: Workspace, role: WorkspaceRole | str | None = None
+) -> dict[str, Any]:
     stats = await workspace_stats(session, workspace.id)
     last_job = await session.scalar(
         select(CrawlJob)
@@ -83,6 +83,7 @@ async def workspace_payload(session: AsyncSession, workspace: Workspace) -> dict
         "seed_url": workspace.seed_url,
         "status": workspace.status,
         "is_demo": workspace.is_demo,
+        "role": role.value if isinstance(role, WorkspaceRole) else role,
         "tags": workspace.tags or [],
         "created_at": iso_utc(workspace.created_at),
         "updated_at": iso_utc(workspace.updated_at),
@@ -104,15 +105,15 @@ async def workspace_payload(session: AsyncSession, workspace: Workspace) -> dict
 
 
 @router.get("/workspaces")
-async def list_workspaces(session: SessionDep) -> list[dict[str, Any]]:
-    workspaces = (
-        await session.scalars(select(Workspace).order_by(Workspace.updated_at.desc(), Workspace.title.asc()))
-    ).all()
-    return [await workspace_payload(session, workspace) for workspace in workspaces]
+async def list_workspaces(session: SessionDep, user: CurrentUserDep) -> list[dict[str, Any]]:
+    pairs = await accessible_workspaces(session, user, include_demo=True)
+    return [await workspace_payload(session, workspace, role) for workspace, role in pairs]
 
 
 @router.post("/workspaces", status_code=status.HTTP_201_CREATED)
-async def create_workspace(body: WorkspaceCreate, session: SessionDep) -> dict[str, Any]:
+async def create_workspace(
+    body: WorkspaceCreate, session: SessionDep, user: CurrentUserDep
+) -> dict[str, Any]:
     now = utcnow()
     workspace = Workspace(
         title=body.title,
@@ -127,6 +128,15 @@ async def create_workspace(body: WorkspaceCreate, session: SessionDep) -> dict[s
     session.add(workspace)
     await session.flush()
     session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=user.id,
+            role=WorkspaceRole.OWNER.value,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    session.add(
         Collection(
             workspace_id=workspace.id,
             name="Избранное",
@@ -138,19 +148,20 @@ async def create_workspace(body: WorkspaceCreate, session: SessionDep) -> dict[s
     )
     await session.commit()
     await session.refresh(workspace)
-    return await workspace_payload(session, workspace)
+    return await workspace_payload(session, workspace, WorkspaceRole.OWNER)
 
 
 @router.get("/workspaces/{workspace_id}")
-async def get_workspace(workspace_id: str, session: SessionDep) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    return await workspace_payload(session, workspace)
+async def get_workspace(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> dict[str, Any]:
+    workspace, role = await require_workspace_read(session, workspace_id, user)
+    return await workspace_payload(session, workspace, role)
 
 
 @router.patch("/workspaces/{workspace_id}")
-async def update_workspace(workspace_id: str, body: WorkspaceUpdate, session: SessionDep) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+async def update_workspace(
+    workspace_id: str, body: WorkspaceUpdate, session: SessionDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    workspace, role = await require_workspace_admin(session, workspace_id, user)
     fields = body.model_fields_set
     if "title" in fields and body.title is not None:
         workspace.title = body.title
@@ -163,24 +174,78 @@ async def update_workspace(workspace_id: str, body: WorkspaceUpdate, session: Se
     workspace.updated_at = utcnow()
     await session.commit()
     await session.refresh(workspace)
-    return await workspace_payload(session, workspace)
+    return await workspace_payload(session, workspace, role)
 
 
 @router.delete("/workspaces/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_workspace(workspace_id: str, session: SessionDep) -> Response:
-    workspace = await get_workspace_or_404(session, workspace_id)
+async def delete_workspace(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> Response:
+    workspace, _role = await require_workspace_owner(session, workspace_id, user)
     await session.delete(workspace)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/demo/seed")
-async def seed_demo_endpoint(session: SessionDep, reset: bool = False) -> dict[str, Any]:
+async def seed_demo_endpoint(
+    session: SessionDep, user: CurrentUserDep, reset: bool = False
+) -> dict[str, Any]:
+    existing = await session.get(Workspace, "demo-atlas-workspace")
+    existing_role: WorkspaceRole | None = None
+    if existing is not None:
+        existing_role = await explicit_workspace_role(session, existing.id, user.id)
+        if reset:
+            if existing_role != WorkspaceRole.OWNER:
+                raise HTTPException(status_code=403, detail="Недостаточно прав для сброса демо-исследования")
+        elif existing_role is None:
+            any_member = await session.scalar(
+                select(WorkspaceMember.user_id).where(WorkspaceMember.workspace_id == existing.id).limit(1)
+            )
+            if any_member is None:
+                # Unclaimed auto-seeded demo: the caller who seeds it becomes owner.
+                now = utcnow()
+                session.add(
+                    WorkspaceMember(
+                        workspace_id=existing.id,
+                        user_id=user.id,
+                        role=WorkspaceRole.OWNER.value,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                await session.commit()
+                existing_role = WorkspaceRole.OWNER
+
     workspace, created = await seed_demo(session, reset=reset)
+    if created or reset:
+        # A fresh/reset demo has no memberships; the owner who created/reset it
+        # becomes its explicit owner. Other users keep implicit viewer access.
+        role_to_set = WorkspaceRole.OWNER
+        member = await session.scalar(
+            select(WorkspaceMember)
+            .where(
+                WorkspaceMember.workspace_id == workspace.id,
+                WorkspaceMember.user_id == user.id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if member is None:
+            now = utcnow()
+            member = WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=user.id,
+                role=role_to_set.value,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(member)
+            await session.commit()
+        effective_role = WorkspaceRole(member.role)
+    else:
+        effective_role = existing_role if existing_role is not None else WorkspaceRole.VIEWER
     return {
         "created": created,
         "reset": reset,
-        "workspace": await workspace_payload(session, workspace),
+        "workspace": await workspace_payload(session, workspace, effective_role),
     }
 
 
@@ -215,9 +280,10 @@ async def _note_node_fields(
 async def list_notes(
     workspace_id: str,
     session: SessionDep,
+    user: CurrentUserDep,
     node_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    await get_workspace_or_404(session, workspace_id)
+    await require_workspace_read(session, workspace_id, user)
     stmt = select(Note).where(Note.workspace_id == workspace_id)
     if node_id:
         stmt = stmt.where(Note.node_id == node_id)
@@ -243,9 +309,10 @@ async def list_notes(
 
 
 @router.post("/workspaces/{workspace_id}/notes", status_code=status.HTTP_201_CREATED)
-async def create_note(workspace_id: str, body: NoteCreate, session: SessionDep) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+async def create_note(
+    workspace_id: str, body: NoteCreate, session: SessionDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     node: Node | None = None
     if body.node_id:
         membership = await session.get(WorkspaceNode, (workspace_id, body.node_id))
@@ -275,18 +342,25 @@ async def create_note(workspace_id: str, body: NoteCreate, session: SessionDep) 
     return _note_payload(note, title, url)
 
 
-async def _get_note_or_404(session: AsyncSession, note_id: str) -> Note:
+async def _get_accessible_note_for_write(session: AsyncSession, note_id: str, user: User) -> Note:
     note = await session.get(Note, note_id)
     if note is None:
         raise HTTPException(status_code=404, detail="Заметка не найдена")
+    await require_workspace_write(
+        session,
+        note.workspace_id,
+        user,
+        demo_detail=MUTATION_BLOCKED_DEMO,
+        not_found_detail="Заметка не найдена",
+    )
     return note
 
 
 @router.patch("/notes/{note_id}")
-async def update_note(note_id: str, body: NoteUpdate, session: SessionDep) -> dict[str, Any]:
-    note = await _get_note_or_404(session, note_id)
-    workspace = await get_workspace_or_404(session, note.workspace_id)
-    _reject_demo(workspace)
+async def update_note(
+    note_id: str, body: NoteUpdate, session: SessionDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    note = await _get_accessible_note_for_write(session, note_id, user)
     note.body = body.body
     note.updated_at = utcnow()
     await session.commit()
@@ -296,10 +370,8 @@ async def update_note(note_id: str, body: NoteUpdate, session: SessionDep) -> di
 
 
 @router.delete("/notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_note(note_id: str, session: SessionDep) -> Response:
-    note = await _get_note_or_404(session, note_id)
-    workspace = await get_workspace_or_404(session, note.workspace_id)
-    _reject_demo(workspace)
+async def delete_note(note_id: str, session: SessionDep, user: CurrentUserDep) -> Response:
+    note = await _get_accessible_note_for_write(session, note_id, user)
     await session.delete(note)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -311,6 +383,13 @@ async def _collection_payload(session: AsyncSession, collection: Collection) -> 
         await session.execute(
             select(CollectionItem, Node)
             .join(Node, Node.id == CollectionItem.node_id)
+            .join(
+                WorkspaceNode,
+                and_(
+                    WorkspaceNode.node_id == CollectionItem.node_id,
+                    WorkspaceNode.workspace_id == collection.workspace_id,
+                ),
+            )
             .where(CollectionItem.collection_id == collection.id)
             .order_by(CollectionItem.added_at.desc())
         )
@@ -353,8 +432,10 @@ async def _collection_payload(session: AsyncSession, collection: Collection) -> 
 
 
 @router.get("/workspaces/{workspace_id}/collections")
-async def list_collections(workspace_id: str, session: SessionDep) -> list[dict[str, Any]]:
-    await get_workspace_or_404(session, workspace_id)
+async def list_collections(
+    workspace_id: str, session: SessionDep, user: CurrentUserDep
+) -> list[dict[str, Any]]:
+    await require_workspace_read(session, workspace_id, user)
     collections = (
         await session.scalars(
             select(Collection)
@@ -366,9 +447,10 @@ async def list_collections(workspace_id: str, session: SessionDep) -> list[dict[
 
 
 @router.post("/workspaces/{workspace_id}/collections", status_code=status.HTTP_201_CREATED)
-async def create_collection(workspace_id: str, body: CollectionCreate, session: SessionDep) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+async def create_collection(
+    workspace_id: str, body: CollectionCreate, session: SessionDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     now = utcnow()
     collection = Collection(
         workspace_id=workspace_id,
@@ -385,19 +467,25 @@ async def create_collection(workspace_id: str, body: CollectionCreate, session: 
     return await _collection_payload(session, collection)
 
 
-async def _get_collection_or_404(session: AsyncSession, collection_id: str) -> Collection:
+async def _get_accessible_collection_for_write(
+    session: AsyncSession, collection_id: str, user: User
+) -> tuple[Collection, Workspace]:
     collection = await session.get(Collection, collection_id)
-    if collection is None:
+    if collection is None or not collection.workspace_id:
+        # Legacy collections with NULL workspace_id have no owning research.
         raise HTTPException(status_code=404, detail="Коллекция не найдена")
-    return collection
+    workspace, _role = await require_workspace_write(
+        session,
+        collection.workspace_id,
+        user,
+        not_found_detail="Коллекция не найдена",
+    )
+    return collection, workspace
 
 
 @router.delete("/collections/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_collection(collection_id: str, session: SessionDep) -> Response:
-    collection = await _get_collection_or_404(session, collection_id)
-    if collection.workspace_id:
-        workspace = await get_workspace_or_404(session, collection.workspace_id)
-        _reject_demo(workspace)
+async def delete_collection(collection_id: str, session: SessionDep, user: CurrentUserDep) -> Response:
+    collection, _workspace = await _get_accessible_collection_for_write(session, collection_id, user)
     await session.delete(collection)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -405,13 +493,9 @@ async def delete_collection(collection_id: str, session: SessionDep) -> Response
 
 @router.post("/collections/{collection_id}/items", status_code=status.HTTP_201_CREATED)
 async def add_collection_item(
-    collection_id: str, body: CollectionItemAdd, session: SessionDep
+    collection_id: str, body: CollectionItemAdd, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
-    collection = await _get_collection_or_404(session, collection_id)
-    if not collection.workspace_id:
-        raise HTTPException(status_code=409, detail="Коллекция без исследования")
-    workspace = await get_workspace_or_404(session, collection.workspace_id)
-    _reject_demo(workspace)
+    collection, workspace = await _get_accessible_collection_for_write(session, collection_id, user)
     membership = await session.get(WorkspaceNode, (workspace.id, body.node_id))
     if membership is None:
         raise HTTPException(status_code=422, detail="Узел не принадлежит этому исследованию")
@@ -438,11 +522,10 @@ async def add_collection_item(
 
 
 @router.delete("/collections/{collection_id}/items/{node_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def remove_collection_item(collection_id: str, node_id: str, session: SessionDep) -> Response:
-    collection = await _get_collection_or_404(session, collection_id)
-    if collection.workspace_id:
-        workspace = await get_workspace_or_404(session, collection.workspace_id)
-        _reject_demo(workspace)
+async def remove_collection_item(
+    collection_id: str, node_id: str, session: SessionDep, user: CurrentUserDep
+) -> Response:
+    await _get_accessible_collection_for_write(session, collection_id, user)
     item = await session.get(CollectionItem, (collection_id, node_id))
     if item is None:
         raise HTTPException(status_code=404, detail="Узел не найден в коллекции")
@@ -454,10 +537,9 @@ async def remove_collection_item(collection_id: str, node_id: str, session: Sess
 # ------------------------------------------------------------- manual graph
 @router.post("/workspaces/{workspace_id}/nodes", status_code=status.HTTP_201_CREATED)
 async def create_manual_node(
-    workspace_id: str, body: ManualNodeCreate, session: SessionDep
+    workspace_id: str, body: ManualNodeCreate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     if body.type == NodeType.CLUSTER:
         raise HTTPException(
             status_code=422, detail="Тип CLUSTER существует только в агрегированном представлении"
@@ -578,11 +660,27 @@ async def create_manual_node(
 
 
 @router.post("/workspaces/{workspace_id}/nodes/{node_id}/attach")
-async def attach_node(workspace_id: str, node_id: str, session: SessionDep) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+async def attach_node(
+    workspace_id: str, node_id: str, session: SessionDep, user: CurrentUserDep
+) -> dict[str, Any]:
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     node = await session.get(Node, node_id)
     if node is None:
+        raise HTTPException(status_code=404, detail="Узел не найден")
+    accessible_ids = await accessible_workspace_ids(session, user, include_demo=True)
+    visible_node = (
+        await session.scalar(
+            select(WorkspaceNode.node_id)
+            .where(
+                WorkspaceNode.node_id == node.id,
+                WorkspaceNode.workspace_id.in_(accessible_ids),
+            )
+            .limit(1)
+        )
+        if accessible_ids
+        else None
+    )
+    if visible_node is None:
         raise HTTPException(status_code=404, detail="Узел не найден")
     membership, created = await ensure_workspace_node(
         session,
@@ -604,10 +702,9 @@ async def attach_node(workspace_id: str, node_id: str, session: SessionDep) -> d
 
 @router.post("/workspaces/{workspace_id}/edges", status_code=status.HTTP_201_CREATED)
 async def create_manual_edge(
-    workspace_id: str, body: ManualEdgeCreate, session: SessionDep
+    workspace_id: str, body: ManualEdgeCreate, session: SessionDep, user: CurrentUserDep
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
     if body.type in {EdgeType.LINKS_TO, EdgeType.SAME_DOMAIN}:
         raise HTTPException(
             status_code=422,
@@ -647,8 +744,10 @@ async def create_manual_edge(
 
 # --------------------------------------------------------------------- export
 @router.get("/workspaces/{workspace_id}/export")
-async def export_workspace(workspace_id: str, session: SessionDep, format: str = "json") -> Response:
-    await get_workspace_or_404(session, workspace_id)
+async def export_workspace(
+    workspace_id: str, session: SessionDep, user: CurrentUserDep, format: str = "json"
+) -> Response:
+    await require_workspace_read(session, workspace_id, user)
     if format not in {"json", "markdown"}:
         raise HTTPException(status_code=422, detail="Доступны форматы json и markdown")
     payload = await export_service.build_export(session, workspace_id)
@@ -664,3 +763,154 @@ async def export_workspace(workspace_id: str, session: SessionDep, format: str =
         content=payload,
         headers={"Content-Disposition": f'attachment; filename="atlas-{short}.json"'},
     )
+
+
+# ------------------------------------------------------------------- members
+def _member_payload(member: WorkspaceMember, user: User) -> dict[str, Any]:
+    return {
+        "user_id": member.user_id,
+        "email": user.email,
+        "display_name": user.display_name,
+        "role": member.role,
+        "created_at": iso_utc(member.created_at),
+        "updated_at": iso_utc(member.updated_at),
+    }
+
+
+async def _owner_count(session: AsyncSession, workspace_id: str) -> int:
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(WorkspaceMember)
+            .where(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.role == WorkspaceRole.OWNER.value,
+            )
+        )
+        or 0
+    )
+
+
+@router.get("/workspaces/{workspace_id}/members")
+async def list_members(workspace_id: str, session: SessionDep, user: CurrentUserDep) -> list[dict[str, Any]]:
+    await require_workspace_read(session, workspace_id, user)
+    rows = (
+        await session.execute(
+            select(WorkspaceMember, User)
+            .join(User, User.id == WorkspaceMember.user_id)
+            .where(WorkspaceMember.workspace_id == workspace_id)
+            .order_by(WorkspaceMember.created_at.asc(), WorkspaceMember.user_id.asc())
+        )
+    ).all()
+    return [_member_payload(member, member_user) for member, member_user in rows]
+
+
+@router.post("/workspaces/{workspace_id}/members", status_code=status.HTTP_201_CREATED)
+async def add_member(
+    workspace_id: str,
+    body: WorkspaceMemberAdd,
+    session: SessionDep,
+    user: CurrentUserDep,
+) -> dict[str, Any]:
+    workspace, actor_role = await require_workspace_admin(
+        session, workspace_id, user, permission="manage_members"
+    )
+    if workspace.is_demo:
+        raise HTTPException(status_code=409, detail=MUTATION_BLOCKED_DEMO)
+    if (
+        body.role in {WorkspaceRole.OWNER.value, WorkspaceRole.ADMIN.value}
+        and actor_role != WorkspaceRole.OWNER
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Только владелец может назначать роли владельца и администратора",
+        )
+    target = await session.scalar(select(User).where(User.email == body.email, User.is_active.is_(True)))
+    if target is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    existing = await session.get(WorkspaceMember, (workspace.id, target.id))
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Пользователь уже участвует в исследовании")
+    now = utcnow()
+    member = WorkspaceMember(
+        workspace_id=workspace.id,
+        user_id=target.id,
+        role=body.role,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(member)
+    await session.commit()
+    return _member_payload(member, target)
+
+
+@router.patch("/workspaces/{workspace_id}/members/{member_user_id}")
+async def update_member(
+    workspace_id: str,
+    member_user_id: str,
+    body: WorkspaceMemberUpdate,
+    session: SessionDep,
+    user: CurrentUserDep,
+) -> dict[str, Any]:
+    workspace, actor_role = await require_workspace_admin(
+        session, workspace_id, user, permission="manage_members"
+    )
+    member = await session.get(WorkspaceMember, (workspace.id, member_user_id))
+    if member is None:
+        raise HTTPException(status_code=404, detail="Участник не найден")
+    if actor_role != WorkspaceRole.OWNER:
+        if member.role in {WorkspaceRole.OWNER.value, WorkspaceRole.ADMIN.value} or body.role in {
+            WorkspaceRole.OWNER.value,
+            WorkspaceRole.ADMIN.value,
+        }:
+            raise HTTPException(
+                status_code=403,
+                detail="Только владелец может изменять роли владельца и администратора",
+            )
+    if (
+        member.role == WorkspaceRole.OWNER.value
+        and body.role != WorkspaceRole.OWNER.value
+        and await _owner_count(session, workspace.id) <= 1
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="В исследовании должен остаться хотя бы один владелец",
+        )
+    member.role = body.role
+    member.updated_at = utcnow()
+    await session.commit()
+    target = await session.get(User, member_user_id)
+    if target is None:  # pragma: no cover - FK integrity makes this unreachable
+        raise HTTPException(status_code=404, detail="Участник не найден")
+    return _member_payload(member, target)
+
+
+@router.delete("/workspaces/{workspace_id}/members/{member_user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_member(
+    workspace_id: str,
+    member_user_id: str,
+    session: SessionDep,
+    user: CurrentUserDep,
+) -> Response:
+    workspace, actor_role = await require_workspace_admin(
+        session, workspace_id, user, permission="manage_members"
+    )
+    member = await session.get(WorkspaceMember, (workspace.id, member_user_id))
+    if member is None:
+        raise HTTPException(status_code=404, detail="Участник не найден")
+    if actor_role != WorkspaceRole.OWNER and member.role in {
+        WorkspaceRole.OWNER.value,
+        WorkspaceRole.ADMIN.value,
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Только владелец может удалять владельцев и администраторов",
+        )
+    if member.role == WorkspaceRole.OWNER.value and await _owner_count(session, workspace.id) <= 1:
+        raise HTTPException(
+            status_code=409,
+            detail="В исследовании должен остаться хотя бы один владелец",
+        )
+    await session.delete(member)
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

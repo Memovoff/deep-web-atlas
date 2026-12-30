@@ -144,6 +144,7 @@ function makeWorkspace(overrides: Partial<Workspace>): Workspace {
     seed_url: 'https://data.example/climate',
     status: 'active',
     is_demo: false,
+    role: 'owner',
     tags: [],
     created_at: ISO,
     updated_at: ISO,
@@ -860,6 +861,21 @@ function createFakeApi(options?: {
     state.calls.push({ method, url: url.pathname + url.search, body });
     const path = url.pathname;
 
+    if (method === 'GET' && path === '/api/auth/me') {
+      return json({
+        user: {
+          id: 'user-1',
+          email: 'tester@example.test',
+          display_name: 'Test User',
+          created_at: ISO,
+          last_login_at: ISO,
+        },
+        csrf_token: 'csrf-test',
+        session_expires_at: '2027-01-01T00:00:00Z',
+        registration_enabled: true,
+      });
+    }
+    if (method === 'POST' && path === '/api/auth/logout') return json(undefined, 204);
     if (method === 'GET' && path === '/api/system') return json(systemFixture);
     if (method === 'GET' && path === '/api/workspaces') return json(state.workspaces);
     if (method === 'POST' && path === '/api/workspaces') {

@@ -9,10 +9,10 @@ from sqlalchemy import func, select
 
 from ..enums import JobStatus
 from ..models import CrawlJob, Node, PageSnapshot, PageSnapshotLink, WorkspaceNode, utcnow
+from ..services.authz import require_workspace_read
 from ..services.crawler import serialize_job
 from ..services.graph import iso_utc, load_node_contexts, node_public
-from .deps import SessionDep, SettingsDep
-from .workspaces import get_workspace_or_404
+from .deps import CurrentUserDep, SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["history"])
 
@@ -58,12 +58,15 @@ def _snapshot_lite(snapshot: PageSnapshot, links_count: int | None = None) -> di
 async def node_history(
     node_id: str,
     session: SessionDep,
+    user: CurrentUserDep,
     workspace_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     if not workspace_id:
         raise HTTPException(status_code=422, detail="Для истории страницы нужен workspace_id")
-    workspace = await get_workspace_or_404(session, workspace_id)
+    workspace, _role = await require_workspace_read(
+        session, workspace_id, user, not_found_detail="Узел не найден"
+    )
     # Workspace membership check: a node that exists in another workspace (or
     # does not exist at all) gets the same uniform 404 without disclosure.
     member = await session.scalar(
@@ -111,10 +114,14 @@ async def node_history(
 
 @router.get("/snapshots/{snapshot_id}")
 async def snapshot_detail(
-    snapshot_id: str, session: SessionDep, workspace_id: str | None = None
+    snapshot_id: str,
+    session: SessionDep,
+    user: CurrentUserDep,
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
     if not workspace_id:
         raise HTTPException(status_code=422, detail="Для снимка нужен workspace_id")
+    await require_workspace_read(session, workspace_id, user, not_found_detail="Снимок не найден")
     snapshot = await session.scalar(
         select(PageSnapshot).where(
             PageSnapshot.id == snapshot_id,
@@ -217,8 +224,9 @@ async def compare_crawls(
     head_job_id: str,
     session: SessionDep,
     settings: SettingsDep,
+    user: CurrentUserDep,
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
+    workspace, _role = await require_workspace_read(session, workspace_id, user)
     if base_job_id == head_job_id:
         raise HTTPException(status_code=422, detail="Выберите два разных обхода для сравнения")
     jobs = (

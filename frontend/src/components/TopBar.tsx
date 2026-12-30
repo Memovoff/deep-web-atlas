@@ -1,4 +1,6 @@
+import { useCallback, useState } from 'react';
 import {
+  LogOut,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -6,15 +8,29 @@ import {
   PanelRightOpen,
   Plus,
   Sun,
+  UserRound,
 } from 'lucide-react';
 import { useAtlas } from '../state/AtlasContext';
 import { BrandMark } from './BrandMark';
 import { ScopeSwitch } from './ScopeSwitch';
 import { SearchBox } from './SearchBox';
+import { AccountDialog } from './AccountDialog';
 
 export function TopBar() {
-  const { openGlobal, openLeftTab, leftOpen, rightOpen, toggleLeft, toggleRight, theme, toggleTheme } =
-    useAtlas();
+  const {
+    user,
+    logout,
+    openGlobal,
+    openLeftTab,
+    leftOpen,
+    rightOpen,
+    toggleLeft,
+    toggleRight,
+    theme,
+    toggleTheme,
+  } = useAtlas();
+  const [accountOpen, setAccountOpen] = useState(false);
+  const closeAccount = useCallback(() => setAccountOpen(false), []);
 
   const focusNewWorkspace = () => {
     openLeftTab('research');
@@ -62,6 +78,29 @@ export function TopBar() {
           <span className="btn__label">Новое исследование</span>
         </button>
         <span className="topbar__divider" aria-hidden="true" />
+        {user && (
+          <>
+            <button
+              type="button"
+              className="accountbtn"
+              onClick={() => setAccountOpen(true)}
+              aria-label={`Аккаунт: ${user.display_name}`}
+              title={`${user.display_name} · ${user.email}`}
+            >
+              <UserRound size={15} aria-hidden="true" />
+              <span className="accountbtn__name">{user.display_name}</span>
+            </button>
+            <button
+              type="button"
+              className="iconbtn account-quick-logout"
+              onClick={() => void logout()}
+              aria-label="Выйти из аккаунта"
+              title="Выйти"
+            >
+              <LogOut size={17} aria-hidden="true" />
+            </button>
+          </>
+        )}
         <button
           type="button"
           className={`iconbtn ${leftOpen ? 'is-active' : ''}`}
@@ -100,6 +139,7 @@ export function TopBar() {
           {theme === 'day' ? <Moon size={17} aria-hidden="true" /> : <Sun size={17} aria-hidden="true" />}
         </button>
       </div>
+      <AccountDialog open={accountOpen} onClose={closeAccount} />
     </header>
   );
 }

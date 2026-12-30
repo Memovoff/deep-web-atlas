@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 from alembic.config import Config
 from sqlalchemy import func, select
@@ -21,6 +22,7 @@ from alembic import command
 from app.config import Settings
 from app.db import create_engine, create_session_factory, init_database
 from app.models import (
+    CrawlEvent,
     CrawlJob,
     CrawlReservation,
     CrawlTask,
@@ -38,7 +40,13 @@ from app.services.redis_bridge import (
     RedisBridge,
 )
 from app.worker import run_worker
-from tests.conftest import create_workspace, make_settings, running_client
+from tests.conftest import (
+    create_workspace,
+    make_settings,
+    register_user,
+    running_client,
+    running_unsigned_client,
+)
 from tests.test_crawler import FakeCrawlerFetcher, wait_for_job
 from tests.test_workspace_isolation import page_html
 
@@ -573,4 +581,113 @@ async def test_redis_queue_reliability_eviction_and_db_reconciliation(tmp_path: 
             await client.delete(*evict_keys)
         await client.config_set("maxmemory-policy", original_policy)
         await client.config_set("maxmemory", original_maxmemory)
+        await bridge.close()
+
+
+@pytest.mark.skipif(not REDIS_URL, reason="TEST_REDIS_URL is not configured")
+async def test_redis_worker_revalidates_revoked_initiator_and_acks_denied_job(tmp_path: Path) -> None:
+    directory = tmp_path / "redis-authz"
+    directory.mkdir()
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite+aiosqlite:///{(directory / 'worker-authz.db').as_posix()}",
+        redis_enabled=True,
+        redis_url=REDIS_URL,
+        crawler_mode="redis",
+        scheduler_enabled=False,
+        queue_reconcile_interval_s=0,
+        demo_auto_seed=False,
+        app_env="test",
+        argon2_time_cost=1,
+        argon2_memory_cost_kib=4096,
+        auth_register_max_attempts=50,
+        auth_login_max_attempts=50,
+    )
+    url = "https://redis-authz.test/page"
+    fetcher = FakeCrawlerFetcher(pages={url: {"html": page_html("Redis authz", "desc", "content " * 20)}})
+    bridge = RedisBridge(settings)
+    assert await bridge.connect() is True
+    await bridge._client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)  # type: ignore[attr-defined]
+    try:
+        async with running_unsigned_client(settings, fetcher=fetcher, redis_bridge=bridge) as (
+            owner,
+            app,
+        ):
+            await register_user(
+                owner,
+                email="redis-owner@example.test",
+                display_name="Redis Owner",
+                password="OwnerPassw0rd!1",
+            )
+            ws = await create_workspace(owner, "Redis authz")
+            ws_id = ws["id"]
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as member:
+                member_data = await register_user(
+                    member,
+                    email="redis-member@example.test",
+                    display_name="Redis Member",
+                    password="MemberPassw0rd!1",
+                )
+                assert (
+                    await owner.post(
+                        f"/api/workspaces/{ws_id}/members",
+                        json={"email": "redis-member@example.test", "role": "member"},
+                    )
+                ).status_code == 201
+                started = await member.post(
+                    f"/api/workspaces/{ws_id}/crawl",
+                    json={
+                        "url": url,
+                        "max_depth": 0,
+                        "max_pages": 1,
+                        "max_pages_per_domain": 1,
+                        "follow_external": False,
+                        "request_delay_ms": 250,
+                    },
+                )
+                assert started.status_code == 201, started.text
+                job_id = started.json()["id"]
+                assert started.json()["queue"] == "redis"
+                assert await bridge.queue_length() == 1
+                demoted = await owner.patch(
+                    f"/api/workspaces/{ws_id}/members/{member_data['user']['id']}",
+                    json={"role": "viewer"},
+                )
+                assert demoted.status_code == 200
+
+                processed = await run_worker(settings, max_empty_polls=2)
+                assert processed >= 1
+                job_status = None
+                for _ in range(120):
+                    async with app.state.session_factory() as session:
+                        row = await session.get(CrawlJob, job_id)
+                        assert row is not None
+                        job_status = row.status
+                        events = (
+                            await session.scalars(select(CrawlEvent).where(CrawlEvent.job_id == job_id))
+                        ).all()
+                    if job_status == "failed" and any(
+                        event.event_type == "job_authorization_revoked" for event in events
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+                assert job_status == "failed"
+                # The denied job was acknowledged from Redis processing.
+                for _ in range(80):
+                    if await bridge.processing_length() == 0:
+                        break
+                    await asyncio.sleep(0.05)
+                assert await bridge.processing_length() == 0
+                async with app.state.session_factory() as session:
+                    assert await session.get(CrawlReservation, ws_id) is None
+                    row = await session.get(CrawlJob, job_id)
+                    assert row is not None and row.worker_id is None and row.lease_until is None
+    finally:
+        try:
+            if await bridge.connect() and bridge._client is not None:
+                await bridge._client.delete(CRAWL_QUEUE_KEY, CRAWL_PROCESSING_KEY)  # type: ignore[attr-defined]
+        except Exception:
+            pass
         await bridge.close()
