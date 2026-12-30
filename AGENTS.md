@@ -8,7 +8,7 @@ DEEP WEB ATLAS — локальный исследовательский атл�
 дедупликация → граф с провенансом → интерактивная карта (Sigma.js). Интерфейс русскоязычный; код,
 идентификаторы и комментарии — на английском, пользовательские строки — на русском.
 
-Версия: `0.1.1` (тег MVP: `v0.1.0-mvp`).
+Версия: `0.2.0` — Reliability & Verification (тег MVP: `v0.1.0-mvp`).
 
 ## Стек и жёсткие ограничения
 
@@ -36,13 +36,17 @@ backend/app/
   db.py              async engine, сессии, прагмы SQLite, init_database
   models.py          SQLAlchemy: Workspace, Node, WorkspaceNode, Edge, Source, Page,
                      CrawlJob, CrawlTask, CrawlEvent, Note, Collection, CollectionItem,
-                     ProviderConfig, LegacyPage, LegacyNodeSnapshot
+                     ProviderConfig, LegacyPage, LegacyNodeSnapshot; 0.2.0: PageSnapshot,
+                     PageSnapshotLink, CrawlSchedule, EdgeReviewEvent, WorkerHeartbeat
+  logging_setup.py   StructuredFormatter + log_event (JSON-строки, redaction секретов)
   schemas.py         Pydantic-схемы запросов
   enums.py           NodeType, EdgeType, VerificationStatus, JobStatus, TaskStatus, роли, методы
-  api/               system.py, workspaces.py, crawl.py, graph.py, search.py, ai.py, deps.py
+  api/               system.py, workspaces.py, crawl.py, graph.py, search.py, ai.py, deps.py;
+                     0.2.0: history.py (снимки/сравнение), review.py (очередь/батч), schedules.py
   services/
-    crawler.py       CrawlManager: постановка задач, воркер, пауза/резюм/отмена, персистенция
-    network.py       SafeFetcher: SSRF-проверки, DNS-пиннинг, редиректы, лимиты
+    crawler.py       CrawlManager: постановка задач, воркер, пауза/резюм/отмена, персистенция;
+                     условный GET, снимки, availability/freshness, метрики/логи
+    network.py       SafeFetcher: SSRF-проверки, DNS-пиннинг, редиректы, лимиты, If-None-Match/304
     robots.py        парсер robots.txt (RFC 9309), fail-closed, кэш TTL
     parser.py        извлечение заголовка/описания/языка/текста/ссылок
     urls.py          нормализация URL, домены, хеши, запрещённые схемы
@@ -51,18 +55,30 @@ backend/app/
     search.py        поиск по графу + опциональные провайдеры brave/tavily
     ai.py            AIService: анализ узла, гипотезы связей, валидация цитат
     export.py        JSON/Markdown-экспорт и COVERAGE_STATEMENT
-    redis_bridge.py  очередь Redis + JSON-кэш, fallback при недоступности
-  worker.py          python -m app.worker — потребитель Redis-очереди
-backend/alembic/     env.py + versions/0001_initial_schema.py, 0002_workspace_isolated_pages.py
-backend/tests/       pytest (asyncio_mode=auto): API, юниты, краулер, AI, БД
+    redis_bridge.py  очередь Redis (BLMOVE processing/ack/requeue) + JSON-кэш, reconnect/fallback
+    review.py        атомарная проверка связи, EdgeReviewEvent, аудит
+    scheduler.py     run_due_schedules: fitting next_run_at, conditional claim, dispatch
+    heartbeat.py     heartbeat воркера в БД и проверка свежести
+    metrics.py       In-process MetricsRegistry (/api/metrics, /api/system)
+  worker.py          python -m app.worker — потребитель Redis-очереди, heartbeat, requeue/ack
+backend/alembic/     env.py + versions/0001_initial_schema.py, 0002_workspace_isolated_pages.py,
+                     0003_reliability_history_review.py (исторические 0001/0002 не менять!)
+backend/scripts/     load_check.py — воспроизводимый HTTP load check (stdlib)
+backend/tests/       pytest (asyncio_mode=auto): API, юниты, краулер, AI, БД, reliability,
+                     migration_0002/0003, infra_integration (PostgreSQL/Redis по env)
 frontend/src/
   App.tsx, main.tsx  каркас: TopBar, LeftPanel, MapPlate, RightPanel, BottomBar, Toasts
   api/               client.ts (fetch-обёртка), types.ts
-  state/             AtlasContext.tsx — единое состояние (режим из URL, граф, выбор, обходы, заметки)
-  lib/               labels.ts, format.ts, keys.ts, viewApi.ts, graphModel.ts (Sigma + FA2)
-  components/        TopBar, SearchBox, ScopeSwitch, LeftPanel + left/*, MapPlate, GraphCanvas,
-                     RightPanel + dossier/*, BottomBar, SystemDialog, Toasts, ui.tsx
-  styles/            tokens.css, base.css, controls.css, layout.css, panels.css, dossier.css, graph.css
+  state/             AtlasContext.tsx — единое состояние (режим из URL, граф, mapView/mapGraph,
+                     сравнение, обходы, расписания, review, заметки)
+  lib/               labels.ts, format.ts, keys.ts, viewApi.ts, graphModel.ts (Sigma + FA2),
+                     graphViews.ts (агрегация, Louvain, листья, compare overlay, highlight)
+  components/        TopBar, SearchBox, ScopeSwitch, LeftPanel + left/* (Research, Layers,
+                     Review, Compare, Journal), MapPlate, MapViewBar, GraphCanvas,
+                     RightPanel + dossier/* (SnapshotHistory), BottomBar, SystemDialog, Toasts, ui.tsx
+  scripts/           a11y-audit.mjs — axe-core + Chrome CDP (1440/1024/390, overflow, console)
+  styles/            tokens.css, base.css, controls.css, layout.css, panels.css, dossier.css,
+                     graph.css, reliability.css
 ```
 
 ## Команды
@@ -71,8 +87,8 @@ Backend (из `ATLAS/backend`; в PowerShell для читаемой кирил�
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m ruff check app tests
-.\.venv\Scripts\python.exe -m ruff format app tests
+.\.venv\Scripts\python.exe -m ruff check app tests scripts
+.\.venv\Scripts\python.exe -m ruff format app tests scripts
 .\.venv\Scripts\python.exe -m bandit -q -r app
 .\.venv\Scripts\python.exe -m pip_audit --cache-dir .cache\pip-audit --progress-spinner off
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -80,15 +96,21 @@ Backend (из `ATLAS/backend`; в PowerShell для читаемой кирил�
 .\.venv\Scripts\python.exe -m alembic upgrade head
 $env:ALEMBIC_DATABASE_URL="sqlite+aiosqlite:///./data/alembic_check.db"
 .\.venv\Scripts\python.exe -m alembic check
+.\.venv\Scripts\python.exe scripts\load_check.py --base-url http://127.0.0.1:8000 --workspace-id demo-atlas-workspace
 ```
+
+Интеграционные тесты PostgreSQL/Redis (`tests/test_infra_integration.py`) запускаются при заданных
+`TEST_DATABASE_URL` и `TEST_REDIS_URL` (в CI — сервисы `postgres:17-alpine`, `redis:8-alpine`), иначе
+пропускаются. Нагрузочная проверка использует только stdlib; браузерный аудит доступности — `npm run a11y`.
 
 Frontend (из `ATLAS/frontend`):
 
 ```powershell
 npm run dev          # Vite :5173, /api → 127.0.0.1:8000
 npm run typecheck    # tsc --noEmit
-npm run test         # vitest run (jsdom 29.1.1)
+npm run test         # vitest run (jsdom 29.1.1 + axe-core)
 npm run build        # tsc --noEmit && vite build → dist/
+npm run a11y         # axe-core через Chrome CDP (нужен собранный сервер и Chrome/CHROME_PATH)
 ```
 
 ## Инварианты, которые нельзя нарушать
@@ -124,24 +146,74 @@ npm run build        # tsc --noEmit && vite build → dist/
    количество ошибок/пропусков обхода. Не подменять реальные данные моками в production-коде.
 10. **Совместимость URL/API.** Меняя схему ответов API, синхронно обновляйте `frontend/src/api/types.ts`,
     тесты и документацию.
+11. **Снимки страниц неизменяемы (0.2.0).** `PageSnapshot` принадлежит `(workspace_id, crawl_job_id)` и
+    создаётся только обходом/повторной проверкой; уникальность `(crawl_job_id, crawl_task_id)`. Снимки не
+    редактируются и не удаляются при последующих обходах; `Page` остаётся актуальным состоянием, а
+    `PageSnapshot` — историей наблюдений. `PageSnapshotLink` хранит нормализованные ссылки снимка; при
+    удалении целевого узла `target_node_id` становится `NULL`, снимок и ссылка остаются.
+12. **Удаление страницы подтверждается только 404/410.** `not_found`/`gone` и `freshness=removed`
+    выставляются только при прямом HTTP 404/410 (и инкрементируют `pages_removed`). 403/401/451/robots —
+    `blocked/stale`; 429/5xx/timeout/сеть/парсинг — `temporary_error/stale`; отмена/непроверенная —
+    `not_checked/stale`; 304 — `not_modified/current` без изменения контента/хеша/etag/fetched_at. Ошибки
+    никогда не удаляют исторические узлы/рёбра и не затирают сохранённый текст. Сравнение обходов считает
+    удалённой только страницу с явным error-снимком 404/410; остальные отсутствующие в head-обходе идут в
+    `not_checked`, а различия ссылок считаются только для успешно проверенных в обоих обходах источников.
+13. **Проверка связей атомарна и аудируема.** Пакетная проверка (`POST .../edges/review-batch`) сначала
+    валидирует все id (все принадлежат текущей рабочей области; чужие/отсутствующие → 404 без частичных
+    изменений), затем меняет статусы и пишет `EdgeReviewEvent` в одной транзакции. `action=confirm|reject`
+    отображаются в статус, `action=comment` статус не меняет и пишет событие с `from_status==to_status`;
+    `comment` без статуса/действия → 422. Демо → 409. Исходная AI-гипотеза при создании получает событие
+    `created_ai_hypothesis`; последующие проверки не переписывают `detection_method`/происхождение.
+    `meta.verification_history` поддерживается для совместимости, но источник истины — `EdgeReviewEvent`.
+14. **Расписания и очередь.** `CrawlSchedule` — одно на workspace, `next_run_at` — naive UTC; интервал
+    ограничен настройками (`scheduler_min/max_interval_minutes`), часовой пояс валидируется. Планировщик
+    (`run_due_schedules`) сначала проверяет цель/лимиты, пропускает workspace с активным/приостановленным
+    обходом и захватывает due-строку условным `UPDATE ... WHERE next_run_at <= now AND enabled` первым
+    оператором транзакции (безопасно для SQLite и PostgreSQL), затем создаёт новый `CrawlJob` и dispatches
+    его. Ручной `/schedule/run-now` создаёт новый обход вне `next_run_at`. Redis-очередь использует
+    `BLMOVE queue→processing`, `ack_job` после терминального/пропавшего/приостановленного job и
+    `requeue_inflight` при старте/восстановлении; сбой Redis не ломает inline-режим.
+15. **Наблюдаемость без утечек.** Структурные логи — JSON-строки через `StructuredFormatter`/`log_event`;
+    ключи, похожие на секреты, редактируются (`[redacted]`), поля `text/html/content/body/headers`
+    отбрасываются. `/api/health` возвращает английские статусы `healthy|degraded|unavailable` (503 только
+    при недоступности БД), `/api/metrics` — счётчики/среднюю длительность обхода текущего процесса,
+    `/api/system` — компоненты, heartbeat воркера, планировщик и метрики. Heartbeat воркера хранится в БД и
+    считается свежим по `worker_heartbeat_timeout_s`.
+16. **Графовые представления клиентские.** Режимы карты (`normal|aggregate|communities|leaves|degree`) и
+    наложение сравнения считаются в `frontend/src/lib/graphViews.ts` из ответа API и не меняют БД; исходный
+    `graph` остаётся для фильтров/экспорта, `mapGraph` — для Sigma и синхронного доступного списка в «Слоях».
+    Агрегаты (`CLUSTER`: `domain_cluster`, `community` Louvain, `leaves`) — только представление, клик по ним
+    открывает `ClusterDossier`; демо-флаги и провенанс сохраняются.
 
 ## Правила фронтенда
 
 - Состояние — в `AtlasContext`; компоненты не делают fetch напрямую, кроме `SearchBox` (поиск/веб-поиск) и
-  `CrawlCard` (ленивая загрузка журнала прошлого обхода) — там это локально и уместно.
+  `CrawlCard` (ленивая загрузка журнала прошлого обхода) — там это локально и уместно. История снимков,
+  расписание, сравнение и очередь проверки ходят в API через методы контекста (`fetchNodeHistory`,
+  `fetchSnapshot`, `fetchSchedule`, `runComparison`, `fetchReviewQueue`, `submitReviewBatch`).
+- Вкладки левой панели 0.2.0: «Исследования» (обход + расписание + повтор с параметрами), «Слои»
+  (фильтры + доступный список того, что нарисовано на карте), «Проверка» (очередь, фильтры, пакетные
+  действия), «Сравнение» (два обхода, группы различий, наложение на карту), «Журнал». На узких экранах
+  вкладки переносятся на вторую строку.
 - Режим карты определяется URL: `/` — глобальный атлас, `/w/:workspaceId` — локальное исследование.
 - Sigma v4: декларативные `styles` и `primitives` (`sigma/rendering`), не CSS-подмена цветов канваса. Палитра
   канваса в `GRAPH_PALETTES` (`lib/labels.ts`) должна совпадать с CSS-переменными в `styles/tokens.css`.
 - Модель графа (`lib/graphModel.ts`): ForceAtlas2 запускается один раз на «лист» (scope); дальше позиции
   кэшируются, новые узлы ставятся рядом с соседями/центром масс — карта не «прыгает» при фильтрации и
   обновлениях. Ключ ребра: `${from}→${to}::${type}` (см. также `lib/keys.ts`).
-- Кластеры (`cluster:<domain>`) — только агрегат представления при `groupByDomain=true`; в БД их нет.
-  Клик по кластеру открывает `ClusterDossier`, не `NodeDossier`.
+- Кластеры (`cluster:<domain>`, `community:N`, `leaves:<parent>`) — только агрегат представления; в БД их
+  нет. Клик по кластеру открывает `ClusterDossier`, не `NodeDossier`. `MapViewBar` управляет режимом карты,
+  поисковой подсветкой (`mapHighlight`) и наложением сравнения; статусы сравнения и степень окрашиваются в
+  `buildAtlasGraph`, палитры `GRAPH_PALETTES` синхронизированы с `--graph-*` в `tokens.css`.
 - Токены и стили — в `styles/*.css`; не хардкодить цвета в компонентах без необходимости. Новые UI-элементы
   должны иметь состояния hover/focus-visible/disabled, работать в дневной и ночной темах, на 390px и с
   клавиатуры. См. [DESIGN.md](DESIGN.md).
 - Доступность: у интерактивных элементов есть доступные имена; канвас дублируется списком объектов во
-  вкладке «Слои»; модальные слои закрываются по `Esc`; панели на узких экранах — шторки.
+  вкладке «Слои» (именно `mapGraph`, включая агрегаты и наложение сравнения); модальные слои и шторки на
+  узких экранах закрываются по `Esc` с возвратом фокуса на триггер, удерживают `Tab` внутри (focus-trap);
+  новые контролы имеют hover/focus-visible/disabled и работают в обеих темах. `npm run a11y` (axe-core
+  через Chrome CDP) проверяет 1440/1024/390, системный диалог, переполнение по горизонтали и консоль; в
+  jsdom-тестах axe запускается без `color-contrast` (контраст проверяется в реальном браузере).
 
 ## Правила бэкенда
 
@@ -169,9 +241,15 @@ npm run build        # tsc --noEmit && vite build → dist/
   мокается (jsdom без WebGL).
 - Перед завершением задачи прогоните: `pytest`, `ruff check`, `bandit`, `npm run typecheck`, `npm run test`,
   `npm run build`. Не заявляйте, что проверка пройдена, если она не запускалась.
-- Тесты изоляции и миграции: `tests/test_workspace_isolation.py`, `tests/test_migration_0002.py`. При
-  изменении моделей/миграций проверяйте `alembic upgrade head`, `alembic check`, `downgrade 0001` и повторный
-  `upgrade head` на временной SQLite-базе; не редактируйте `0001_initial_schema.py`.
+- Тесты изоляции и миграции: `tests/test_workspace_isolation.py`, `tests/test_migration_0002.py`,
+  `tests/test_migration_0003.py`. При изменении моделей/миграций проверяйте `alembic upgrade head`,
+  `alembic check`, `downgrade 0001` и повторный `upgrade head` на временной SQLite-базе; не редактируйте
+  `0001_initial_schema.py` и `0002_workspace_isolated_pages.py` (новые изменения — только новой миграцией).
+- 0.2.0-тесты: `tests/test_reliability_features.py` (снимки/304/404/410/403/429/5xx/timeout/robots, сравнение,
+  повтор, расписания и гонка due-тиков, review queue/батч/аудит/демо, health/heartbeat, логи) и
+  `tests/test_infra_integration.py` (реальные PostgreSQL 17 и Redis 8 при `TEST_DATABASE_URL`/`TEST_REDIS_URL`;
+  иначе skip). CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis, frontend,
+  smoke с load_check.py и a11y-audit.mjs, docker compose).
 
 ## Особенности локальной среды (Windows)
 

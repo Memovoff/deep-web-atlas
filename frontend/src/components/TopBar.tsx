@@ -33,7 +33,6 @@ export function TopBar() {
         type="button"
         className="brand"
         onClick={openGlobal}
-        aria-label="DEEP WEB ATLAS — перейти к глобальному атласу"
         title="К глобальному атласу"
       >
         <BrandMark size={36} />

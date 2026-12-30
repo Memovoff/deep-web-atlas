@@ -1,0 +1,254 @@
+"""Durable per-workspace crawl schedules (local single-process scheduler).
+
+The schedule row stores next_run_at in naive UTC. A due run is claimed with a
+conditional UPDATE (workspace/next_run_at guard), then the CrawlJob is created in
+the same transaction; only the process that won the claim dispatches it. Active
+crawl jobs in the same workspace are left untouched (no overlapping crawl).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..config import Settings
+from ..enums import JobStatus
+from ..logging_setup import log_event
+from ..models import CrawlJob, CrawlSchedule, Workspace, utcnow
+from .crawler import CrawlManager, create_crawl_job
+from .metrics import metrics
+
+logger = logging.getLogger("atlas.scheduler")
+
+ACTIVE_JOB_STATUSES = {
+    JobStatus.QUEUED.value,
+    JobStatus.RUNNING.value,
+    JobStatus.PAUSED.value,
+}
+
+
+class ScheduleValidationError(ValueError):
+    pass
+
+
+def validate_timezone(name: str) -> str:
+    value = (name or "UTC").strip() or "UTC"
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ScheduleValidationError("Неизвестная часовая зона") from exc
+    return value
+
+
+def next_run_at(now: datetime, interval_minutes: int) -> datetime:
+    return now + timedelta(minutes=max(1, interval_minutes))
+
+
+async def run_due_schedules(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    manager: CrawlManager,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    """Claim and dispatch due schedules. Returns ids of newly created jobs."""
+    moment = (now or utcnow()).replace(tzinfo=None, microsecond=0)
+    async with session_factory() as session:
+        due_ids = list(
+            (
+                await session.scalars(
+                    select(CrawlSchedule.id)
+                    .where(
+                        CrawlSchedule.enabled.is_(True),
+                        CrawlSchedule.next_run_at <= moment,
+                    )
+                    .order_by(CrawlSchedule.next_run_at.asc(), CrawlSchedule.id.asc())
+                )
+            ).all()
+        )
+
+    started: list[str] = []
+    for schedule_id in due_ids:
+        # Validate the target outside the claim transaction (DNS/SSRF checks).
+        async with session_factory() as lookup_session:
+            schedule = await lookup_session.get(CrawlSchedule, schedule_id)
+            workspace = (
+                await lookup_session.get(Workspace, schedule.workspace_id) if schedule is not None else None
+            )
+            if schedule is None or workspace is None or workspace.is_demo:
+                continue
+            if not schedule.enabled or schedule.next_run_at > moment:
+                continue
+            root_url = schedule.root_url
+            workspace_id = schedule.workspace_id
+            interval_minutes = schedule.interval_minutes
+            active_job = await lookup_session.scalar(
+                select(CrawlJob.id)
+                .where(
+                    CrawlJob.workspace_id == workspace_id,
+                    CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
+                )
+                .limit(1)
+            )
+            if active_job:
+                # Never overlap crawls in one workspace; leave the schedule due
+                # so it runs after the active job finishes.
+                continue
+        try:
+            await manager.validate_target(root_url)
+        except Exception as exc:  # invalid URL / private target / DNS error
+            async with session_factory() as session:
+                await session.execute(
+                    update(CrawlSchedule)
+                    .where(
+                        CrawlSchedule.id == schedule_id,
+                        CrawlSchedule.enabled.is_(True),
+                        CrawlSchedule.next_run_at <= moment,
+                    )
+                    .values(
+                        next_run_at=next_run_at(moment, interval_minutes),
+                        last_error=f"Цель расписания отклонена проверкой: {exc}"[:1000],
+                        updated_at=moment,
+                    )
+                )
+                await session.commit()
+            log_event(
+                logger,
+                "schedule_target_rejected",
+                service="scheduler",
+                crawl_schedule_id=schedule_id,
+                workspace_id=workspace_id,
+                result="skipped",
+                error_code="target_rejected",
+            )
+            continue
+
+        next_moment = next_run_at(moment, interval_minutes)
+        job_id: str | None = None
+        async with session_factory() as session:
+            # Start the transaction with the conditional claim itself: this
+            # acquires the SQLite write lock / PostgreSQL row lock before any
+            # read and prevents two schedulers from dispatching the same run.
+            claim = await session.execute(
+                update(CrawlSchedule)
+                .where(
+                    CrawlSchedule.id == schedule_id,
+                    CrawlSchedule.enabled.is_(True),
+                    CrawlSchedule.next_run_at <= moment,
+                )
+                .values(
+                    next_run_at=next_moment,
+                    last_run_at=moment,
+                    last_error=None,
+                    updated_at=moment,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if int(claim.rowcount or 0) != 1:
+                await session.rollback()
+                continue
+            schedule = await session.get(CrawlSchedule, schedule_id)
+            workspace = await session.get(Workspace, workspace_id)
+            if schedule is None or workspace is None or workspace.is_demo:
+                await session.rollback()
+                continue
+            # Re-check active jobs inside the write transaction.
+            active_job = await session.scalar(
+                select(CrawlJob.id)
+                .where(
+                    CrawlJob.workspace_id == workspace_id,
+                    CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
+                )
+                .limit(1)
+            )
+            if active_job:
+                await session.rollback()
+                continue
+            try:
+                job, _task = await create_crawl_job(
+                    session,
+                    settings,
+                    workspace,
+                    url=root_url,
+                    max_depth=schedule.max_depth,
+                    max_pages=schedule.max_pages,
+                    max_pages_per_domain=min(schedule.max_pages_per_domain, schedule.max_pages),
+                    follow_external=schedule.follow_external,
+                    request_delay_ms=schedule.request_delay_ms,
+                )
+            except Exception as exc:
+                await session.rollback()
+                async with session_factory() as error_session:
+                    await error_session.execute(
+                        update(CrawlSchedule)
+                        .where(CrawlSchedule.id == schedule_id)
+                        .values(
+                            next_run_at=next_moment,
+                            last_error=f"Не удалось создать обход: {exc}"[:1000],
+                            updated_at=moment,
+                        )
+                    )
+                    await error_session.commit()
+                log_event(
+                    logger,
+                    "schedule_job_create_failed",
+                    level=logging.ERROR,
+                    service="scheduler",
+                    crawl_schedule_id=schedule_id,
+                    workspace_id=workspace_id,
+                    result="error",
+                    error_code="job_create_failed",
+                )
+                continue
+            job_id = job.id
+            await session.execute(
+                update(CrawlSchedule)
+                .where(CrawlSchedule.id == schedule_id)
+                .values(last_job_id=job_id, updated_at=moment)
+                .execution_options(synchronize_session=False)
+            )
+            workspace.seed_url = root_url
+            workspace.updated_at = moment
+            job.config = {**(job.config or {}), "trigger": "schedule", "schedule_id": schedule_id}
+            await session.commit()
+
+        if job_id is not None:
+            queue = await manager.dispatch(job_id)
+            metrics.inc("scheduled_jobs_created_total")
+            started.append(job_id)
+            log_event(
+                logger,
+                "schedule_job_dispatched",
+                service="scheduler",
+                crawl_schedule_id=schedule_id,
+                workspace_id=workspace_id,
+                crawl_job_id=job_id,
+                result="queued",
+                queue=queue,
+            )
+    return started
+
+
+async def scheduler_loop(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    manager: CrawlManager,
+    stop_event: asyncio.Event,
+) -> None:
+    poll_s = max(1.0, float(settings.scheduler_poll_s))
+    while not stop_event.is_set():
+        try:
+            await run_due_schedules(session_factory, settings, manager)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Scheduler tick failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_s)
+        except TimeoutError:
+            continue

@@ -1,6 +1,6 @@
 # Архитектура DEEP WEB ATLAS
 
-Версия: `0.1.1` (ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
+Версия: `0.2.0` — Reliability & Verification (ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
 (API + сервисы) и один frontend (SPA), с возможностью вынести обработчик обхода в отдельный процесс через
 Redis-очередь. Микросервисы не используются: для локального исследовательского инструмента их
 эксплуатационная цена выше пользы.
@@ -17,10 +17,13 @@ Redis-очередь. Микросервисы не используются: д
                                     ▼
 ┌────────────────────────────── FastAPI (app.main:create_app) ─────────────────────────────┐
 │ api/system  api/workspaces  api/crawl  api/graph  api/search  api/ai                     │
+│ api/history (снимки, сравнение)  api/review (очередь, батч)  api/schedules              │
 │                                                                                          │
 │ services: crawler ──► network (SafeFetcher) ──► robots ──► parser (selectolax/trafilatura)│
 │           graph (ensure_*, провенанс)   search (граф + brave/tavily)   ai (OpenAI-compat) │
 │           demo (синтетический набор)    export (JSON/MD)               redis_bridge      │
+│           review (EdgeReviewEvent)      scheduler (due-тики)           heartbeat/metrics │
+│           logging_setup (JSON-логи с redaction)                                          │
 └───────────┬──────────────────────────────┬───────────────────────────────┬──────────────┘
             │ SQLAlchemy async             │ Redis (опционально)           │ HTTPX (сеть)
             ▼                              ▼                               ▼
@@ -32,10 +35,14 @@ Redis-очередь. Микросервисы не используются: д
 
 - **Локальный режим (по умолчанию):** SQLite-файл `backend/data/atlas.db`, `CRAWLER_MODE=inline` — обход
   выполняется фоновой asyncio-задачей внутри процесса API; Redis не обязателен (при недоступности —
-  предупреждение в лог и работа без кэша).
+  предупреждение в лог и работа без кэша). Планировщик расписаний работает фоновой задачей в lifespan API
+  (если `SCHEDULER_ENABLED=true`).
 - **Режим Compose:** PostgreSQL (`postgres:17-alpine`), Redis (`redis:8-alpine`), контейнер `app`
   (API + статика SPA, миграции Alembic в entrypoint), контейнер `worker` (`python -m app.worker`).
-  API ставит `job_id` в список Redis, воркер забирает и запускает тот же `CrawlManager`.
+  API ставит `job_id` в Redis-очередь (`atlas:crawl:queue`), воркер через `BLMOVE` переносит его в
+  `atlas:crawl:processing`, забирает и запускает тот же `CrawlManager`, пишет heartbeat в БД и подтверждает
+  `ack_job` после терминального/пропавшего/приостановленного задания; при рестарте `requeue_inflight`
+  возвращает незавершённые id в очередь.
 
 ## 2. Backend
 
@@ -44,17 +51,20 @@ Redis-очередь. Микросервисы не используются: д
 `app/main.py::create_app(settings=None, *, fetcher=None, ai_transport=None, frontend_dist=None, redis_bridge=None)`
 
 - Создаёт async engine и фабрику сессий (`app/db.py`).
-- `lifespan`: при `AUTO_CREATE_TABLES=true` создаёт схему (`init_database`), при `DEMO_AUTO_SEED=true` и
-  пустой БД сеет демо-набор; подключает `RedisBridge`; создаёт `CrawlManager`; в Redis-режиме не запускает
-  inline-воркер; иначе «подбирает» прерванные задания (`recover_interrupted_jobs`). При завершении —
-  `manager.shutdown()`, закрытие Redis и engine.
+- `lifespan`: настраивает структурированное логирование и сбрасывает in-process метрики; при
+  `AUTO_CREATE_TABLES=true` создаёт схему (`init_database`), при `DEMO_AUTO_SEED=true` и пустой БД сеет
+  демо-набор; подключает `RedisBridge`; создаёт `CrawlManager`; в Redis-режиме не запускает inline-воркер;
+  иначе «подбирает» прерванные задания (`recover_interrupted_jobs`). При `SCHEDULER_ENABLED=true` запускает
+  фоновый цикл `run_due_schedules` с интервалом `SCHEDULER_POLL_S` (ошибки логируются, не роняют API). При
+  завершении — отменяет цикл планировщика, `manager.shutdown()`, закрытие Redis и engine.
 - CORS для локального Vite (`CORS_ORIGINS`, по умолчанию `localhost:5173`, `127.0.0.1:5173`).
 - Обработчики ошибок: `RequestValidationError` → 422 с русским `detail` и списком `errors`;
   необработанные исключения → 500 с общим сообщением и логом.
 - Раздача SPA: `frontend/dist` (`index.html` + `assets/*`), fallback на `index.html` для клиентских
   маршрутов `/w/:id`; пути вне `dist` отклоняются. `/api/*` не перехватываются.
-- Роутеры: `system` (`/api/health`, `/api/system`), `workspaces` (+ notes, collections, manual nodes/edges,
-  export, `/api/demo/seed`), `crawl`, `graph`, `search`, `ai`.
+- Роутеры: `system` (`/api/health`, `/api/metrics`, `/api/system`), `workspaces` (+ notes, collections,
+  manual nodes/edges, export, `/api/demo/seed`), `crawl` (+ rerun), `graph` (+ `review-history`), `search`,
+  `ai`, `history` (снимки/сравнение), `review` (очередь/батч), `schedules` (расписание/run-now).
 
 ### 2.2 Конфигурация (`app/config.py`)
 
@@ -62,7 +72,10 @@ Redis-очередь. Микросервисы не используются: д
 БД (`DATABASE_URL`, `AUTO_CREATE_TABLES`, `DEMO_AUTO_SEED`), краулер (UA, таймаут 15 с, лимит ответа 1,5 МБ,
 robots ≤ 256 КБ, редиректы ≤ 5, ссылок на страницу ≤ 60, задержка 750 мс, TTL robots 1 ч, глобальная
 параллельность 2), лимиты запуска (глубина ≤ 3, страниц ≤ 50, на домен ≤ 20), лимиты графа (узлов 600,
-связей 1200), Redis (`CRAWLER_MODE`, `REDIS_URL`, TTL кэша поиска), опциональные поиск и AI.
+связей 1200), Redis (`CRAWLER_MODE`, `REDIS_URL`, TTL кэша поиска), опциональные поиск и AI. В 0.2.0
+добавлены `SNAPSHOT_TEXT_MAX_CHARS` (4000), `SNAPSHOT_RETENTION_MAX_PER_PAGE` (0 — хранить всё; задел
+политики), `SCHEDULER_ENABLED`/`SCHEDULER_POLL_S`, `SCHEDULER_MIN/MAX_INTERVAL_MINUTES` (15/43200),
+`WORKER_HEARTBEAT_INTERVAL_S`/`WORKER_HEARTBEAT_TIMEOUT_S` (5/30 с).
 
 Секреты не хранятся в `Settings`: ключ читается из переменной окружения с именем `AI_API_KEY_ENV` /
 `SEARCH_API_KEY_ENV`; `ai_configured` = заданы модель и ключ; `search_configured` = провайдер `brave`/`tavily`
@@ -108,6 +121,60 @@ robots ≤ 256 КБ, редиректы ≤ 5, ссылок на страниц�
 локальную страницу/источники. Удаление workspace каскадно удаляет его строки `pages`, `workspace_nodes`,
 `sources`, `edges`, `notes`, `collections`, задания, но не общие `nodes`.
 
+### 2.4.1 Надёжность, история и проверка (0.2.0)
+
+**Снимки и условный GET.** Новая миграция `0003_reliability_history_review` (исторические `0001`/`0002`
+не изменяются) добавляет `page_snapshots` (уникальность `(crawl_job_id, crawl_task_id)`, FK CASCADE на
+workspace/node/job/task), `page_snapshot_links` (цель — FK `SET NULL`), `crawl_schedules`, `edge_review_events`,
+`worker_heartbeats`, а также поля `pages.availability_status/freshness_status/availability_checked_at/
+last_success_at/last_error_code` и счётчики `crawl_jobs.pages_not_modified/pages_changed/pages_removed`.
+Снимок — неизменяемое наблюдение; `Page` остаётся актуальным состоянием. Перед запросом краулер берёт
+`etag`/`last_modified` из `Page` только своей рабочей области и передаёт `If-None-Match`/`If-Modified-Since`
+(без CR/LF, только до первого редиректа). Ответ 304 не парсится: `Page` не меняет контент/хеш/etag/fetched_at;
+снимок копирует текст и ссылки предыдущего успешного снимка, ссылки получают `not_modified_check=true`,
+событие — `page_not_modified`, job увеличивает `pages_fetched` и `pages_not_modified`. Успешный ответ
+обновляет `available/current` (или `not_modified/current` для 304), считает `pages_changed` при изменении
+хеша/метаданных и сохраняет снимок с ссылками. Ошибка/пропуск никогда не затирает сохранённый контент:
+404/410 → `not_found`/`gone` + `removed` (+ `pages_removed`); 401/403/451/robots → `blocked/stale`;
+429/5xx/timeout/сеть/парсинг → `temporary_error/stale`; отмена → `not_checked/stale`. Снимок ошибки
+создаётся только если для запрошенного/итогового URL уже есть `Node` (иначе история не плодит узлы).
+
+**Сравнение обходов** (`GET /api/workspaces/{id}/compare`) берёт последние снимки base/head. Изменения
+считаются по `content_hash`, title/description/canonical/http_status/language/etag/last_modified и
+стабильным метаданным. Удаление подтверждается только явным error-снимком head с HTTP 404/410
+(`removed`, `confirmed=true`); неуспешная проверка или отсутствие наблюдения попадают в `not_checked`
+(`unavailable`/`not_observed`) и не считаются удалением. Ссылки сравниваются только для источников,
+успешно проверенных в обоих обходах; остальные — в `sources_not_compared`. Частичные обходы отмечаются в
+`coverage` и `partial` у job. Сравнение не меняет данные и запрещено для активных job (409) и чужих
+workspace/job (404).
+
+**Проверка связей.** Очередь (`GET .../review-queue`) по умолчанию содержит `unverified,hypothesis`;
+поддерживает `status=all|comma-list`, тип, метод, диапазон уверенности, даты, `has_evidence`, `stale_only`.
+Наблюдение считается устаревшим, если последний снимок источника (по URL доказательства) получен позже
+`edge.discovered_at` и имеет `meta.content_changed=true` либо `availability_status in {not_found,gone}`;
+такие элементы идут первыми. `EdgeReviewEvent` — аудит каждого изменения/комментария (single PATCH и
+batch), `meta.verification_history` поддерживается для совместимости. Пакетный эндпоинт
+(`POST .../edges/review-batch`) валидирует все id до мутаций (все должны принадлежать workspace, иначе 404
+без частичных изменений), применяет статус/комментарий и пишет события в одной транзакции; `action`
+(`confirm|reject|comment`) и `status` не могут противоречить; comment-only сохраняет статус; демо → 409.
+AI при создании гипотезы пишет событие `created_ai_hypothesis`; происхождение не перезаписывается.
+
+**Расписания.** `CrawlSchedule` — одна строка на workspace (`root_url`, интервал, timezone, лимиты,
+`next_run_at` naive UTC, `last_run_at/job_id/error`). `PUT .../schedule` валидирует цель через менеджер
+(SSRF/URL), лимиты и timezone; `run_due_schedules` проверяет цель, пропускает workspace с активным job,
+захватывает due-строку условным `UPDATE ... WHERE enabled AND next_run_at <= now` первым оператором
+транзакции (гонка двух тиков в SQLite/PostgreSQL даёт ровно один job), создаёт `CrawlJob` и dispatches;
+`POST .../schedule/run-now` создаёт новый job вручную. Расписание переживает рестарт (БД).
+
+**Наблюдаемость и очередь.** `logging_setup` — JSON-строки, редактирование ключей, похожих на секреты, и
+удаление `text/html/content/body/headers`. `MetricsRegistry` — in-process счётчики/средняя длительность
+обхода (`/api/metrics`, `/api/system`). `/api/health` и `/api/system` отдают компоненты
+`backend/database/redis/worker/scheduler` со статусами `healthy|degraded|unavailable|disabled`; 503 только
+при недоступности БД. Воркер пишет `WorkerHeartbeat` в БД; в Redis-режиме worker `healthy` только при
+свежем heartbeat, иначе `degraded/unavailable`. Redis-очередь: `BLMOVE queue→processing`, `ack_job`,
+`requeue_inflight` (Lua + fallback без Lua), переподключение; ошибки Redis не ломают inline-режим, а в
+`CRAWLER_MODE=redis` дают `degraded` в health.
+
 ### 2.5 Сервис графа (`app/services/graph.py`)
 
 - `ensure_node` / `ensure_edge` / `ensure_workspace_node` / `ensure_source` — идемпотентные upsert-примитивы
@@ -134,28 +201,33 @@ robots ≤ 256 КБ, редиректы ≤ 5, ссылок на страниц�
 (250–10 000 мс), отсутствия активного задания в этой рабочей области, `manager.validate_target(url)`
 (нормализация + DNS-проверка публичности). Создаются `CrawlJob` и корневая `CrawlTask` (depth 0);
 `workspace.seed_url` обновляется. `manager.dispatch(job_id)`:
-- в Redis-режиме при доступном Redis — `LPUSH atlas:crawl:queue <job_id>` (обработает `app.worker`);
-- иначе — inline `asyncio.create_task(self._run_job(...))`.
+- в Redis-режиме при доступном Redis — постановка `job_id` в `atlas:crawl:queue` (обработает `app.worker`);
+  при недоступности Redis или в inline-режиме — `asyncio.create_task(self._run_job(...))` с логированием
+  fallback.
 
 **Цикл `_run_job`:**
 1. `_prepare_worker`: вернуть `running`-задачи в `queued` (после рестарта), перевести job в `running`, событие
    `job_started`.
 2. `_claim_next`: проверка статуса (pause/cancel), лимита `max_pages`, выбор следующей `queued`-задачи по
-   `(depth, discovered_at, id)`, перевод в `running`. Если задач нет — `_complete_job`.
+   `(depth, discovered_at, id)`, перевод в `running`; вместе с задачей читает `Page.etag/last_modified` только
+   этого workspace для условного GET. Если задач нет — `_complete_job`.
 3. `_fetch_page`: robots → задержка (`request_delay_ms` или `Crawl-delay`, если > 15 с — пропуск) → троттлинг
-   по хосту → `SafeFetcher.fetch` → проверка HTTP 2xx → `parse_html`. Ошибки классифицируются в
-   `skipped` / `error` с кодом и сообщением.
-4. `_apply_outcome`: одна транзакция на страницу — дедупликация (нормализованный URL как `canonical_key`;
-   для страниц ≥ 30 слов — сравнение `content_hash` **только со страницами этой же рабочей области**;
-   дубликат не плодит связи и не расширяет очередь), ensure нейтрального глобального узла `PAGE`, upsert
-   `Page(workspace_id, node_id)` и `Source` (`kind=crawl`) в workspace задания, обновление контекста
-   `WorkspaceNode` (`title`, `description`, `source_id`, `confidence`, `verification_status`, `meta`,
-   `updated_at`) только этой работы, членство `seed`/`discovered`, `SAME_DOMAIN` к домену, обработка ссылок
-   (`_store_links`: узлы-цели `PAGE` с нейтральным `Node` и локальным placeholder-контекстом, связи
-   `LINKS_TO` с `anchor`/`is_external`, `SAME_DOMAIN` для домена цели, постановка новых задач с учётом
-   `follow_external`, `max_depth`, `max_pages_per_domain`, лимита очереди `max(max_pages*2, 10)` и
-   уникальности `(job_id, url_hash)`), инкремент счётчиков, событие `page_fetched`, `_maybe_complete`.
-   Глобальные `Node.title/description/meta/source_id/updated_at` не изменяются повторным обходом.
+   по хосту → `SafeFetcher.fetch` с `If-None-Match`/`If-Modified-Since`, если валидаторы есть → 304 без
+   парсинга либо проверка HTTP 2xx → `parse_html`. Ошибки классифицируются в `skipped` / `error` с кодом и
+   сообщением; 304 → `FetchOutcome("not_modified")`.
+4. `_apply_outcome`: одна транзакция на страницу — 304 обновляет только `availability_status=not_modified`,
+   `freshness_status=current`, `availability_checked_at`, `last_success_at`, создаёт снимок-копию контента и
+   ссылок прошлого успешного снимка (`not_modified`), пишет `page_not_modified` и `pages_not_modified++`.
+   Для 2xx: дедупликация (нормализованный URL как `canonical_key`; для страниц ≥ 30 слов — сравнение
+   `content_hash` **только со страницами этой же рабочей области**; дубликат не плодит связи и не расширяет
+   очередь), ensure нейтрального глобального узла `PAGE`, upsert `Page(workspace_id, node_id)` и `Source`
+   (`kind=crawl`) в workspace задания, обновление контекста `WorkspaceNode` только этой работы, членство
+   `seed`/`discovered`, `SAME_DOMAIN`, `_store_links` (`LINKS_TO`/`SAME_DOMAIN`, постановка новых задач с
+   учётом лимитов и уникальности `(job_id, url_hash)`), снимок `fetched` со ссылками (`PageSnapshotLink`),
+   инкремент `pages_fetched`/`pages_changed`/счётчиков метрик, события `page_fetched`/`page_changed`,
+   `_maybe_complete`. Ошибки/пропуски обновляют только availability/freshness/error у существующей `Page`
+   (контент не затирается), создают error/skipped-снимок только при существующем `Node`; 404/410 —
+   `not_found/gone`, `removed`, `pages_removed++`. Глобальные `Node.*` не изменяются повторным обходом.
 5. `_complete_job`: статус `completed`, оставшиеся `queued`-задачи → `skipped` (`budget_exhausted` или
    `queue_empty`), событие `job_completed`. `running`-задачи не трогаются (страница уже обработана).
 6. При исключении в `_apply_outcome` задача помечается `error` с кодом `persist_error`, инкрементируется
@@ -167,9 +239,11 @@ robots ≤ 256 КБ, редиректы ≤ 5, ссылок на страниц�
 При старте API/воркера `recover_interrupted_jobs` помечает зависшие `running`-задачи и (в inline-режиме)
 задания как `paused`, чтобы пользователь мог явно продолжить.
 
-**Восстановление после сбоя:** состояние задания и задач хранится в БД; в Redis-режиме после перезапуска
-воркера `queued`-задачи остаются в очереди и будут взяты при повторном запуске (job_id в Redis-списке
-идемпотентен: `trigger` перезапускает незавершённое задание).
+**Восстановление после сбоя:** состояние задания и задач хранится в БД; в Redis-режиме воркер переносит
+`job_id` из `atlas:crawl:queue` в `atlas:crawl:processing` (`BLMOVE`), ack'ает после терминального/пропавшего/
+приостановленного задания; при старте/переподключении `requeue_inflight` возвращает незавершённые id в
+очередь (Lua-скрипт, fallback без Lua), поэтому job_id идемпотентен (`trigger` перезапускает незавершённое
+задание). Воркер пишет `WorkerHeartbeat` в БД с интервалом `WORKER_HEARTBEAT_INTERVAL_S`.
 
 ### 2.7 Сетевой слой (`app/services/network.py`)
 
@@ -179,6 +253,8 @@ robots ≤ 256 КБ, редиректы ≤ 5, ссылок на страниц�
   ответов (включая IPv4-mapped IPv6 и metadata-диапазоны).
 - `fetch`: нормализация URL, ручной обход редиректов (до 5) с повторной проверкой каждого URL; подключение к
   IP-литералу с заголовком `Host` и TLS SNI исходного хоста; `trust_env=False`, отключён keep-alive;
+  условные заголовки `If-None-Match`/`If-Modified-Since` очищаются от CR/LF и отправляются только на первый
+  запрос (не переносятся на редирект); ответ 304 возвращается без тела и без парсинга;
   лимит размера тела; допустимые `Content-Type` только HTML/XHTML (для robots — text/plain и др.);
   ошибки классифицируются в `FetchError` с кодом.
 - `RobotsCache` (`services/robots.py`): загрузка `/robots.txt` через `SafeFetcher` с TTL 1 ч, парсер правил
@@ -253,7 +329,7 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 
 | Метод | Путь | Назначение |
 | --- | --- | --- |
-| GET | `/api/health`, `/api/system` | Здоровье, конфигурация, лимиты, границы данных (без секретов) |
+| GET | `/api/health`, `/api/metrics`, `/api/system` | Здоровье (компоненты, 503 только при недоступной БД), in-process метрики, конфигурация/лимиты/воркер/планировщик (без секретов) |
 | GET/POST | `/api/workspaces` | Список (со статистикой) / создание (создаётся коллекция «Избранное») |
 | GET/PATCH/DELETE | `/api/workspaces/{id}` | Детали / переименование (не демо) / удаление |
 | POST | `/api/demo/seed?reset=` | (Пере)создание демо-набора |
@@ -264,8 +340,15 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 | POST/GET | `/api/workspaces/{id}/crawl`, `/api/workspaces/{id}/jobs` | Запуск и список обходов |
 | GET | `/api/crawl/jobs/{id}` | Статус, статистика задач, последние 200 событий |
 | POST | `/api/crawl/jobs/{id}/pause|resume|cancel` | Управление обходом |
+| POST | `/api/crawl/jobs/{id}/rerun` | Новый обход по прошлому: переопределение лимитов, `url`, `urls` (≤ 50) |
+| GET/PUT/DELETE | `/api/workspaces/{id}/schedule`, POST `.../schedule/run-now` | Расписание обхода и ручной запуск |
+| GET | `/api/nodes/{id}/history?workspace_id=`, `/api/snapshots/{id}` | История снимков узла и детали снимка (текст, ссылки) |
+| GET | `/api/workspaces/{id}/compare?base_job_id=&head_job_id=` | Сравнение двух завершённых обходов |
+| GET | `/api/workspaces/{id}/review-queue` | Очередь проверки с фильтрами (`status`, `type`, `method`, confidence, даты, `has_evidence`, `stale_only`) |
+| POST | `/api/workspaces/{id}/edges/review-batch` | Атомарная пакетная проверка/комментарий с аудитом |
+| GET | `/api/edges/{id}/review-history` | Аудит проверок связи (`EdgeReviewEvent`) |
 | GET | `/api/graph` | Граф: `mode`, `workspace_id`, `node_types`, `edge_types`, `q`, `group`, `include_rejected`, `limit` |
-| GET/PATCH | `/api/nodes/{id}`, `/api/edges/{id}` | Досье узла/связи, смена статуса проверки (история в `meta.verification_history`) |
+| GET/PATCH | `/api/nodes/{id}`, `/api/edges/{id}` | Досье узла/связи (включая `review_events`), смена статуса проверки с записью `EdgeReviewEvent` (и совместимым `meta.verification_history`) |
 | GET | `/api/search`, `/api/search/web` | Поиск по графу и опциональные веб-подсказки |
 | GET/POST | `/api/ai/status`, `/api/ai/analyze`, `/api/ai/relations` | AI (опционально) |
 
@@ -288,7 +371,12 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   (запрос при изменении режима/фильтров/версии), фильтры (`nodeTypes`, `edgeStyles`, `q`, `includeRejected`),
   `groupByDomain`, выбранный объект и историю переходов (до 30), детали узла/связи, состояние панелей и
   вкладок, тему, тосты, обходы (активное задание + polling раз в секунду), заметки, коллекции, префилл URL
-  обхода из веб-поиска. Мутации вызывают API и обновляют граф/детали/список исследований.
+  обхода из веб-поиска. В 0.2.0 добавлены `mapView` (`normal|aggregate|communities|leaves|degree`),
+  `mapHighlight`, `comparison` (`runComparison`/`clearComparison`), производный `mapGraph`
+  (`computeMapGraph(graph, mapView, comparison)`), методы повтора (`rerunCrawl`), расписания
+  (`fetchSchedule/saveSchedule/deleteSchedule/runScheduleNow`), проверки (`fetchReviewQueue/submitReviewBatch`),
+  истории (`fetchNodeHistory/fetchSnapshot`). При смене scope/режима карты наложение сравнения сбрасывается;
+  ответы сравнения привязаны к workspace.
 - **Защита от устаревшего контента (0.1.1):** ответы графа и досье помечаются ключом scope
   (`mode:workspaceId`, для досье также вид и id выбранного объекта). Производные `graph`/`nodeDetail`/
   `edgeDetail` отдаются только при совпадении ключа с текущим scope; при смене исследования или режима
@@ -301,12 +389,22 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 - `viewRef` (`lib/viewApi.ts`) — императивный мост к камере Sigma (`zoomIn/zoomOut/fit/focusNode/focusPair`),
   который заполняет `GraphCanvas`.
 
-### 3.2 Граф (`lib/graphModel.ts`, `components/GraphCanvas.tsx`)
+### 3.2 Граф (`lib/graphModel.ts`, `lib/graphViews.ts`, `components/GraphCanvas.tsx`, `MapViewBar.tsx`)
 
-- `buildAtlasGraph({data, theme, positions})`: Graphology directed multigraph с ключами рёбер
-  `from→to::type`; атрибуты узлов (координаты, размер по типу и степени, цвет, подпись, `labelMode: auto`,
-  форма: круг или квадрат для `CLUSTER`), рёбер (`color`, `size` с бонусом за число подтверждений,
-  `dashSize`/`gapSize`, `head: arrow`, `edgeStyle`).
+- **Представления (`graphViews.ts`, 0.2.0):** `aggregateByDomain` сворачивает `PAGE`/`WEBSITE`/`DOMAIN` одного
+  сайта в `cluster:<domain>` и сливает параллельные связи групп (приоритет confirmed/confidence, список
+  `edge_ids`, `evidence_count`); `louvainCommunities`/`aggregateByCommunities` — детерминированный Louvain по
+  неориентированной проекции (изолированные узлы не сливаются, только группы ≥ 2); `collapseLeafPages` —
+  листовые `PAGE` с единственной связью к общему соседу (≥ 2) или изолированные; `applyComparisonOverlay`
+  красит узлы/рёбра статусами сравнения, добавляет квадратные узлы-призраки и синтетические рёбра
+  `compare-link:*` (не выбираются в досье); `matchHighlightNodes` ищет по title/description/URL/участникам
+  групп. Исходный `graph` не мутируется; агрегаты помечены `meta.kind = domain_cluster|community|leaves`.
+- `buildAtlasGraph({data, theme, positions, degreeHeatmap})`: Graphology directed multigraph с ключами рёбер
+  `from→to::type`; атрибуты узлов (координаты, размер по типу и степени, цвет с учётом `compareStatus` или
+  трёхцветной шкалы степени `degreeHeatmap`, подпись, `labelMode: auto`, форма: круг или квадрат для
+  `CLUSTER`/призраков), рёбер (`color`, `size` с бонусом за число подтверждений, `dashSize`/`gapSize`,
+  `head: arrow`, `edgeStyle`, `compareStatus`/`isGhost`). `degreeColor`/`compareColor` используют
+  `GRAPH_PALETTES`, синхронизированные с `--graph-*` в `tokens.css`.
 - **Раскладка:** первый расчёт листа — ForceAtlas2 (`gravity 1.15`, `scalingRatio 13`, `slowDown 3`,
   `adjustSizes`, `linLogMode`, Barnes–Hut при > 100 узлах, 320 итераций; 180 при > 120 узлах) из
   детерминированной спирали. Кэш координат — `Map<scope, Map<nodeId, {x,y}>>` в `GraphCanvas`. При
@@ -321,9 +419,13 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   и 168 px на телефоне, шрифт 12 / 10.5 px), `minCameraRatio 0.22`, `maxCameraRatio 3.2`, без вращения и
   перетаскивания узлов. Sigma допускает `ceil(density / ratio²)` подписей на ячейку сетки, поэтому на
   заполненном листе число подписей при обзоре регулируется размером ячейки, а приближение открывает остальные.
-- **Фокус:** reducer'ы Sigma читают `selectionFocusRef` (выбранный узел/кластер и его соседи; выбранное ребро и
-  его концы). При `focusMode=true` остальные узлы приглушаются (opacity 0.14, подписи скрыты), рёбра — 0.07;
-  выбранные объекты поднимаются по `zIndex`. При `focusMode=false` выбранное просто подсвечивается.
+- **Фокус и подсветка:** reducer'ы Sigma читают `selectionFocusRef` (выбранный узел/кластер и его соседи;
+  выбранное ребро и его концы) и `highlightMatchesRef` (поисковая подсветка карты). Совпадения получают
+  `labelVisibility: visible`, увеличение и `zIndex=4`, остальные приглушаются (opacity 0.12/0.08); при
+  активном выборе приоритет у фокуса. При `focusMode=true` остальные узлы приглушаются (opacity 0.14,
+  подписи скрыты), рёбра — 0.07; выбранные объекты поднимаются по `zIndex`. При `focusMode=false` выбранное
+  просто подсвечивается. Узлы-призраки сравнения показывают подпись; клики по синтетическим
+  `compare:`-узлам/`compare-link`-рёбрам игнорируются.
 - **Камера:** `graphToFramedGraph` + `camera.animate` (easing `quadraticInOut`, 420 мс; при
   `prefers-reduced-motion` — 0 мс). Фокус на узел — `ratio ≤ 0.68`, на ребро — ≤ 0.78, двойной клик — 0.48;
   «Показать весь лист» — `{x:0.5, y:0.5, angle:0, ratio:1}`. Если узел ещё не на листе (смена группировки или
@@ -344,29 +446,39 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   интеграции — пояснение, при включённой — кнопка поиска, список ссылок (открываются в новой вкладке) и
   «В обход» (подставляет URL в форму обхода).
 - `LeftPanel`: вкладки `Исследования` (текущее исследование, экспорт, удаление, форма обхода с монитором и
-  историей, список исследований, создание нового), `Слои` (сводка листа, фильтры типов/стилей, группировка,
-  показ отклонённых, сброс, доступный список объектов, ручное добавление объекта), `Журнал` (заметки и
-  коллекции).
-- `MapPlate`: картуш (лист, название, счётчики, бейджи «демо-набор»/«группы по доменам», свежесть обхода),
-  чипы активного фильтра, `GraphCanvas` с контролами масштаба/фокуса, состояния загрузки/пустоты/ошибки,
-  «Исследование не найдено», водяной знак-компас.
-- `RightPanel` + `dossier/*`: `DossierEmpty` (инструкция «Как читать связи», легенда типов, сводка листа,
-  дисклеймер демо), `NodeDossier` (мета, страница и выдержка, связи по стилям, ручное добавление смысловой
-  связи, заметки, коллекции, `AiSection`), `EdgeDossier` (провенанс и все подтверждения, статус-кнопки
-  проверки, история), `ClusterDossier` (состав группы, разворачивание), скелетон загрузки и состояние ошибки.
+  историей + повтор/повтор с параметрами `RerunForm`, расписание `ScheduleCard` с валидацией/run-now,
+  список исследований, создание нового), `Слои` (сводка листа, фильтры типов/стилей, группировка, показ
+  отклонённых, сброс, доступный список `mapGraph` включая агрегаты, ручное добавление объекта), `Проверка`
+  (`ReviewTab`: фильтры очереди, устаревшие наблюдения, выбор, пакетные confirm/reject/status/comment,
+  read-only в демо), `Сравнение` (`CompareTab`: выбор двух завершённых обходов, сводка, группы added/changed/
+  removed/not_checked, ссылки, sources_not_compared, наложение/снятие), `Журнал` (заметки и коллекции).
+- `MapPlate`: картуш (лист, название, счётчики `mapGraph`, бейджи «демо-набор»/режим карты, свежесть обхода),
+  `MapViewBar` (режимы `Лист/Домены/Сообщества/Листья/Степень`, поисковая подсветка со счётчиком совпадений,
+  легенда степени, статус и снятие наложения сравнения), чипы активного фильтра, `GraphCanvas` с контролами
+  масштаба/фокуса, состояния загрузки/пустоты/ошибки, «Исследование не найдено», водяной знак-компас.
+- `RightPanel` + `dossier/*`: `DossierEmpty`, `NodeDossier` (мета, страница с availability/freshness,
+  `SnapshotHistory` с раскрытием снимка/ссылками, связи, ручное добавление связи, заметки, коллекции,
+  `AiSection`), `EdgeDossier` (провенанс, подтверждения, статус-кнопки, история `review_events` с fallback на
+  `meta.verification_history`), `ClusterDossier` (домен/сообщество/листья, состав, разворачивание),
+  скелетон загрузки и состояние ошибки.
 - `BottomBar`: статус и свежесть листа, легенда-фильтр по стилям (клик = оставить выбранные стили),
-  «Весь лист», «Группы доменов», «О системе» (`SystemDialog`: границы данных, среда, БД, параметры обхода,
-  лимиты, состояние AI/поиска, демо).
+  «Весь лист», «Группы доменов», «О системе» (`SystemDialog`: границы данных, среда, БД, **состояние
+  компонентов/воркера/планировщика и метрики**, параметры обхода, лимиты, AI/поиск, демо; focus-trap и
+  возврат фокуса по Esc). `App` удерживает фокус в открытой шторке на узких экранах и возвращает его на
+  триггер/панель-рельс после закрытия.
 - `Toasts`: информационные/успешные/ошибочные уведомления, автоскрытие, `aria-live`.
 - `PanelRail`: вертикальные вкладки-ярлыки для повторного открытия свёрнутых панелей на десктопе.
 
 ### 3.4 Стили и адаптивность
 
-`styles/tokens.css` — CSS-переменные дня/ночи; `base.css`, `controls.css`, `layout.css`, `panels.css`,
-`dossier.css`, `graph.css`. Брейкпоинты: `≥1240px` — три колонки; `<1240px` — панели превращаются в
-абсолютные шторки с затемнением, открыта максимум одна; `<900px` — легенда нижней строки скрыта (доступна в
-«Слоях» и пустом досье), подписи кнопок скрываются; `<820px` — шапка в три ряда (бренд/действия,
-переключатель режима, поиск). Подробности и скриншоты — в [DESIGN.md](DESIGN.md).
+`styles/tokens.css` — CSS-переменные дня/ночи (включая `--graph-compare-*` и `--graph-degree-*` для
+`GRAPH_PALETTES`); `base.css`, `controls.css`, `layout.css`, `panels.css`, `dossier.css`, `graph.css`,
+`reliability.css` (0.2.0: `mapview`, снимки, расписание, review, compare, метрики, адаптив). Вкладки левой
+панели переносятся на вторую строку вместо обрезки. Брейкпоинты: `≥1240px` — три колонки; `<1240px` — панели
+превращаются в абсолютные шторки с затемнением, открыта максимум одна, фокус удерживается внутри; `<900px` —
+легенда нижней строки скрыта (доступна в «Слоях» и пустом досье), подписи кнопок скрываются; `<820px` —
+шапка в три ряда, `MapViewBar` компактный (режимы горизонтально прокручиваются, поиск на всю ширину).
+Подробности и скриншоты — в [DESIGN.md](DESIGN.md).
 
 ## 4. Инфраструктура
 
@@ -380,7 +492,13 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   `worker` (ожидает `app` healthy; `CRAWLER_MODE=redis`, `AUTO_CREATE_TABLES=false`). Общие переменные —
   через YAML-якорь `&backend-env`.
 - **Локальный запуск** не требует Docker и Redis; Redis-режим проверяется юнит-тестами с моками и требует
-  проверки на машине с Docker.
+  проверки на машине с Docker; в 0.2.0 добавлены реальные интеграционные тесты PostgreSQL/Redis
+  (`tests/test_infra_integration.py`, запускаются в CI с сервисами `postgres:17-alpine` и `redis:8-alpine`).
+- **CI (`.github/workflows/ci.yml`):** backend (Python 3.12/3.13, ruff, bandit, pip-audit, Alembic
+  upgrade/check/downgrade 0002/upgrade на PostgreSQL, pytest с реальными PG/Redis), frontend (Node 22,
+  typecheck, vitest+axe, build, npm audit), smoke (собранный SPA + SQLite: `backend/scripts/load_check.py`
+  и браузерный `frontend/scripts/a11y-audit.mjs` через Chrome DevTools Protocol + axe-core на 1440/1024/390),
+  docker (`docker compose config/build/up --wait`, healthy-проверка, PostgreSQL/Redis/worker smoke).
 
 ## 5. Ключевые решения и компромиссы
 
@@ -397,14 +515,24 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 | Свой лёгкий `AtlasContext` вместо внешнего state-менеджера | меньше зависимостей, достаточно для одного пользователя | при росте числа экранов возможен рефакторинг на специализированные сторы |
 | Кэш раскладки и камеры по scope | карта не «прыгает» при фильтрах/обновлениях | новые узлы размещаются эвристикой, а не полным перерасчётом (осознанный компромисс) |
 | Синтетический демо-набор `.example` | безопасно показывает все типы и стили без обхода | демо исключено из глобального атласа и доступно только для чтения |
+| Неизменяемые `PageSnapshot` отдельно от актуальной `Page` (0.2.0) | история и сравнение обходов без потери текущего состояния и без переписывания прошлого; 304 копирует прошлый снимок | растёт число строк (политика хранения — задел `SNAPSHOT_RETENTION_MAX_PER_PAGE=0`); снимок ошибки создаётся только при существующем `Node` |
+| Удаление подтверждается только 404/410 (0.2.0) | 403/429/5xx/timeout/robots/лимиты не должны ложно «удалять» страницы | осторожное отображение: консервативно помечает спорные случаи как `not_checked`, а не `removed` |
+| Клиентские представления карты (`graphViews.ts`) | не менять БД и API ради визуальной агрегации; одна модель для Sigma и доступного списка | Louvain/агрегация считаются на клиенте для листа ≤ 600 узлов; для очень больших графов понадобится серверная агрегация |
+| Планировщик с условным `UPDATE` due-строки (0.2.0) | один job на тик даже при параллельных процессах SQLite/PostgreSQL | расписания запускает API-процесс; при нескольких репликах API каждая опрашивает БД, но захват строки атомарен |
+| In-process метрики + БД heartbeat воркера (0.2.0) | минимальная наблюдаемость без внешней инфраструктуры (Prometheus и т. п.) | метрики сбрасываются при рестарте и не агрегируются между процессами; health в Redis-режиме честно `degraded` без свежего heartbeat |
 
 ## 6. Известные ограничения архитектуры
 
 - Нет аутентификации/авторизации и мультипользовательской изоляции — инструмент локальный. Изоляция
   `workspace_id` в 0.1.1 — это семантика данных (один API-порт не должен смешивать исследования), а не
   разграничение прав: любой, кто достучался до API, может выбирать workspace по id.
-- Версионирования/истории снимков страниц нет: хранится только актуальное состояние `Page` для каждого
-  исследования; перезапись внутри исследования — ожидаемое поведение.
+- История снимков хранится полностью (ограничение `SNAPSHOT_RETENTION_MAX_PER_PAGE=0` — только задел
+  политики, автоочистки нет); откат `Page` к старому снимку не предусмотрен; `PageSnapshot` растёт с каждым
+  обходом. Автоматического удаления исторических узлов/рёбер нет.
+- Расписание живёт в API-процессе; при остановленном API scheduled-обходы не запускаются (догоняющий запуск
+  при следующем due-тике: `next_run_at <= now`, захват одного job на тик). В Redis-режиме без живого воркера
+  health показывает `degraded`; несколько воркеров могут обрабатывать разные job_id, но задачи одного job
+  последовательны.
 - Неатрибутированные данные 0.1.0 остаются в `legacy_pages`/`legacy_node_snapshots` и не отображаются в
   UI; для их ручного разбора/переноса нужен отдельный сценарий.
 - При откате `downgrade` схема 0.1.0 физически не может хранить несколько страниц на узел: лишние строки
@@ -416,5 +544,6 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   узлов (с фильтрами по рабочей области и типу), а не SQL `tsquery`. GIN-индекс `ix_nodes_fts` создаётся для
   PostgreSQL как задел под полнотекстовый поиск на стороне БД и пока не используется запросами.
 - Граф на клиенте ограничен `GRAPH_MAX_NODES/EDGES` (600/1200); большие исследования требуют фильтрации.
-- Автотесты фронтенда не запускают реальный WebGL (jsdom): визуальная часть проверялась вручную в Chrome
-  (включая headless CDP-сценарии).
+- Автотесты фронтенда не запускают реальный WebGL (jsdom): визуальная часть проверялась в Chrome (headless
+  CDP-сценарии), включая 0.2.0 (новые режимы карты, сравнение, очередь проверки, снимки, расписание) и
+  браузерный axe-аудит (`npm run a11y`). В jsdom axe запускается без правила `color-contrast`.

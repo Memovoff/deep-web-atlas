@@ -51,6 +51,12 @@ services:
       REDIS_ENABLED: "true"
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL_CRAWLER: INFO
+      # --- 0.2 reliability: snapshots, schedules, worker heartbeat ---
+      SNAPSHOT_TEXT_MAX_CHARS: "4000"
+      SCHEDULER_ENABLED: "true"
+      SCHEDULER_POLL_S: "15"
+      WORKER_HEARTBEAT_INTERVAL_S: "5"
+      WORKER_HEARTBEAT_TIMEOUT_S: "30"
       # --- Optional integrations (empty = disabled, base product works) ---
       CORS_ORIGINS: ""
       AI_BASE_URL: "${AI_BASE_URL:-https://api.openai.com/v1}"

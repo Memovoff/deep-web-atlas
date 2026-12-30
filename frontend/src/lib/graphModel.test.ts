@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphEdge, GraphNode, GraphResponse } from '../api/types';
 import { buildAtlasGraph, EDGE_DASH, initialPosition, type XY } from './graphModel';
+import { degreeColor } from './labels';
 import { edgeKey, isClusterId } from './keys';
 
 function node(id: string, type: GraphNode['type'], title: string, extra: Partial<GraphNode> = {}): GraphNode {
@@ -218,5 +219,65 @@ describe('buildAtlasGraph', () => {
     });
     expect(graph.getNodeAttributes('topic-a').color).toBe('#4fb3a3');
     expect(graph.getEdgeAttributes('page-a→topic-a::MENTIONS').color).toBe('#d3a052');
+  });
+
+  it('styles comparison statuses, ghost placeholders and synthetic edges', () => {
+    const positions = new Map<string, XY>();
+    const nodes = [
+      { ...baseNodes[0], meta: { compare_status: 'added' } },
+      { ...baseNodes[1], meta: { compare_status: 'removed', ghost: true } },
+      { ...baseNodes[2], meta: { compare_status: 'not_checked' } },
+    ];
+    const edges = [
+      edge('cmp-link', 'page-a', 'domain-a', 'LINKS_TO', 'link', {
+        meta: { compare_status: 'removed', ghost: true },
+      }),
+    ];
+    const { graph } = buildAtlasGraph({
+      data: graphResponse(nodes, edges),
+      theme: 'day',
+      positions,
+    });
+    const added = graph.getNodeAttributes('page-a');
+    expect(added.color).toBe('#1e6f63');
+    expect(added.compareStatus).toBe('added');
+    expect(added.isGhost).toBe(false);
+    expect(added.shape).toBe('circle');
+
+    const removed = graph.getNodeAttributes('domain-a');
+    expect(removed.color).toBe('#b8432a');
+    expect(removed.isGhost).toBe(true);
+    expect(removed.shape).toBe('square');
+
+    expect(graph.getNodeAttributes('topic-a').color).toBe('#3c5870');
+
+    const link = graph.getEdgeAttributes('page-a→domain-a::LINKS_TO');
+    expect(link.color).toBe('#b8432a');
+    expect(link.compareStatus).toBe('removed');
+    expect(link.isGhost).toBe(true);
+    expect(link.size).toBeGreaterThan(2);
+  });
+
+  it('overrides node colors with the degree heatmap when requested', () => {
+    const positions = new Map<string, XY>();
+    const { graph } = buildAtlasGraph({
+      data: graphResponse(baseNodes, baseEdges),
+      theme: 'day',
+      positions,
+      degreeHeatmap: true,
+    });
+    expect(graph.getNodeAttributes('page-a').color).toBe(degreeColor(2, 2, 'day'));
+    expect(graph.getNodeAttributes('page-a').color).toBe('#b8432a');
+    expect(graph.getNodeAttributes('topic-a').color).toBe(degreeColor(1, 2, 'day'));
+    expect(graph.getNodeAttributes('topic-a').color).toBe('#a47527');
+    expect(graph.getNodeAttributes('page-a').degreeValue).toBe(2);
+
+    const night = buildAtlasGraph({
+      data: graphResponse(baseNodes, baseEdges),
+      theme: 'night',
+      positions: new Map<string, XY>(),
+      degreeHeatmap: true,
+    });
+    expect(night.graph.getNodeAttributes('page-a').color).toBe(degreeColor(2, 2, 'night'));
   });
 });

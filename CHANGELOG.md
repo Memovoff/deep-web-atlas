@@ -3,6 +3,140 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — по
 [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.2.0] — 2026-12-30
+
+**Reliability & Verification.** Надёжная история наблюдений страниц, сравнение обходов, расписания, очередь
+проверки доказательств с аудитом, режимы интеллектуального представления карты, наблюдаемость и
+инфраструктура CI. Исторические миграции `0001`/`0002` не изменялись; новые изменения схемы — только в
+`0003_reliability_history_review`.
+
+### Добавлено
+
+- **Неизменяемые снимки страниц (`PageSnapshot`, `PageSnapshotLink`).** Уникальность
+  `(crawl_job_id, crawl_task_id)`, привязка к workspace/node/job/task (FK CASCADE), ссылки снимка с
+  `target_node_id ON DELETE SET NULL`. Поля `outcome` (`fetched`/`not_modified`/`error`/`skipped`),
+  `availability_status`, `freshness_status`, `error_code`, `text_excerpt`, `content_hash`, `etag`,
+  `last_modified`, `meta`. Снимок ошибки/пропуска создаётся только при существующем `Node`; снимки и
+  сохранённый контент не перезаписываются последующими обходами.
+- **Условный GET и раздельные доступность/свежесть.** `SafeFetcher` отправляет `If-None-Match`/
+  `If-Modified-Since` (очистка CR/LF, только до первого редиректа); `304` не парсится, обновляет
+  `not_modified/current`, `availability_checked_at`/`last_success_at`, копирует текст и ссылки прошлого
+  снимка (`not_modified_check=true`), пишет событие `page_not_modified`, увеличивает
+  `pages_not_modified` и `pages_fetched`. В `Page` добавлены `availability_status`, `freshness_status`,
+  `availability_checked_at`, `last_success_at`, `last_error_code`; в `CrawlJob` — `pages_not_modified`,
+  `pages_changed`, `pages_removed`.
+- **Классификация сбоев без ложного удаления.** 404/410 → `not_found`/`gone` + `removed` (+`pages_removed`);
+  401/403/451/robots → `blocked/stale`; 429/5xx/timeout/сеть/парсинг → `temporary_error/stale`; отмена →
+  `not_checked/stale`. Покрыто тестами для 403, 429, 503, timeout и robots.txt.
+- **История и сравнение обходов.** `GET /api/nodes/{id}/history?workspace_id=`, `GET /api/snapshots/{id}`,
+  `GET /api/workspaces/{id}/compare?base_job_id=&head_job_id=`. Сравнение: added/changed/removed (только
+  подтверждённые 404/410)/unchanged/not_checked (`unavailable` при ошибке, `not_observed` при отсутствии
+  наблюдения), различия ссылок только для успешно проверенных в обоих обходах источников, `coverage.notes`
+  и `partial` для частичных обходов. Сравнение чужих/активных job отклоняется (404/409). В досье страницы —
+  блок «История снимков» с раскрытием текста, хеша/ETag и ссылок.
+- **Повтор обхода.** `POST /api/crawl/jobs/{id}/rerun` с необязательными переопределениями лимитов,
+  `url`/`urls` (≤ 50 и ≤ `max_pages`), проверками безопасности и demo/active (409); в UI — «Повторить» и
+  форма «Параметры» (лимиты и дополнительные URL).
+- **Расписания обхода.** Таблица `crawl_schedules` (одна на workspace, `next_run_at` naive UTC, timezone
+  проверяется `zoneinfo`), API `GET/PUT/DELETE /api/workspaces/{id}/schedule`, `POST .../schedule/run-now`;
+  фоновый цикл в lifespan API. `run_due_schedules` валидирует цель, пропускает workspace с активным/
+  приостановленным job, захватывает due-строку условным `UPDATE` первым оператором транзакции (SQLite и
+  PostgreSQL) и создаёт/диспатчит ровно один job; расписание переживает рестарт.
+- **Очередь проверки доказательств и аудит.** `GET /api/workspaces/{id}/review-queue` (по умолчанию
+  `unverified,hypothesis`; `status=all|comma-list`, тип, метод, уверенность, даты, `has_evidence`,
+  `stale_only`), `POST .../edges/review-batch` (атомарная валидация всех id в workspace до мутаций, 404 без
+  частичных изменений; `action=confirm|reject|comment`, статус, комментарий; comment-only сохраняет статус),
+  `GET /api/edges/{id}/review-history`; `EdgeReviewEvent` пишется при PATCH, batch и создании AI-гипотезы
+  (`created_ai_hypothesis`). Досье связи показывает `review_events` с fallback на `meta.verification_history`;
+  демо — только чтение (UI-кнопки отключены, API 409). Вкладка «Проверка»: фильтры, устаревшие наблюдения
+  (источник изменился/стал 404/410 после обнаружения связи) первыми, мультивыбор и пакетные действия.
+- **Интеллект карты (клиентские представления).** `MapViewBar`: режимы «Лист», «Домены» (агрегация
+  `PAGE`/`WEBSITE`/`DOMAIN`), «Сообщества» (детерминированный Louvain по модульности, изолированные узлы не
+  сливаются), «Листья» (сворачивание периферийных `PAGE`, структурные `SAME_DOMAIN` игнорируются при
+  определении листа), «Степень» (трёхцветная шкала); поисковая подсветка совпадений со счётчиком; наложение
+  статусов сравнения (added/changed/removed/not_checked, квадратные узлы-призраки и синтетические ссылки).
+  Доступный список в «Слоях» синхронен с `mapGraph`; `ClusterDossier` различает домен/сообщество/листья.
+- **Наблюдаемость.** `/api/health` и `/api/system`: компоненты `backend/database/redis/worker/scheduler`,
+  heartbeat воркера из `worker_heartbeats`, due-расписания; 503 только при недоступной БД; в Redis-режиме
+  `degraded` без Redis/свежего heartbeat. `/api/metrics` — in-process счётчики и средняя длительность обхода.
+  `logging_setup` — однострочный JSON, редактирование ключей-секретов, удаление `text/html/content/body/headers`.
+  Диалог «О системе» показывает состояние, heartbeat и метрики.
+- **Надёжная Redis-очередь.** `BLMOVE queue→processing`, `ack_job`, `requeue_inflight` (Lua + fallback без
+  Lua), переподключение; воркер пишет heartbeat и подтверждает обработку для терминальных/приостановленных/
+  отсутствующих job.
+- **Скрипты и CI.** `backend/scripts/load_check.py` (stdlib, чтение + создание/удаление временного
+  workspace), `frontend/scripts/a11y-audit.mjs` (axe-core 4.14.1 через Chrome DevTools Protocol: 1440/1024/
+  390, системный диалог, overflow, console). `.github/workflows/ci.yml`: backend Python 3.12/3.13 с
+  сервисами PostgreSQL 17 и Redis 8 (ruff, bandit, pip-audit, Alembic, pytest с реальными интеграционными
+  тестами), frontend Node 22, smoke (load + axe), docker compose build/up/health. В `docker-compose.yml`
+  проброшены настройки снимков/планировщика/heartbeat; `.env.example` дополнен.
+
+### Изменено
+
+- `SafeFetcher.fetch` принимает условные заголовки и возвращает 304 без тела; тестовый `FakeCrawlerFetcher`
+  расширен для 304/редиректов/условных запросов.
+- `serialize_job` отдаёт `rerun_of` (из `config`) и счётчики 0.2.0; `page_public`/`node_public` отдают
+  доступность/свежесть; системный `limits` содержит лимиты планировщика и снимков.
+- `CrawlCard`: счётчики 304/изменено/удалено, повтор и повтор с параметрами, форма расписания в
+  «Исследованиях». `AtlasContext`: `mapView`, `mapHighlight`, `comparison`, `mapGraph`, методы повтора,
+  расписаний, проверки, истории снимков; наложение сбрасывается при смене режима карты/scope.
+- `SystemDialog`: блок «Состояние и наблюдаемость», focus-trap по `Tab`, возврат фокуса по `Esc`.
+- Вкладки левой панели: «Исследования», «Слои», «Проверка», «Сравнение», «Журнал» (перенос на вторую строку
+  вместо обрезки). `GraphCanvas` использует `mapGraph`, поддерживает подсветку, призраков сравнения,
+  степень; `App` удерживает фокус в шторках на узких экранах и возвращает его после `Esc`.
+- Версия `0.2.0` (backend `Settings.app_version`, `frontend/package.json`/lock, `.env.example`); документация
+  обновлена во всех девяти файлах.
+
+### Исправлено
+
+- Доступное имя логотипа не совпадало с видимым текстом (axe `label-content-name-mismatch`) — `aria-label`
+  убран, имя формируется из видимого текста.
+- `<header>` внутри системного диалога создавал второй `banner`-landmark — заменён на `<div>`.
+- Изоляционный тест обновлён под новую семантику: неудачный обход меняет только availability/freshness,
+  не содержимое страницы.
+
+### Безопасность
+
+- Сохранены SSRF/DNS-пиннинг/robots/лимиты/изоляция workspace/демо read-only; все новые входы валидируются
+  (URL расписания/повтора через `validate_target`, лимиты, длительности, статусы, владение `edge_ids`).
+- Секреты не попадают в JSON-логи (redaction), `/api/system`, `/api/metrics`, метрики и UI.
+- Пакетная проверка не раскрывает существование чужих id (404 до мутаций), демо → 409; комментарии ограничены
+  Pydantic (`max_length=1000`).
+
+### Инфраструктура
+
+- Docker Compose: PostgreSQL 17, Redis 8, app, worker; добавлены env планировщика/heartbeat/снимков;
+  healthcheck/порядок запуска сохранены. Локальный Docker daemon в среде отсутствовал — проверен только
+  `docker compose config`; реальный запуск стека — **NOT RUN** локально (job `docker` в CI).
+
+### Тесты
+
+- Backend: **110 passed, 2 skipped** локально (skip — PostgreSQL/Redis интеграционные тесты без env).
+  Добавлены `tests/test_reliability_features.py` (9 тестов: снимки/304/404/410/403/429/5xx/timeout/robots,
+  сравнение и частичные обходы, повтор и его ограничения, расписания/гонка/рестарт, review queue/batch/аудит/
+  изоляция/демо, health/heartbeat/метрики, логи), `tests/test_migration_0003.py`, `tests/test_infra_integration.py`
+  (3 теста для реальных PostgreSQL/Redis; в CI), обновлены `test_units.py`, `test_crawler.py`, `test_ai.py`,
+  `test_api.py`, `test_workspace_isolation.py`. `ruff`, `bandit`, `pip-audit` — чисто.
+- Frontend: **43 passed** (было 20): новые тесты `graphViews`, сравнение/наложение/степень в `graphModel`,
+  10 новых интеграционных сценариев в `App.test.tsx` (режимы карты и кластер, история снимков, расписание,
+  повтор, очередь/батч/аудит, демо read-only, сравнение/наложение, health/metrics и focus-trap диалога,
+  focus-trap шторки, axe без `color-contrast`). `tsc`, `vite build`, `npm audit` — чисто.
+- Скрипты: браузерный axe-аудит — PASS (1440/1024/390 + диалог, 0 нарушений/overflow/console); load check —
+  80 запросов, 0 ошибок, RPS 87.2, p95 79.2 ms, p99 101.2 ms (SQLite локально).
+
+### Известные ограничения
+
+- **Локально NOT RUN:** PostgreSQL 17/Redis 8/Docker Compose в рантайме (Docker daemon недоступен, WSL2 нет),
+  реальные интеграционные PG/Redis тесты (skip), GitHub Actions workflow (не запускался в сессии), живые AI/
+  веб-поиск провайдеры. Они покрыты CI-конфигурацией и должны быть подтверждены на машине с Docker/CI.
+- Снимки хранятся бессрочно (`SNAPSHOT_RETENTION_MAX_PER_PAGE=0` — задел политики), автоочистки нет; откат
+  `Page` к старому снимку не предусмотрен.
+- Расписание — одно на исследование, без cron-выражений; планировщик работает в API-процессе (пропущенные
+  при простое тики не наверстываются серией запусков).
+- Нагрузочная проверка покрывает HTTP API/чтение/запись workspace, а не параллельный краулинг внешних сайтов;
+  агрегация/Louvain считаются на клиенте для лимита листа (≤ 600 узлов).
+- Аутентификации/ролей нет (локальный инструмент); см. SECURITY.md.
+
 ## [0.1.1] — 2026-12-30
 
 **Data Integrity & Workspace Isolation.** Исправлена фундаментальная проблема смешения данных между

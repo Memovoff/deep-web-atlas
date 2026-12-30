@@ -4,6 +4,7 @@ import { countLabel, formatDateTime, relativeTime } from '../lib/format';
 import { Badge } from './ui';
 import { BrandMark } from './BrandMark';
 import { GraphCanvas } from './GraphCanvas';
+import { MapViewBar, mapViewMeta } from './MapViewBar';
 
 /**
  * The central map plate: a Sigma canvas with a cartouche, neatline corners and
@@ -13,6 +14,7 @@ export function MapPlate() {
   const atlas = useAtlas();
   const {
     graph,
+    mapGraph,
     graphLoading,
     graphError,
     mode,
@@ -26,9 +28,11 @@ export function MapPlate() {
     openLeftTab,
     refreshGraph,
     openGlobal,
+    mapView,
   } = atlas;
 
-  const meta = graph?.meta ?? null;
+  const meta = mapGraph?.meta ?? graph?.meta ?? null;
+  const viewMeta = mapViewMeta(mapView);
   const sheetTitle =
     mode === 'global'
       ? 'Глобальный атлас'
@@ -66,7 +70,11 @@ export function MapPlate() {
               {countLabel(meta.shown_edges, ['связь', 'связи', 'связей'])}
             </span>
             {isDemo && <Badge tone="demo">демо-набор</Badge>}
-            {meta.grouped_by_domain && <Badge tone="muted">группы по доменам</Badge>}
+            {mapView !== 'normal' ? (
+              <Badge tone="muted">{viewMeta.badge}</Badge>
+            ) : (
+              meta.grouped_by_domain && <Badge tone="muted">группы по доменам</Badge>
+            )}
             {meta.last_crawl_finished_at && (
               <span className="plate__fresh" title={formatDateTime(meta.last_crawl_finished_at)}>
                 обход завершён {relativeTime(meta.last_crawl_finished_at)}
@@ -80,6 +88,7 @@ export function MapPlate() {
             запустите обход с меньшим лимитом.
           </p>
         )}
+        {hasGraph && !isEmpty && <MapViewBar />}
       </header>
 
       {filtered && (
@@ -212,7 +221,7 @@ export function MapPlate() {
 
       {hasGraph && !isEmpty && (
         <span className="sr-only" aria-live="polite">
-          {selectionSummary(atlas.selection, graph?.nodes ?? [])}
+          {selectionSummary(atlas.selection, mapGraph?.nodes ?? graph?.nodes ?? [])}
         </span>
       )}
     </section>

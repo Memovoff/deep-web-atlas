@@ -453,6 +453,17 @@ class AIService:
                         "requires_verification": True,
                     },
                 )
+                if edge_created:
+                    from .review import record_review_event
+
+                    record_review_event(
+                        session,
+                        edge=edge,
+                        from_status=None,
+                        to_status=VerificationStatus.HYPOTHESIS.value,
+                        comment=f"AI hypothesis initial origin ({self.settings.ai_model}); requires verification",
+                        action_type="created_ai_hypothesis",
+                    )
                 item["edge_id"] = edge.id
                 item["edge_created"] = edge_created
                 applied_count += 1

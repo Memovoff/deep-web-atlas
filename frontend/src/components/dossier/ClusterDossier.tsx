@@ -1,7 +1,7 @@
 import { Layers, UnfoldHorizontal } from 'lucide-react';
 import type { GraphNode, NodeType } from '../../api/types';
 import { useAtlas } from '../../state/AtlasContext';
-import { nodeTypeLabel, NODE_TYPE_LABELS } from '../../lib/labels';
+import { NODE_TYPE_LABELS, clusterKindLabel, nodeTypeLabel } from '../../lib/labels';
 import { Badge, MetaRow, TypeIcon } from '../ui';
 
 interface ClusterMember {
@@ -12,10 +12,18 @@ interface ClusterMember {
   is_demo?: boolean;
 }
 
-/** Dossier for an aggregate domain cluster (only exists while grouping is on). */
+/** Dossier for a synthetic aggregate cluster (domain, Louvain community or collapsed leaves). */
 export function ClusterDossier({ cluster }: { cluster: GraphNode }) {
-  const { selectNode, setGroupByDomain, groupByDomain } = useAtlas();
+  const {
+    selectNode,
+    setGroupByDomain,
+    groupByDomain,
+    mapView,
+    setMapView,
+  } = useAtlas();
   const meta = (cluster.meta ?? {}) as Record<string, unknown>;
+  const kind = typeof meta.kind === 'string' ? meta.kind : 'domain_cluster';
+  const label = clusterKindLabel(kind);
   const members = Array.isArray(meta.members) ? (meta.members as ClusterMember[]) : [];
   const typeCounts =
     meta.type_counts && typeof meta.type_counts === 'object'
@@ -24,13 +32,35 @@ export function ClusterDossier({ cluster }: { cluster: GraphNode }) {
   const membersTotal = typeof meta.members_total === 'number' ? meta.members_total : members.length;
   const internalEdges = typeof meta.internal_edges === 'number' ? meta.internal_edges : 0;
   const sortedCounts = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]);
+  const isDomain = kind === 'domain_cluster';
+  const canUnfold = groupByDomain || mapView !== 'normal';
+
+  const unfold = () => {
+    if (groupByDomain) setGroupByDomain(false);
+    if (mapView !== 'normal') setMapView('normal');
+  };
+
+  const note = isDomain
+    ? mapView === 'aggregate'
+      ? 'Это не объект базы, а агрегат режима карты «Домены»: он собирает страницы, сайты и домен с одного адреса. Смысловые узлы (темы, проекты, персоны) остаются отдельными.'
+      : 'Это не объект базы, а агрегат режима «Группировать по доменам»: он собирает страницы, сайты и домен с одного адреса. Смысловые узлы (темы, проекты, персоны) остаются отдельными.'
+    : kind === 'community'
+      ? 'Это не объект базы, а представление листа: сообщество Лувена (Louvain) объединяет связанные объекты по модульности графа. Состав и связи в базе не меняются.'
+      : 'Это не объект базы, а представление листа: листовые страницы с единственной связью свёрнуты к своему соседу, чтобы разгрузить карту.';
+
+  const membersLabel =
+    kind === 'community'
+      ? 'Объектов в сообществе'
+      : kind === 'leaves'
+        ? 'Страниц в группе'
+        : 'Объектов в группе';
 
   return (
     <article className="dossier" aria-labelledby="dossier-title">
       <header className="dossier__header">
         <div className="dossier__eyebrow-row">
           <span className="dossier__type">
-            <Layers size={14} aria-hidden="true" /> Группа домена
+            <Layers size={14} aria-hidden="true" /> {label}
           </span>
           <Badge tone="muted">агрегат</Badge>
           {cluster.is_demo && <Badge tone="demo">демо</Badge>}
@@ -40,20 +70,31 @@ export function ClusterDossier({ cluster }: { cluster: GraphNode }) {
         </h2>
         <p className="dossier__lead">
           {cluster.description ||
-            'Страницы, сайты и домен одного адреса, свёрнутые в один узел для обзора.'}
+            'Объекты листа, свёрнутые в один узел для обзора. Это представление карты, а не запись базы.'}
         </p>
       </header>
 
-      <p className="notice notice--inline notice--plain">
-        Это не объект базы, а агрегат режима «Группировать по доменам»: он собирает страницы, сайты и
-        домен с одного адреса. Смысловые узлы (темы, проекты, персоны) остаются отдельными.
-      </p>
+      <p className="notice notice--inline notice--plain">{note}</p>
 
       <dl className="meta-grid">
-        <MetaRow label="Домен">
-          <span className="mono">{cluster.domain ?? cluster.title}</span>
-        </MetaRow>
-        <MetaRow label="Объектов в группе">{membersTotal}</MetaRow>
+        {isDomain && (
+          <MetaRow label="Домен">
+            <span className="mono">{cluster.domain ?? cluster.title}</span>
+          </MetaRow>
+        )}
+        {kind === 'community' && (
+          <MetaRow label="Метод">
+            Лувен (Louvain), модульность связей
+          </MetaRow>
+        )}
+        {kind === 'leaves' && (
+          <MetaRow label="Свёрнуто к">
+            {typeof meta.parent_node_id === 'string'
+              ? meta.parent_node_id.slice(0, 12)
+              : 'изолированные страницы'}
+          </MetaRow>
+        )}
+        <MetaRow label={membersLabel}>{membersTotal}</MetaRow>
         <MetaRow label="Внутренних связей свёрнуто">{internalEdges}</MetaRow>
         <MetaRow label="Связей между группами">{cluster.degree ?? 0}</MetaRow>
       </dl>
@@ -76,11 +117,11 @@ export function ClusterDossier({ cluster }: { cluster: GraphNode }) {
         <button
           type="button"
           className="btn btn--sm"
-          onClick={() => setGroupByDomain(false)}
-          disabled={!groupByDomain}
+          onClick={unfold}
+          disabled={!canUnfold}
         >
           <UnfoldHorizontal size={14} aria-hidden="true" />
-          Развернуть домен на карте
+          {isDomain ? 'Развернуть домен на карте' : 'Показать обычный лист'}
         </button>
       </div>
 
@@ -115,8 +156,8 @@ export function ClusterDossier({ cluster }: { cluster: GraphNode }) {
         )}
         {membersTotal > members.length && (
           <p className="hint">
-            Показаны первые {members.length} из {membersTotal} участников. Выключите группировку, чтобы
-            увидеть все объекты на карте.
+            Показаны первые {members.length} из {membersTotal} участников. Верните обычный лист,
+            чтобы увидеть все объекты на карте.
           </p>
         )}
         {members.length > 0 && (

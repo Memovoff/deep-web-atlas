@@ -327,6 +327,58 @@ async def test_fetcher_enforces_size_and_content_type(tmp_path) -> None:
             await fetcher.aclose()
 
 
+async def test_fetcher_conditional_headers_304_and_redirect_not_forwarded(tmp_path) -> None:
+    seen: list[tuple[str, str | None, str | None]] = []
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        seen.append(
+            (
+                request.url.path,
+                request.headers.get("if-none-match"),
+                request.headers.get("if-modified-since"),
+            )
+        )
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": "/next"})
+        if request.headers.get("if-none-match") == '"v1"':
+            return httpx.Response(304, headers={"ETag": '"v1"'})
+        return httpx.Response(
+            200,
+            text="<html><title>ok</title></html>",
+            headers={"Content-Type": "text/html", "ETag": '"v1"'},
+        )
+
+    resolver = _Resolver({"public.test": ["93.184.216.34"]})
+    fetcher = SafeFetcher(_settings(tmp_path), resolver=resolver, transport=httpx.MockTransport(handler))
+    try:
+        first = await fetcher.fetch("https://public.test/page")
+        assert first.status_code == 200 and first.headers.get("etag") == '"v1"'
+        not_modified = await fetcher.fetch(
+            "https://public.test/page",
+            if_none_match='"v1"',
+            if_modified_since="Wed, 01 Jan 2026 00:00:00 GMT\r\nX-Injected: bad",
+        )
+        assert not_modified.status_code == 304
+        assert not_modified.text == "" and not_modified.content == b""
+        last_path, last_etag, last_since = seen[-1]
+        assert last_path == "/page" and last_etag == '"v1"'
+        assert last_since is not None
+        assert "\r" not in last_since and "\n" not in last_since
+        redirected = await fetcher.fetch(
+            "https://public.test/redirect",
+            if_none_match='"v1"',
+            if_modified_since="Wed, 01 Jan 2026 00:00:00 GMT",
+        )
+        assert redirected.status_code == 200
+        assert any(
+            path == "/next" and none_match is None and since is None for path, none_match, since in seen
+        )
+    finally:
+        await fetcher.aclose()
+
+
 async def test_fetcher_rejects_non_public_ip_literal_without_dns(tmp_path) -> None:
     resolver = _Resolver({})
     fetcher = SafeFetcher(

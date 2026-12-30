@@ -10,7 +10,7 @@ import httpx
 
 from app.config import Settings
 from app.services.crawler import CrawlManager
-from app.services.network import FetchError, FetchResult
+from app.services.network import FetchError, FetchResult, is_forbidden_hostname, is_forbidden_ip
 from app.services.redis_bridge import RedisBridge
 from app.worker import run_worker
 from tests.conftest import create_workspace, make_settings, running_client
@@ -58,10 +58,18 @@ class FakeCrawlerFetcher:
         self.calls: list[str] = []
         self.fetch_attempts: list[str] = []
         self.resolve_calls: list[tuple[str, int]] = []
+        self.conditionals: list[tuple[str, str | None, str | None]] = []
 
     async def resolve_public(self, host: str, port: int) -> list[str]:
         self.resolve_calls.append((host, port))
-        if host in self.blocked_hosts:
+        import ipaddress
+
+        try:
+            ipaddress.ip_address(host)
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        if host in self.blocked_hosts or is_forbidden_hostname(host) or (is_ip and is_forbidden_ip(host)):
             raise FetchError("blocked_address", f"Адрес {host} не является публичным")
         return ["93.184.216.34"]
 
@@ -73,6 +81,8 @@ class FakeCrawlerFetcher:
         max_bytes: int | None = None,
         max_redirects: int | None = None,
         accept: str | None = None,
+        if_none_match: str | None = None,
+        if_modified_since: str | None = None,
     ) -> FetchResult:
         if url.endswith("/robots.txt"):
             origin = url[: -len("/robots.txt")]
@@ -84,6 +94,7 @@ class FakeCrawlerFetcher:
                 return FetchResult(url, 404, {}, b"", "", "text/plain")
             return FetchResult(url, 200, {}, text.encode("utf-8"), text, "text/plain")
         self.fetch_attempts.append(url)
+        self.conditionals.append((url, if_none_match, if_modified_since))
         host = (urlsplit(url).hostname or "").lower()
         if host in self.blocked_hosts:
             raise FetchError("blocked_address", f"Адрес {host} не является публичным")
@@ -96,10 +107,20 @@ class FakeCrawlerFetcher:
                 url, 404, {"content-type": "text/html"}, b"not found", "not found", "text/html"
             )
         html = spec.get("html", "")
+        headers = {"content-type": "text/html; charset=utf-8"}
+        headers.update(spec.get("headers") or {})
+        final_url = spec.get("final_url", url)
+        if spec.get("etag_304") and if_none_match == spec.get("etag"):
+            return FetchResult(final_url, 304, headers, b"", "", "text/html")
+        status = spec.get("status", 200)
+        if status in {301, 302, 303, 307, 308} and spec.get("location"):
+            return FetchResult(
+                final_url, status, {**headers, "location": spec["location"]}, b"", "", "text/html"
+            )
         return FetchResult(
-            spec.get("final_url", url),
-            spec.get("status", 200),
-            {"content-type": "text/html; charset=utf-8"},
+            final_url,
+            status,
+            headers,
             html.encode("utf-8"),
             html,
             "text/html",

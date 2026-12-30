@@ -15,6 +15,7 @@ from ..models import (
     CollectionItem,
     CrawlJob,
     Edge,
+    EdgeReviewEvent,
     Node,
     Note,
     Page,
@@ -560,23 +561,40 @@ async def get_node_detail(
         for source in sources_rows
     ]
 
-    membership_rows = (
-        await session.execute(
-            select(WorkspaceNode, Workspace)
-            .join(Workspace, Workspace.id == WorkspaceNode.workspace_id)
-            .where(WorkspaceNode.node_id == node.id)
-            .order_by(Workspace.is_demo.asc(), Workspace.title.asc())
+    if workspace_id and workspace is not None:
+        # Local dossier must not reveal names/ids of other researches. The
+        # global atlas policy is the only place where cross-research membership
+        # context is shown.
+        memberships = (
+            [
+                {
+                    "workspace_id": workspace.id,
+                    "title": workspace.title,
+                    "role": membership.role,
+                    "is_demo": workspace.is_demo,
+                }
+            ]
+            if membership is not None
+            else []
         )
-    ).all()
-    memberships = [
-        {
-            "workspace_id": ws.id,
-            "title": ws.title,
-            "role": member.role,
-            "is_demo": ws.is_demo,
-        }
-        for member, ws in membership_rows
-    ]
+    else:
+        membership_rows = (
+            await session.execute(
+                select(WorkspaceNode, Workspace)
+                .join(Workspace, Workspace.id == WorkspaceNode.workspace_id)
+                .where(WorkspaceNode.node_id == node.id)
+                .order_by(Workspace.is_demo.asc(), Workspace.title.asc())
+            )
+        ).all()
+        memberships = [
+            {
+                "workspace_id": ws.id,
+                "title": ws.title,
+                "role": member.role,
+                "is_demo": ws.is_demo,
+            }
+            for member, ws in membership_rows
+        ]
 
     edge_stmt = select(Edge).where(or_(Edge.from_node_id == node.id, Edge.to_node_id == node.id))
     if workspace_id:
@@ -672,6 +690,15 @@ async def get_edge_detail(edge_id: str, session: SessionDep) -> dict[str, Any]:
     else:
         from_public = node_public(from_node)
         to_public = node_public(to_node)
+    review_rows = (
+        await session.scalars(
+            select(EdgeReviewEvent)
+            .where(EdgeReviewEvent.edge_id == edge.id)
+            .order_by(EdgeReviewEvent.created_at.asc(), EdgeReviewEvent.id.asc())
+        )
+    ).all()
+    from ..services.review import review_event_public
+
     return {
         "edge": edge_public(edge),
         "from": from_public,
@@ -693,6 +720,7 @@ async def get_edge_detail(edge_id: str, session: SessionDep) -> dict[str, Any]:
             }
             for item in evidence_rows
         ],
+        "review_events": [review_event_public(item) for item in review_rows],
     }
 
 
@@ -707,23 +735,38 @@ async def update_edge(edge_id: str, body: EdgeUpdate, session: SessionDep) -> di
             status_code=409,
             detail="Демо-исследование доступно только для просмотра. Создайте новое исследование.",
         )
-    previous = edge.verification_status
-    if previous != body.verification_status:
-        edge.verification_status = body.verification_status
-    meta = dict(edge.meta or {})
-    history = list(meta.get("verification_history") or [])
-    history.append(
-        {
-            "from": previous,
-            "to": body.verification_status,
-            "at": iso_utc(utcnow()),
-            "note": (body.note or "").strip() or None,
-        }
+    from ..services.review import apply_edge_review
+
+    apply_edge_review(
+        session,
+        edge,
+        new_status=body.verification_status,
+        comment=body.note,
+        action_type="status_change",
     )
-    meta["verification_history"] = history[-20:]
-    edge.meta = meta
     if workspace is not None:
         workspace.updated_at = utcnow()
     await session.commit()
     await session.refresh(edge)
     return edge_public(edge)
+
+
+@router.get("/edges/{edge_id}/review-history")
+async def get_edge_review_history(edge_id: str, session: SessionDep) -> dict[str, Any]:
+    edge = await session.get(Edge, edge_id)
+    if edge is None:
+        raise HTTPException(status_code=404, detail="Связь не найдена")
+    rows = (
+        await session.scalars(
+            select(EdgeReviewEvent)
+            .where(EdgeReviewEvent.edge_id == edge.id)
+            .order_by(EdgeReviewEvent.created_at.asc(), EdgeReviewEvent.id.asc())
+        )
+    ).all()
+    from ..services.review import review_event_public
+
+    return {
+        "edge_id": edge.id,
+        "workspace_id": edge.workspace_id,
+        "events": [review_event_public(item) for item in rows],
+    }

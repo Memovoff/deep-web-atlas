@@ -168,6 +168,10 @@ async def test_same_url_is_isolated_between_workspaces_end_to_end(tmp_path: Path
         assert "CONTENT_B" not in json.dumps(detail_a2, ensure_ascii=False)
         assert detail_a2["node"]["title"] == "TITLE_A"
         assert [s["workspace_id"] for s in detail_a2["sources"]] == [a_id]
+        assert [m["workspace_id"] for m in detail_a2["memberships"]] == [a_id]
+        assert detail_a2["memberships"][0]["title"] == "Исследование A"
+        assert b_id not in json.dumps(detail_a2["memberships"], ensure_ascii=False)
+        assert "Исследование B" not in json.dumps(detail_a2["memberships"], ensure_ascii=False)
 
         assert detail_b["page"]["title"] == "TITLE_B"
         assert detail_b["page"]["description"] == "DESC_B"
@@ -201,9 +205,11 @@ async def test_same_url_is_isolated_between_workspaces_end_to_end(tmp_path: Path
         assert detail_c["role"] is None
         assert detail_c["sources"] == []
         assert detail_c["edges"] == []
+        assert detail_c["memberships"] == []
         assert detail_c["node"]["title"] == URL
         assert "CONTENT_A" not in json.dumps(detail_c, ensure_ascii=False)
         assert "CONTENT_B" not in json.dumps(detail_c, ensure_ascii=False)
+        assert "Исследование A" not in json.dumps(detail_c, ensure_ascii=False)
 
         # 5. Global graph/dossier never pick arbitrary local titles/content.
         global_graph = (await client.get("/api/graph", params={"mode": "global"})).json()
@@ -216,6 +222,8 @@ async def test_same_url_is_isolated_between_workspaces_end_to_end(tmp_path: Path
         assert global_detail["page"] is None
         assert global_detail["sources"] == []
         assert global_detail["node"]["title"] == URL
+        global_membership_ids = {m["workspace_id"] for m in global_detail["memberships"]}
+        assert {a_id, b_id} <= global_membership_ids
         assert "CONTENT_A" not in json.dumps(global_detail, ensure_ascii=False)
         assert "CONTENT_B" not in json.dumps(global_detail, ensure_ascii=False)
 
@@ -364,7 +372,12 @@ async def test_empty_content_and_failed_crawl_keep_workspaces_independent(
         detail_a2 = (await client.get(f"/api/nodes/{node_id}", params={"workspace_id": a_id})).json()
         detail_b2 = (await client.get(f"/api/nodes/{node_id}", params={"workspace_id": b_id})).json()
         assert detail_a2["page"] == detail_a["page"]
-        assert detail_b2["page"] == detail_b["page"]
+        # A failed check must not overwrite stored content; only availability/freshness change.
+        for field in ("title", "description", "text_excerpt", "fetched_at", "word_count", "http_status"):
+            assert detail_b2["page"][field] == detail_b["page"][field]
+        assert detail_b2["page"]["availability_status"] == "temporary_error"
+        assert detail_b2["page"]["freshness_status"] == "stale"
+        assert detail_b2["page"]["last_error_code"] == "http_500"
 
         # Failed crawl in a fresh workspace creates no page and no leak.
         ws_c = await create_workspace(client, "C")

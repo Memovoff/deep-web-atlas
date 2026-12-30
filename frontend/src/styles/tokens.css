@@ -55,6 +55,14 @@
   --node-topic: #1e6f63;
   --node-person: #8e3b56;
   --node-cluster: #2b3743;
+  --graph-compare-added: #1e6f63;
+  --graph-compare-changed: #a47527;
+  --graph-compare-removed: #b8432a;
+  --graph-compare-not-checked: #3c5870;
+  --graph-compare-unchanged: #8d8b7f;
+  --graph-degree-low: #b9c7b8;
+  --graph-degree-mid: #a47527;
+  --graph-degree-high: #b8432a;
 
   /* typography */
   --font-ui: 'Golos Text Variable', 'Golos Text', 'Segoe UI', system-ui, sans-serif;
@@ -120,4 +128,12 @@ html[data-theme='night'] {
   --node-topic: #4fb3a3;
   --node-person: #d07d97;
   --node-cluster: #d7cfbf;
+  --graph-compare-added: #64c2b0;
+  --graph-compare-changed: #d7a755;
+  --graph-compare-removed: #e9876f;
+  --graph-compare-not-checked: #8cb0d2;
+  --graph-compare-unchanged: #a3a498;
+  --graph-degree-low: #3c5870;
+  --graph-degree-mid: #d3a052;
+  --graph-degree-high: #e37760;
 }

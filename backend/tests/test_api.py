@@ -24,12 +24,21 @@ async def test_health_and_system_info(client: httpx.AsyncClient) -> None:
     health = await client.get("/api/health")
     assert health.status_code == 200
     data = health.json()
-    assert data["status"] == "ok"
+    assert data["status"] == "healthy"
+    assert data["ok"] is True
     assert data["database"] == "sqlite"
     assert data["ai_configured"] is False
+    assert data["components"]["database"]["status"] == "healthy"
+    assert data["components"]["worker"]["status"] == "healthy"
+    assert data["components"]["redis"]["status"] == "disabled"
     system = await client.get("/api/system")
     assert system.status_code == 200
     info = system.json()
+    assert info["health"]["status"] == "healthy"
+    assert "metrics" in info
+    assert info["metrics"]["counters"] is not None
+    metrics_response = await client.get("/api/metrics")
+    assert metrics_response.status_code == 200
     assert info["limits"]["max_depth"] == 3
     assert info["ai"]["configured"] is False
     assert info["search"]["configured"] is False

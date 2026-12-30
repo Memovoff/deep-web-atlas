@@ -8,10 +8,12 @@ import {
   EDGE_STYLE_LABELS,
   FILTERABLE_NODE_TYPES,
   NODE_TYPE_LABELS,
+  clusterKindLabel,
   nodeTypeLabel,
 } from '../../lib/labels';
 import { plural, shortTitle } from '../../lib/format';
 import { EdgeStroke, TypeIcon } from '../ui';
+import { mapViewMeta } from '../MapViewBar';
 
 type ManualNodeType = Exclude<NodeType, 'CLUSTER'>;
 
@@ -30,6 +32,9 @@ const ADDABLE_TYPES: ManualNodeType[] = [
 export function LayersTab() {
   const {
     graph,
+    mapGraph,
+    mapView,
+    comparison,
     graphLoading,
     mode,
     workspace,
@@ -48,9 +53,13 @@ export function LayersTab() {
   } = useAtlas();
 
   const canEdit = mode === 'local' && Boolean(workspace) && !workspace!.is_demo;
-  const meta = graph?.meta;
-  const nodes = graph?.nodes ?? [];
+  const displayGraph = mapGraph ?? graph;
+  const meta = displayGraph?.meta ?? graph?.meta;
+  const rawMeta = graph?.meta;
+  const nodes = displayGraph?.nodes ?? [];
   const selectedId = selection && selection.kind !== 'edge' ? selection.id : null;
+  const transformed = mapView !== 'normal' || Boolean(comparison);
+  const viewMeta = mapViewMeta(mapView);
 
   const orderedNodes = [...nodes].sort((a, b) => {
     const degree = (b.degree || 0) - (a.degree || 0);
@@ -118,20 +127,45 @@ export function LayersTab() {
           {graphLoading && <LoaderCircle size={14} className="spin" aria-label="Обновляем лист" />}
         </div>
         {meta ? (
-          <p className="sheet-summary">
-            Показано{' '}
-            <b>
-              {meta.shown_nodes} из {meta.matched_nodes}
-            </b>{' '}
-            {plural(meta.matched_nodes, ['объекта', 'объектов', 'объектов'])} и{' '}
-            <b>
-              {meta.shown_edges} из {meta.matched_edges}
-            </b>{' '}
-            {plural(meta.matched_edges, ['связи', 'связей', 'связей'])}.
-            {meta.truncated_nodes || meta.truncated_edges
-              ? ' Часть данных не поместилась в лист — сузьте фильтр.'
-              : ''}
-          </p>
+          <>
+            <p className="sheet-summary">
+              {transformed ? (
+                <>
+                  На листе{' '}
+                  <b>
+                    {meta.shown_nodes} {plural(meta.shown_nodes, ['объект', 'объекта', 'объектов'])}
+                  </b>{' '}
+                  и{' '}
+                  <b>
+                    {meta.shown_edges} {plural(meta.shown_edges, ['связь', 'связи', 'связей'])}
+                  </b>
+                  : представление «{comparison ? 'сравнение обходов' : viewMeta.label}». Исходных
+                  объектов: {rawMeta?.matched_nodes ?? meta.matched_nodes}.
+                </>
+              ) : (
+                <>
+                  Показано{' '}
+                  <b>
+                    {meta.shown_nodes} из {meta.matched_nodes}
+                  </b>{' '}
+                  {plural(meta.matched_nodes, ['объекта', 'объектов', 'объектов'])} и{' '}
+                  <b>
+                    {meta.shown_edges} из {meta.matched_edges}
+                  </b>{' '}
+                  {plural(meta.matched_edges, ['связи', 'связей', 'связей'])}.
+                </>
+              )}
+              {(rawMeta ?? meta).truncated_nodes || (rawMeta ?? meta).truncated_edges
+                ? ' Часть данных не поместилась в лист — сузьте фильтр.'
+                : ''}
+            </p>
+            {transformed && (
+              <p className="hint">
+                Список ниже повторяет то, что сейчас нарисовано на карте. Участники свёрнутых групп
+                доступны в досье группы; режим карты переключается на самом листе.
+              </p>
+            )}
+          </>
         ) : (
           <p className="hint">Карта ещё не загружена.</p>
         )}
@@ -274,7 +308,11 @@ export function LayersTab() {
                         isCluster ? selectCluster(node.id) : selectNode(node.id)
                       }
                       aria-current={selectedId === node.id ? 'true' : undefined}
-                      title={`${nodeTypeLabel(node.type)} · ${node.title}`}
+                      title={`${
+                        isCluster
+                          ? clusterKindLabel(node.meta?.kind)
+                          : nodeTypeLabel(node.type)
+                      } · ${node.title}`}
                     >
                       <span className={`object-row__icon node-dot--${node.type.toLowerCase()}`}>
                         <TypeIcon type={node.type} size={14} />

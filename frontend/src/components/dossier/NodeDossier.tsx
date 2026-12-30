@@ -16,7 +16,9 @@ import { useAtlas } from '../../state/AtlasContext';
 import {
   EDGE_STYLES,
   EDGE_STYLE_LABELS,
+  availabilityLabel,
   edgeTypeLabel,
+  freshnessLabel,
   methodLabel,
   nodeTypeLabel,
   roleLabel,
@@ -34,6 +36,7 @@ import {
 import { Badge, CopyButton, EdgeStroke, MetaRow, StatusBadge, TypeIcon } from '../ui';
 import { ConfirmButton } from '../ConfirmButton';
 import { AiSection } from './AiSection';
+import { SnapshotHistory } from './SnapshotHistory';
 
 const MANUAL_EDGE_TYPES: ManualEdgeCreate['type'][] = [
   'MENTIONS',
@@ -55,6 +58,10 @@ export function NodeDossier({ detail }: { detail: NodeDetail }) {
     collections,
     groupByDomain,
     setGroupByDomain,
+    mapView,
+    setMapView,
+    comparison,
+    clearComparison,
     activeFilterCount,
     resetFilters,
     viewRef,
@@ -107,6 +114,8 @@ export function NodeDossier({ detail }: { detail: NodeDetail }) {
 
   const revealOnMap = () => {
     if (groupByDomain) setGroupByDomain(false);
+    if (mapView !== 'normal') setMapView('normal');
+    if (comparison) clearComparison();
     if (activeFilterCount > 0) resetFilters();
     window.requestAnimationFrame(() => {
       viewRef.current?.focusNode(node.id);
@@ -275,6 +284,35 @@ export function NodeDossier({ detail }: { detail: NodeDetail }) {
             </span>
             {page.content_type && <span className="mono">{page.content_type.split(';')[0]}</span>}
           </div>
+          {(page.availability_status || page.freshness_status) && (
+            <div className="fact-row">
+              {page.availability_status && (
+                <span
+                  className={`availability availability--${page.availability_status}`}
+                  title={
+                    page.availability_checked_at
+                      ? `Проверено ${formatDateTime(page.availability_checked_at)}`
+                      : undefined
+                  }
+                >
+                  доступность: {availabilityLabel(page.availability_status)}
+                </span>
+              )}
+              {page.freshness_status && (
+                <span>свежесть: {freshnessLabel(page.freshness_status)}</span>
+              )}
+              {page.last_success_at && (
+                <span title={formatDateTime(page.last_success_at)}>
+                  успешная загрузка {relativeTime(page.last_success_at)}
+                </span>
+              )}
+              {page.last_error_code && (
+                <span className="mono" title="Код последней неудачной проверки">
+                  {page.last_error_code}
+                </span>
+              )}
+            </div>
+          )}
           {page.final_url && page.final_url !== page.requested_url && (
             <p className="fine-print">
               Редирект: <span className="mono">{shortUrl(page.requested_url, 36)}</span> →{' '}
@@ -307,6 +345,10 @@ export function NodeDossier({ detail }: { detail: NodeDetail }) {
             инструкции.
           </p>
         </section>
+      )}
+
+      {isLocal && page && (
+        <SnapshotHistory key={`${workspace?.id ?? ''}:${node.id}`} nodeId={node.id} />
       )}
 
       <section className="dossier-section" aria-labelledby="relations-title">

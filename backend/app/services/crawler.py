@@ -13,11 +13,13 @@ Design notes:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -31,13 +33,17 @@ from ..enums import (
     VerificationStatus,
     WorkspaceNodeRole,
 )
+from ..logging_setup import log_event
 from ..models import (
     CrawlEvent,
     CrawlJob,
     CrawlTask,
     Node,
     Page,
+    PageSnapshot,
+    PageSnapshotLink,
     Workspace,
+    WorkspaceNode,
     utcnow,
 )
 from .graph import (
@@ -48,6 +54,7 @@ from .graph import (
     link_page_to_domain,
     safe_site,
 )
+from .metrics import metrics
 from .network import FetchError, FetchResult, SafeFetcher
 from .parser import ParsedPage, parse_html
 from .robots import RobotsCache
@@ -70,15 +77,18 @@ class TaskSnapshot:
     max_pages_per_domain: int
     follow_external: bool
     request_delay_ms: int
+    if_none_match: str | None = None
+    if_modified_since: str | None = None
 
 
 @dataclass
 class FetchOutcome:
-    kind: Literal["fetched", "skipped", "error"]
+    kind: Literal["fetched", "not_modified", "skipped", "error"]
     reason: str = ""
     message: str = ""
     parsed: ParsedPage | None = None
     fetched: FetchResult | None = None
+    duration_ms: float = 0.0
 
 
 @dataclass
@@ -123,9 +133,13 @@ def serialize_job(job: CrawlJob) -> dict[str, Any]:
         "pages_fetched": job.pages_fetched,
         "pages_failed": job.pages_failed,
         "pages_skipped": job.pages_skipped,
+        "pages_not_modified": job.pages_not_modified,
+        "pages_changed": job.pages_changed,
+        "pages_removed": job.pages_removed,
         "nodes_discovered": job.nodes_discovered,
         "error": job.error,
         "config": job.config or {},
+        "rerun_of": (job.config or {}).get("rerun_of"),
         "created_at": _iso(job.created_at),
         "started_at": _iso(job.started_at),
         "finished_at": _iso(job.finished_at),
@@ -210,8 +224,24 @@ class CrawlManager:
             and self.settings.crawler_mode == "redis"
         )
 
+    async def _reconnect_redis_if_needed(self) -> None:
+        if (
+            self.redis_bridge is None
+            or self.settings.crawler_mode != "redis"
+            or getattr(self.redis_bridge, "connected", False)
+        ):
+            return
+        connect = getattr(self.redis_bridge, "connect", None)
+        if connect is None:
+            return
+        try:
+            await connect()
+        except Exception:
+            return
+
     async def dispatch(self, job_id: str) -> str:
         """Queue a new job: Redis for the standalone worker, else inline background task."""
+        await self._reconnect_redis_if_needed()
         if self._uses_redis_queue():
             try:
                 if await self.redis_bridge.enqueue_job(job_id):
@@ -227,7 +257,15 @@ class CrawlManager:
         if control is not None and not control.cancelled:
             control.resume_event.set()
             return "inline"
-        return await self.dispatch(job_id)
+        await self._reconnect_redis_if_needed()
+        if self._uses_redis_queue():
+            try:
+                if await self.redis_bridge.enqueue_job(job_id):
+                    return "redis"
+            except Exception:
+                logger.exception("Redis resume enqueue failed; falling back to inline worker")
+        self.start(job_id)
+        return "inline"
 
     def trigger(self, job_id: str) -> None:
         """Called by the queue worker: wake a paused control or start a fresh run."""
@@ -398,6 +436,23 @@ class CrawlManager:
                 await session.commit()
                 return None
             task.status = TaskStatus.RUNNING.value
+            # Conditional validators come only from the same workspace/page.
+            page_hint = await session.scalar(
+                select(Page)
+                .join(Node, Node.id == Page.node_id)
+                .where(
+                    Page.workspace_id == job.workspace_id,
+                    or_(
+                        Node.canonical_key == task.normalized_url,
+                        Page.requested_url == task.url,
+                        Page.final_url == task.normalized_url,
+                    ),
+                )
+                .order_by(Page.fetched_at.desc())
+                .limit(1)
+            )
+            etag = page_hint.etag if page_hint is not None else None
+            last_modified = page_hint.last_modified if page_hint is not None else None
             await session.commit()
             return TaskSnapshot(
                 job_id=job.id,
@@ -410,12 +465,36 @@ class CrawlManager:
                 max_pages_per_domain=job.max_pages_per_domain,
                 follow_external=job.follow_external,
                 request_delay_ms=job.request_delay_ms,
+                if_none_match=etag,
+                if_modified_since=last_modified,
             )
 
     async def _complete_job(self, session: AsyncSession, job: CrawlJob) -> None:
+        was_completed = job.status == JobStatus.COMPLETED.value
         job.status = JobStatus.COMPLETED.value
-        job.finished_at = utcnow()
-        job.updated_at = utcnow()
+        finished = utcnow()
+        job.finished_at = finished
+        job.updated_at = finished
+        if not was_completed:
+            metrics.inc("crawls_finished_total")
+            if job.started_at is not None:
+                metrics.inc(
+                    "crawl_duration_ms_total",
+                    max(0.0, (finished - job.started_at).total_seconds() * 1000.0),
+                )
+            log_event(
+                logger,
+                "crawl_job_completed",
+                service="crawler",
+                crawl_job_id=job.id,
+                workspace_id=job.workspace_id,
+                result="completed",
+                pages_fetched=job.pages_fetched,
+                pages_failed=job.pages_failed,
+                pages_skipped=job.pages_skipped,
+                pages_changed=job.pages_changed,
+                pages_not_modified=job.pages_not_modified,
+            )
         processed = job.pages_fetched + job.pages_failed + job.pages_skipped
         reason = "budget_exhausted" if processed >= job.max_pages else "queue_empty"
         # Only queued tasks are unprocessed at completion: the task that triggered
@@ -466,6 +545,12 @@ class CrawlManager:
                 add_event(
                     session, job_id, "job_failed", "Обход остановлен из-за внутренней ошибки.", level="error"
                 )
+                metrics.inc("crawls_finished_total")
+                if job.started_at is not None:
+                    metrics.inc(
+                        "crawl_duration_ms_total",
+                        max(0.0, (job.finished_at - job.started_at).total_seconds() * 1000.0),
+                    )
                 await session.commit()
         except Exception:  # pragma: no cover
             logger.exception("Could not mark crawl job %s as failed", job_id)
@@ -484,6 +569,12 @@ class CrawlManager:
             self._last_request[host] = asyncio.get_running_loop().time()
 
     async def _fetch_page(self, snapshot: TaskSnapshot, control: _JobControl) -> FetchOutcome:
+        started = time.monotonic()
+        outcome = await self._fetch_page_impl(snapshot, control)
+        outcome.duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        return outcome
+
+    async def _fetch_page_impl(self, snapshot: TaskSnapshot, control: _JobControl) -> FetchOutcome:
         # 1. robots.txt
         try:
             decision = await self.robots.check(snapshot.url)
@@ -544,17 +635,38 @@ class CrawlManager:
         if control.cancelled:
             return FetchOutcome("skipped", "cancelled", "Обход отменён")
 
-        # 2. fetch
+        # 2. fetch (conditional GET is used only if the fetcher supports it)
+        fetch_kwargs: dict[str, Any] = {}
+        if snapshot.if_none_match or snapshot.if_modified_since:
+            try:
+                params = inspect.signature(self.fetcher.fetch).parameters
+                accepts = (
+                    "if_none_match" in params
+                    or "if_modified_since" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                )
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                if snapshot.if_none_match:
+                    fetch_kwargs["if_none_match"] = snapshot.if_none_match
+                if snapshot.if_modified_since:
+                    fetch_kwargs["if_modified_since"] = snapshot.if_modified_since
+        if fetch_kwargs:
+            metrics.inc("conditional_requests_total")
         try:
-            fetched = await self.fetcher.fetch(snapshot.url)
+            fetched = await self.fetcher.fetch(snapshot.url, **fetch_kwargs)
         except FetchError as exc:
             kind = "skipped" if exc.code == "robots_disallowed" else "error"
             return FetchOutcome(kind, exc.code, exc.message)
+        if fetched.status_code == 304:
+            return FetchOutcome("not_modified", fetched=fetched)
         if fetched.status_code < 200 or fetched.status_code >= 300:
             return FetchOutcome(
                 "error",
                 f"http_{fetched.status_code}",
                 f"Сервер вернул HTTP {fetched.status_code}",
+                fetched=fetched,
             )
 
         # 3. parse (untrusted HTML as data only)
@@ -570,13 +682,330 @@ class CrawlManager:
         return FetchOutcome("fetched", parsed=parsed, fetched=fetched)
 
     # ------------------------------------------------------------- persistence
+    @staticmethod
+    def _failure_availability(outcome: FetchOutcome) -> tuple[str, str, bool]:
+        code = outcome.reason or ""
+        status = outcome.fetched.status_code if outcome.fetched is not None else None
+        if status == 404 or code == "http_404":
+            return "not_found", "removed", True
+        if status == 410 or code == "http_410":
+            return "gone", "removed", True
+        if code == "cancelled":
+            return "not_checked", "stale", False
+        if (
+            code in {"robots_disallowed", "robots_error", "robots_crawl_delay_too_long"}
+            or (status in {401, 403, 451})
+            or code
+            in {
+                "robots_disallowed",
+                "http_401",
+                "http_403",
+                "http_451",
+                "blocked_host",
+                "blocked_address",
+                "blocked_redirect",
+                "unsupported_content_type",
+                "bad_redirect",
+                "too_many_redirects",
+            }
+        ):
+            return "blocked", "stale", False
+        return "temporary_error", "stale", False
+
+    @staticmethod
+    def _http_status_from_outcome(outcome: FetchOutcome) -> int | None:
+        if outcome.fetched is not None:
+            return outcome.fetched.status_code
+        if outcome.reason.startswith("http_"):
+            tail = outcome.reason.split("_", 1)[1]
+            if tail.isdigit():
+                return int(tail)
+        return None
+
+    def _record_outcome_metrics(self, outcome: FetchOutcome) -> None:
+        metrics.inc("page_tasks_total")
+        status = self._http_status_from_outcome(outcome)
+        if status is not None:
+            if 400 <= status < 500:
+                metrics.inc("http_4xx_total")
+            elif status >= 500:
+                metrics.inc("http_5xx_total")
+        if outcome.kind == "fetched":
+            metrics.inc("pages_fetched_total")
+        elif outcome.kind == "not_modified":
+            metrics.inc("pages_fetched_total")
+            metrics.inc("not_modified_total")
+        elif outcome.kind == "skipped":
+            metrics.inc("pages_skipped_total")
+        else:
+            metrics.inc("pages_failed_total")
+        if outcome.reason == "timeout":
+            metrics.inc("timeouts_total")
+        if outcome.reason.startswith("robots_"):
+            metrics.inc("robots_failures_total")
+        if outcome.duration_ms:
+            metrics.inc("page_fetch_duration_ms_total", outcome.duration_ms)
+
+    def _emit_page_log(
+        self,
+        job: CrawlJob,
+        task: CrawlTask,
+        outcome: FetchOutcome,
+        *,
+        result: str,
+        error_code: str | None = None,
+    ) -> None:
+        log_event(
+            logger,
+            "page_processed",
+            service="crawler",
+            crawl_job_id=job.id,
+            workspace_id=job.workspace_id,
+            task_id=task.id,
+            duration_ms=round(outcome.duration_ms, 2) if outcome.duration_ms else None,
+            result=result,
+            error_code=error_code,
+            http_status=self._http_status_from_outcome(outcome),
+        )
+
+    async def _resolve_existing_page(
+        self,
+        session: AsyncSession,
+        workspace_id: str,
+        requested_url: str,
+        final_url: str | None = None,
+    ) -> tuple[Node | None, Page | None]:
+        candidates: list[str] = []
+        for raw in (final_url, requested_url):
+            if not raw:
+                continue
+            try:
+                normalized = normalize_url(raw)
+            except InvalidURL:
+                continue
+            if normalized not in candidates:
+                candidates.append(normalized)
+        for url in candidates:
+            node = await session.scalar(select(Node).where(Node.canonical_key == url).limit(1))
+            if node is None:
+                continue
+            page = await session.scalar(
+                select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node.id)
+            )
+            if page is not None:
+                return node, page
+        page = await session.scalar(
+            select(Page)
+            .where(
+                Page.workspace_id == workspace_id,
+                or_(
+                    Page.requested_url == requested_url,
+                    Page.final_url == requested_url,
+                ),
+            )
+            .order_by(Page.fetched_at.desc())
+            .limit(1)
+        )
+        if page is not None:
+            node = await session.get(Node, page.node_id)
+            return node, page
+        for url in candidates:
+            node = await session.scalar(select(Node).where(Node.canonical_key == url).limit(1))
+            if node is not None:
+                return node, None
+        return None, None
+
+    async def _create_snapshot(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        crawl_job_id: str,
+        crawl_task_id: str,
+        node_id: str,
+        values: dict[str, Any],
+    ) -> PageSnapshot:
+        existing = await session.scalar(
+            select(PageSnapshot).where(
+                PageSnapshot.crawl_job_id == crawl_job_id,
+                PageSnapshot.crawl_task_id == crawl_task_id,
+            )
+        )
+        if existing is not None:
+            return existing
+        snapshot = PageSnapshot(
+            workspace_id=workspace_id,
+            crawl_job_id=crawl_job_id,
+            crawl_task_id=crawl_task_id,
+            node_id=node_id,
+            **values,
+        )
+        try:
+            async with session.begin_nested():
+                session.add(snapshot)
+                await session.flush()
+        except IntegrityError:
+            existing = await session.scalar(
+                select(PageSnapshot).where(
+                    PageSnapshot.crawl_job_id == crawl_job_id,
+                    PageSnapshot.crawl_task_id == crawl_task_id,
+                )
+            )
+            if existing is None:
+                raise
+            return existing
+        metrics.inc("snapshots_created_total")
+        return snapshot
+
+    async def _add_snapshot_links(
+        self,
+        session: AsyncSession,
+        snapshot_id: str,
+        links: list[dict[str, Any]],
+    ) -> None:
+        if not links:
+            return
+        existing_urls = set(
+            (
+                await session.scalars(
+                    select(PageSnapshotLink.normalized_url).where(PageSnapshotLink.snapshot_id == snapshot_id)
+                )
+            ).all()
+        )
+        for item in links:
+            url = str(item.get("normalized_url") or "")[:2048]
+            if not url or url in existing_urls:
+                continue
+            target_node_id = item.get("target_node_id")
+            if not target_node_id:
+                target_node_id = await session.scalar(
+                    select(Node.id).where(Node.canonical_key == url).limit(1)
+                )
+            session.add(
+                PageSnapshotLink(
+                    snapshot_id=snapshot_id,
+                    normalized_url=url,
+                    target_node_id=target_node_id,
+                    anchor=(str(item.get("anchor") or ""))[:1000] or None,
+                    is_external=bool(item.get("is_external")),
+                    meta=item.get("meta") or {},
+                )
+            )
+            existing_urls.add(url)
+        await session.flush()
+
+    async def _copy_previous_snapshot_links(
+        self,
+        session: AsyncSession,
+        previous: PageSnapshot | None,
+        snapshot_id: str,
+    ) -> None:
+        if previous is None:
+            return
+        rows = (
+            await session.scalars(select(PageSnapshotLink).where(PageSnapshotLink.snapshot_id == previous.id))
+        ).all()
+        copied = [
+            {
+                "normalized_url": row.normalized_url,
+                "target_node_id": row.target_node_id,
+                "anchor": row.anchor,
+                "is_external": row.is_external,
+                "meta": {
+                    **(row.meta or {}),
+                    "inherited_from_snapshot_id": previous.id,
+                    "not_modified_check": True,
+                },
+            }
+            for row in rows
+        ]
+        await self._add_snapshot_links(session, snapshot_id, copied)
+
+    async def _record_failure_state(
+        self,
+        session: AsyncSession,
+        *,
+        job: CrawlJob,
+        task: CrawlTask,
+        outcome: FetchOutcome,
+        now: Any,
+    ) -> tuple[str, str]:
+        availability, freshness, removed = self._failure_availability(outcome)
+        fetched = outcome.fetched
+        final_url = fetched.url if fetched is not None else None
+        node, page = await self._resolve_existing_page(session, job.workspace_id, task.url, final_url)
+        if page is not None:
+            page.availability_status = availability
+            page.freshness_status = freshness
+            page.availability_checked_at = now
+            page.last_error_code = outcome.reason or None
+            if removed:
+                job.pages_removed += 1
+            ws_node = await session.scalar(
+                select(WorkspaceNode).where(
+                    WorkspaceNode.workspace_id == job.workspace_id,
+                    WorkspaceNode.node_id == page.node_id,
+                )
+            )
+            if ws_node is not None:
+                ws_node.updated_at = now
+                meta = dict(ws_node.meta or {})
+                meta["availability_status"] = availability
+                meta["freshness_status"] = freshness
+                ws_node.meta = meta
+        if node is not None:
+            values: dict[str, Any] = {
+                "source_id": None,
+                "outcome": "error" if outcome.kind == "error" else "skipped",
+                "availability_status": availability,
+                "freshness_status": freshness,
+                "error_code": outcome.reason or None,
+                "requested_url": task.url[:2048],
+                "final_url": (final_url or task.url)[:2048],
+                "canonical_url": None,
+                "fetched_at": now,
+                "http_status": self._http_status_from_outcome(outcome),
+                "content_type": fetched.content_type if fetched is not None else None,
+                "title": None,
+                "description": None,
+                "language": None,
+                "text_excerpt": None,
+                "content_hash": None,
+                "word_count": 0,
+                "etag": None,
+                "last_modified": None,
+                "meta": {
+                    "message": (outcome.message or "")[:300],
+                    "task_outcome": outcome.kind,
+                },
+                "created_at": now,
+            }
+            await self._create_snapshot(
+                session,
+                workspace_id=job.workspace_id,
+                crawl_job_id=job.id,
+                crawl_task_id=task.id,
+                node_id=node.id,
+                values=values,
+            )
+        return availability, freshness
+
     async def _apply_outcome(self, job_id: str, task_id: str, outcome: FetchOutcome) -> None:
         try:
             async with self.session_factory() as session:
                 await self._apply_outcome_in_session(session, job_id, task_id, outcome)
                 await session.commit()
-        except Exception:
-            logger.exception("Failed to persist crawl outcome for job=%s task=%s", job_id, task_id)
+        except Exception as exc:
+            log_event(
+                logger,
+                "crawl_persist_failed",
+                level=logging.ERROR,
+                service="crawler",
+                crawl_job_id=job_id,
+                task_id=task_id,
+                result="error",
+                error_code=type(exc).__name__,
+            )
             async with self.session_factory() as session:
                 job = await session.get(CrawlJob, job_id)
                 task = await session.get(CrawlTask, task_id)
@@ -602,6 +1031,7 @@ class CrawlManager:
                         level="error",
                         data={"task_id": task_id},
                     )
+                    metrics.inc("persist_errors_total")
                     await session.commit()
 
     async def _apply_outcome_in_session(
@@ -618,6 +1048,160 @@ class CrawlManager:
         if job.status not in {JobStatus.RUNNING.value, JobStatus.QUEUED.value, JobStatus.PAUSED.value}:
             return
         now = utcnow()
+        self._record_outcome_metrics(outcome)
+
+        if outcome.kind == "not_modified":
+            fetched = outcome.fetched
+            if fetched is None:
+                raise RuntimeError("not_modified outcome is missing fetch payload")
+            workspace_id = job.workspace_id
+            node, page = await self._resolve_existing_page(session, workspace_id, task.url, fetched.url)
+            if page is None:
+                # 304 without a cached page cannot be treated as a valid check.
+                task.status = TaskStatus.ERROR.value
+                task.error = "not_modified_without_cache"
+                task.processed_at = now
+                job.pages_failed += 1
+                job.updated_at = now
+                add_event(
+                    session,
+                    job_id,
+                    "page_error",
+                    f"Сервер вернул HTTP 304 без сохранённой страницы: {task.url}",
+                    level="error",
+                    data={
+                        "task_id": task.id,
+                        "url": task.url,
+                        "reason": "not_modified_without_cache",
+                        "code": "not_modified_without_cache",
+                    },
+                )
+                if node is not None:
+                    await self._create_snapshot(
+                        session,
+                        workspace_id=workspace_id,
+                        crawl_job_id=job.id,
+                        crawl_task_id=task.id,
+                        node_id=node.id,
+                        values={
+                            "source_id": None,
+                            "outcome": "error",
+                            "availability_status": "temporary_error",
+                            "freshness_status": "stale",
+                            "error_code": "not_modified_without_cache",
+                            "requested_url": task.url[:2048],
+                            "final_url": fetched.url[:2048],
+                            "canonical_url": None,
+                            "fetched_at": now,
+                            "http_status": 304,
+                            "content_type": fetched.content_type or None,
+                            "title": None,
+                            "description": None,
+                            "language": None,
+                            "text_excerpt": None,
+                            "content_hash": None,
+                            "word_count": 0,
+                            "etag": None,
+                            "last_modified": None,
+                            "meta": {"message": "304 without cached page"},
+                            "created_at": now,
+                        },
+                    )
+                self._emit_page_log(
+                    job, task, outcome, result="error", error_code="not_modified_without_cache"
+                )
+                await self._maybe_complete(session, job)
+                return
+            page.availability_status = "not_modified"
+            page.freshness_status = "current"
+            page.availability_checked_at = now
+            page.last_success_at = now
+            page.last_error_code = None
+            ws_node = await session.scalar(
+                select(WorkspaceNode).where(
+                    WorkspaceNode.workspace_id == workspace_id,
+                    WorkspaceNode.node_id == page.node_id,
+                )
+            )
+            if ws_node is not None:
+                ws_node.updated_at = now
+                meta = dict(ws_node.meta or {})
+                meta["last_checked_at"] = now.replace(microsecond=0).isoformat() + "Z"
+                meta["availability_status"] = "not_modified"
+                meta["freshness_status"] = "current"
+                ws_node.meta = meta
+            previous_snapshot = await session.scalar(
+                select(PageSnapshot)
+                .where(
+                    PageSnapshot.workspace_id == workspace_id,
+                    PageSnapshot.node_id == page.node_id,
+                    PageSnapshot.outcome.in_(["fetched", "not_modified"]),
+                )
+                .order_by(PageSnapshot.fetched_at.desc(), PageSnapshot.created_at.desc())
+                .limit(1)
+            )
+            snapshot = await self._create_snapshot(
+                session,
+                workspace_id=workspace_id,
+                crawl_job_id=job.id,
+                crawl_task_id=task.id,
+                node_id=page.node_id,
+                values={
+                    "source_id": page.source_id,
+                    "outcome": "not_modified",
+                    "availability_status": "not_modified",
+                    "freshness_status": "current",
+                    "error_code": None,
+                    "requested_url": task.url[:2048],
+                    "final_url": (fetched.url or page.final_url)[:2048],
+                    "canonical_url": page.canonical_url,
+                    "fetched_at": now,
+                    "http_status": 304,
+                    "content_type": fetched.content_type or page.content_type,
+                    "title": page.title,
+                    "description": page.description,
+                    "language": page.language,
+                    "text_excerpt": (
+                        (page.text_excerpt or "")[: self.settings.snapshot_text_max_chars]
+                        if page.text_excerpt is not None
+                        else None
+                    ),
+                    "content_hash": page.content_hash,
+                    "word_count": page.word_count,
+                    "etag": page.etag,
+                    "last_modified": page.last_modified,
+                    "meta": {
+                        "not_modified": True,
+                        "last_content_fetched_at": _iso(page.fetched_at),
+                        "inherited_links_from": previous_snapshot.id if previous_snapshot else None,
+                    },
+                    "created_at": now,
+                },
+            )
+            await self._copy_previous_snapshot_links(session, previous_snapshot, snapshot.id)
+            task.status = TaskStatus.FETCHED.value
+            task.error = None
+            task.processed_at = now
+            job.pages_fetched += 1
+            job.pages_not_modified += 1
+            job.updated_at = now
+            add_event(
+                session,
+                job_id,
+                "page_not_modified",
+                f"Страница не изменилась (HTTP 304): {task.url}",
+                data={
+                    "task_id": task.id,
+                    "url": task.url,
+                    "final_url": fetched.url,
+                    "http_status": 304,
+                    "not_modified": True,
+                    "snapshot_id": snapshot.id,
+                },
+            )
+            self._emit_page_log(job, task, outcome, result="not_modified")
+            await self._maybe_complete(session, job)
+            return
 
         if outcome.kind in {"skipped", "error"}:
             task.status = TaskStatus.SKIPPED.value if outcome.kind == "skipped" else TaskStatus.ERROR.value
@@ -629,6 +1213,9 @@ class CrawlManager:
                 job.pages_skipped += 1
             else:
                 job.pages_failed += 1
+            availability, freshness = await self._record_failure_state(
+                session, job=job, task=task, outcome=outcome, now=now
+            )
             event_type = "page_skipped" if outcome.kind == "skipped" else "page_error"
             level = "warning" if outcome.kind == "skipped" else "error"
             add_event(
@@ -637,9 +1224,17 @@ class CrawlManager:
                 event_type,
                 f"{outcome.message}: {task.url}",
                 level=level,
-                data={"task_id": task.id, "url": task.url, "reason": outcome.reason, "code": outcome.reason},
+                data={
+                    "task_id": task.id,
+                    "url": task.url,
+                    "reason": outcome.reason,
+                    "code": outcome.reason,
+                    "availability_status": availability,
+                    "freshness_status": freshness,
+                },
             )
             job.updated_at = now
+            self._emit_page_log(job, task, outcome, result=outcome.kind, error_code=outcome.reason)
             await self._maybe_complete(session, job)
             return
 
@@ -700,6 +1295,23 @@ class CrawlManager:
         if node_created:
             added_nodes += 1
 
+        previous_snapshot = await session.scalar(
+            select(PageSnapshot)
+            .where(
+                PageSnapshot.workspace_id == workspace_id,
+                PageSnapshot.node_id == page_node.id,
+                PageSnapshot.outcome.in_(["fetched", "not_modified"]),
+                PageSnapshot.content_hash.is_not(None),
+            )
+            .order_by(PageSnapshot.fetched_at.desc(), PageSnapshot.created_at.desc())
+            .limit(1)
+        )
+        content_changed = bool(
+            previous_snapshot is not None
+            and previous_snapshot.content_hash is not None
+            and previous_snapshot.content_hash != content_hash
+        )
+
         source = await ensure_source(
             session,
             workspace_id=workspace_id,
@@ -740,6 +1352,11 @@ class CrawlManager:
             "etag": headers_lower.get("etag"),
             "last_modified": headers_lower.get("last-modified"),
             "meta": page_meta,
+            "availability_status": "available",
+            "freshness_status": "current",
+            "availability_checked_at": now,
+            "last_success_at": now,
+            "last_error_code": None,
         }
         await _upsert_workspace_page(
             session, workspace_id=workspace_id, node_id=page_node.id, values=page_values
@@ -792,9 +1409,65 @@ class CrawlManager:
                 added_nodes,
             )
 
+        snapshot = await self._create_snapshot(
+            session,
+            workspace_id=workspace_id,
+            crawl_job_id=job.id,
+            crawl_task_id=task.id,
+            node_id=page_node.id,
+            values={
+                "source_id": source.id,
+                "outcome": "fetched",
+                "availability_status": "available",
+                "freshness_status": "current",
+                "error_code": None,
+                "requested_url": task.url[:2048],
+                "final_url": final_url[:2048],
+                "canonical_url": parsed.canonical_url,
+                "fetched_at": now,
+                "http_status": fetched.status_code,
+                "content_type": fetched.content_type,
+                "title": parsed.title or None,
+                "description": parsed.description or None,
+                "language": parsed.language,
+                "text_excerpt": (parsed.excerpt or "")[: self.settings.snapshot_text_max_chars],
+                "content_hash": content_hash,
+                "word_count": parsed.word_count,
+                "etag": headers_lower.get("etag"),
+                "last_modified": headers_lower.get("last-modified"),
+                "meta": {
+                    **page_meta,
+                    "links_count": len(parsed.links),
+                    "duplicate_of": duplicate_of_node_id,
+                    "content_changed": content_changed,
+                    "previous_snapshot_id": previous_snapshot.id if previous_snapshot else None,
+                },
+                "created_at": now,
+            },
+        )
+        await self._add_snapshot_links(
+            session,
+            snapshot.id,
+            [
+                {
+                    "normalized_url": link.url[:2048],
+                    "anchor": link.anchor,
+                    "is_external": link.is_external,
+                    "meta": {},
+                }
+                for link in parsed.links
+            ],
+        )
+
         job.pages_fetched += 1
+        if content_changed:
+            job.pages_changed += 1
         job.nodes_discovered += added_nodes
         job.updated_at = now
+        metrics.inc("nodes_discovered_total", added_nodes)
+        metrics.inc("snapshot_links_observed_total", len(parsed.links))
+        if content_changed:
+            metrics.inc("pages_changed_total")
 
         message = f"Загружена страница «{parsed.title or final_url}»"
         if duplicate_of_node_id:
@@ -814,8 +1487,12 @@ class CrawlManager:
                 "links_queued": queued_added,
                 "duplicate_of": duplicate_of_key,
                 "word_count": parsed.word_count,
+                "snapshot_id": snapshot.id,
+                "content_changed": content_changed,
+                "availability_status": "available",
             },
         )
+        self._emit_page_log(job, task, outcome, result="fetched")
         await self._maybe_complete(session, job)
 
     async def _store_links(

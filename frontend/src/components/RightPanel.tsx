@@ -1,5 +1,6 @@
 import { ArrowLeft, Compass, PanelRightClose, RotateCcw, TriangleAlert } from 'lucide-react';
 import { useAtlas } from '../state/AtlasContext';
+import { clusterKindLabel } from '../lib/labels';
 import { DossierEmpty } from './dossier/DossierEmpty';
 import { NodeDossier } from './dossier/NodeDossier';
 import { EdgeDossier } from './dossier/EdgeDossier';
@@ -34,6 +35,7 @@ export function RightPanel() {
     detailLoading,
     detailError,
     graph,
+    mapGraph,
     mode,
     workspaceId,
     canGoBack,
@@ -49,7 +51,9 @@ export function RightPanel() {
     selection?.kind === 'edge' && edgeDetail?.edge.id === selection.id ? edgeDetail : null;
   const cluster =
     selection?.kind === 'cluster'
-      ? (graph?.nodes.find((node) => node.id === selection.id) ?? null)
+      ? (mapGraph?.nodes.find((node) => node.id === selection.id) ??
+        graph?.nodes.find((node) => node.id === selection.id) ??
+        null)
       : null;
 
   const hasDetail = Boolean(nodeDetailMatches || edgeDetailMatches || cluster);
@@ -64,7 +68,7 @@ export function RightPanel() {
             {selection?.kind === 'edge'
               ? 'Связь и провенанс'
               : selection?.kind === 'cluster'
-                ? 'Группа домена'
+                ? clusterKindLabel(cluster?.meta?.kind)
                 : 'Карточка объекта'}
           </h2>
         </div>
@@ -108,10 +112,10 @@ export function RightPanel() {
                 <span className="dossier-empty__emblem" aria-hidden="true">
                   <Compass size={26} />
                 </span>
-                <h2 className="dossier__title dossier__title--empty">Группа домена не на листе</h2>
+                <h2 className="dossier__title dossier__title--empty">Группа не на листе</h2>
                 <p>
-                  Группировка по доменам выключена или группа скрыта фильтром. Разверните объекты на
-                  карте или выберите другой узел.
+                  Режим группировки сменён или группа скрыта фильтром. Разверните объекты на карте
+                  или выберите другой узел.
                 </p>
                 <button type="button" className="btn btn--sm" onClick={clearSelection}>
                   Снять выделение

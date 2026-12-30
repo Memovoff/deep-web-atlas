@@ -99,6 +99,45 @@ class EdgeUpdate(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class EdgeBatchReviewRequest(BaseModel):
+    edge_ids: list[str] = Field(min_length=1, max_length=200)
+    status: Literal["confirmed", "unverified", "hypothesis", "rejected"] | None = None
+    action: Literal["confirm", "reject", "comment"] | None = None
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class CrawlRerunRequest(BaseModel):
+    url: str | None = Field(default=None, min_length=4, max_length=2048)
+    urls: list[str] | None = Field(default=None, max_length=50)
+    max_depth: int | None = Field(default=None, ge=0, le=10)
+    max_pages: int | None = Field(default=None, ge=1, le=100)
+    max_pages_per_domain: int | None = Field(default=None, ge=1, le=100)
+    follow_external: bool | None = None
+    request_delay_ms: int | None = Field(default=None, ge=0, le=30_000)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str | None) -> str | None:
+        return _strip_required(value) if value is not None else None
+
+
+class ScheduleUpsert(BaseModel):
+    enabled: bool = True
+    root_url: str | None = Field(default=None, min_length=4, max_length=2048)
+    interval_minutes: int = Field(ge=15, le=43200)
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    max_depth: int = Field(default=1, ge=0, le=10)
+    max_pages: int = Field(default=12, ge=1, le=100)
+    max_pages_per_domain: int = Field(default=8, ge=1, le=100)
+    follow_external: bool = True
+    request_delay_ms: int | None = Field(default=None, ge=0, le=30_000)
+
+    @field_validator("root_url")
+    @classmethod
+    def _root_url(cls, value: str | None) -> str | None:
+        return _strip_required(value) if value is not None else None
+
+
 class NoteCreate(BaseModel):
     node_id: str | None = Field(default=None, max_length=36)
     body: str = Field(min_length=1, max_length=8000)

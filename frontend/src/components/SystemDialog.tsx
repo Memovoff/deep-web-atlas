@@ -1,7 +1,46 @@
 import { useEffect, useRef } from 'react';
-import { Database, LoaderCircle, RefreshCw, X } from 'lucide-react';
+import { Activity, Database, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { useAtlas } from '../state/AtlasContext';
-import { Badge } from './ui';
+import { formatDateTime, relativeTime } from '../lib/format';
+import { Badge, type BadgeTone } from './ui';
+
+const HEALTH_LABELS: Record<string, string> = {
+  healthy: 'в норме',
+  degraded: 'деградация',
+  unavailable: 'недоступно',
+  disabled: 'выключено',
+};
+
+const HEALTH_TONE: Record<string, BadgeTone> = {
+  healthy: 'confirmed',
+  degraded: 'unverified',
+  unavailable: 'rejected',
+  disabled: 'muted',
+};
+
+const COMPONENT_LABELS: Record<string, string> = {
+  backend: 'API',
+  database: 'База данных',
+  redis: 'Redis',
+  worker: 'Обработчик обхода',
+  scheduler: 'Планировщик',
+};
+
+const METRIC_LABELS: [string, string][] = [
+  ['pages_fetched_total', 'Страниц загружено'],
+  ['pages_failed_total', 'Ошибок страниц'],
+  ['not_modified_total', 'Ответов 304'],
+  ['pages_changed_total', 'Страниц изменилось'],
+  ['snapshots_created_total', 'Создано снимков'],
+  ['crawls_finished_total', 'Обходов завершено'],
+  ['http_4xx_total', 'HTTP 4xx'],
+  ['http_5xx_total', 'HTTP 5xx'],
+  ['timeouts_total', 'Таймаутов'],
+  ['robots_failures_total', 'Отказов robots.txt'],
+  ['nodes_created_total', 'Создано узлов'],
+  ['edges_created_total', 'Создано связей'],
+  ['conditional_requests_total', 'Условных запросов'],
+];
 
 function Fact({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -10,6 +49,42 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
       <dd>{children}</dd>
     </div>
   );
+}
+
+function healthLabel(value: unknown): string {
+  return HEALTH_LABELS[String(value)] ?? String(value ?? '—');
+}
+
+function healthTone(value: unknown): BadgeTone {
+  return HEALTH_TONE[String(value)] ?? 'muted';
+}
+
+function componentDetail(key: string, component: Record<string, unknown> | undefined): string {
+  if (!component) return '';
+  if (key === 'database' && typeof component.engine === 'string') return component.engine;
+  if (key === 'redis') {
+    if (component.status === 'disabled') return 'Redis отключён в настройках';
+    if (component.connected) {
+      return `очередь ${String(component.queue_length ?? 0)} · в обработке ${String(
+        component.processing_length ?? 0,
+      )}`;
+    }
+    return component.error ? `ошибка: ${String(component.error)}` : 'нет соединения';
+  }
+  if (key === 'worker') {
+    const parts: string[] = [];
+    if (typeof component.mode === 'string') parts.push(`режим ${component.mode}`);
+    if (typeof component.detail === 'string') parts.push(component.detail);
+    if (typeof component.heartbeat_age_s === 'number') {
+      parts.push(`heartbeat ${component.heartbeat_age_s} с назад`);
+    }
+    return parts.join(' · ');
+  }
+  if (key === 'scheduler') {
+    if (component.status === 'disabled') return 'выключен в настройках';
+    return `ожидают запуска: ${String(component.due ?? 0)}`;
+  }
+  return '';
 }
 
 /** System/capability dialog: honest account of what is configured, limited and excluded. */
@@ -26,6 +101,33 @@ export function SystemDialog({ open, onClose }: { open: boolean; onClose: () => 
       if (event.key === 'Escape') {
         event.stopPropagation();
         onClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const focusable = Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => element.getAttribute('aria-hidden') !== 'true');
+      if (focusable.length === 0) {
+        event.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!panel.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && (active === first || active === panel)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
     document.addEventListener('keydown', onKey);
@@ -57,7 +159,7 @@ export function SystemDialog({ open, onClose }: { open: boolean; onClose: () => 
         tabIndex={-1}
         ref={panelRef}
       >
-        <header className="modal__head">
+        <div className="modal__head">
           <div>
             <p className="eyebrow">Справка</p>
             <h2 className="modal__title" id="system-dialog-title">
@@ -67,7 +169,7 @@ export function SystemDialog({ open, onClose }: { open: boolean; onClose: () => 
           <button type="button" className="iconbtn" onClick={onClose} aria-label="Закрыть справку" title="Закрыть">
             <X size={17} aria-hidden="true" />
           </button>
-        </header>
+        </div>
 
         <div className="modal__body">
           {!system && !systemError && (
@@ -114,6 +216,63 @@ export function SystemDialog({ open, onClose }: { open: boolean; onClose: () => 
                   </Fact>
                 </dl>
               </section>
+
+              {system.health && (
+                <section className="modal__section" aria-labelledby="system-health-title">
+                  <h3 className="modal__section-title" id="system-health-title">
+                    <Activity size={15} aria-hidden="true" /> Состояние и наблюдаемость
+                  </h3>
+                  <p className="health-summary">
+                    Общее состояние:{' '}
+                    <Badge tone={healthTone(system.health.status)}>
+                      {healthLabel(system.health.status)}
+                    </Badge>{' '}
+                    · активных обходов: {system.health.active_jobs} · расписаний к запуску:{' '}
+                    {system.health.due_schedules}
+                  </p>
+                  <dl className="fact-list">
+                    {Object.entries(system.health.components)
+                      .filter(([, component]) => component && typeof component === 'object')
+                      .map(([key, component]) => (
+                        <Fact key={key} label={COMPONENT_LABELS[key] ?? key}>
+                          <Badge tone={healthTone(component.status)}>
+                            {healthLabel(component.status)}
+                          </Badge>
+                          {componentDetail(key, component as unknown as Record<string, unknown>) && (
+                            <span className="health-detail">
+                              {' '}
+                              · {componentDetail(key, component as unknown as Record<string, unknown>)}
+                            </span>
+                          )}
+                        </Fact>
+                      ))}
+                    {system.worker?.last_heartbeat_at && (
+                      <Fact label="Heartbeat воркера">
+                        <span title={formatDateTime(String(system.worker.last_heartbeat_at))}>
+                          {relativeTime(String(system.worker.last_heartbeat_at))}
+                        </span>
+                      </Fact>
+                    )}
+                  </dl>
+                  {system.metrics && (
+                    <>
+                      <p className="fine-print">
+                        Метрики текущего процесса (сбрасываются при перезапуске; устойчивое
+                        состояние задач хранится в БД). Средняя длительность обхода:{' '}
+                        <b>{system.metrics.crawl_duration_ms_avg} мс</b>.
+                      </p>
+                      <dl className="metrics-grid">
+                        {METRIC_LABELS.map(([key, label]) => (
+                          <div key={key} className="metrics-grid__cell">
+                            <dt>{label}</dt>
+                            <dd>{system.metrics?.counters[key] ?? 0}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </>
+                  )}
+                </section>
+              )}
 
               <section className="modal__section">
                 <h3 className="modal__section-title">Обход публичных сайтов</h3>

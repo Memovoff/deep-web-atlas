@@ -2,15 +2,25 @@ import type {
   AIAnalyzeResult,
   AIRelationsResult,
   Collection,
+  CompareResponse,
   CrawlCreate,
   CrawlJob,
+  CrawlRerunInput,
+  CrawlSchedule,
+  CrawlScheduleInput,
   EdgeDetail,
+  EdgeReviewEvent,
   GraphEdge,
   GraphResponse,
   ManualEdgeCreate,
   ManualNodeCreate,
   NodeDetail,
+  NodeHistoryResponse,
   Note,
+  PageSnapshot,
+  ReviewBatchResponse,
+  ReviewQueueQuery,
+  ReviewQueueResponse,
   SearchResponse,
   SystemInfo,
   WebSearchResponse,
@@ -150,6 +160,77 @@ export const api = {
   pauseJob: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/pause`, { method: 'POST' }),
   resumeJob: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/resume`, { method: 'POST' }),
   cancelJob: (jobId: string) => request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
+  rerunJob: (jobId: string, body?: CrawlRerunInput) =>
+    request<CrawlJob>(`/api/crawl/jobs/${encodeURIComponent(jobId)}/rerun`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+
+  schedule: (workspaceId: string) =>
+    request<CrawlSchedule | null>(`/api/workspaces/${encodeURIComponent(workspaceId)}/schedule`),
+  saveSchedule: (workspaceId: string, body: CrawlScheduleInput) =>
+    request<CrawlSchedule>(`/api/workspaces/${encodeURIComponent(workspaceId)}/schedule`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteSchedule: (workspaceId: string) =>
+    request<void>(`/api/workspaces/${encodeURIComponent(workspaceId)}/schedule`, { method: 'DELETE' }),
+  runScheduleNow: (workspaceId: string) =>
+    request<CrawlJob>(`/api/workspaces/${encodeURIComponent(workspaceId)}/schedule/run-now`, {
+      method: 'POST',
+    }),
+
+  nodeHistory: (nodeId: string, workspaceId: string, limit = 50) =>
+    request<NodeHistoryResponse>(
+      withQuery(`/api/nodes/${encodeURIComponent(nodeId)}/history`, {
+        workspace_id: workspaceId,
+        limit,
+      }),
+    ),
+  snapshot: (snapshotId: string) =>
+    request<PageSnapshot>(`/api/snapshots/${encodeURIComponent(snapshotId)}`),
+  compareCrawls: (workspaceId: string, baseJobId: string, headJobId: string) =>
+    request<CompareResponse>(
+      withQuery(`/api/workspaces/${encodeURIComponent(workspaceId)}/compare`, {
+        base_job_id: baseJobId,
+        head_job_id: headJobId,
+      }),
+    ),
+
+  reviewQueue: (workspaceId: string, query: ReviewQueueQuery = {}) =>
+    request<ReviewQueueResponse>(
+      withQuery(`/api/workspaces/${encodeURIComponent(workspaceId)}/review-queue`, {
+        status: query.status,
+        type: query.type,
+        method: query.method,
+        min_confidence: query.minConfidence,
+        max_confidence: query.maxConfidence,
+        date_from: query.dateFrom,
+        date_to: query.dateTo,
+        has_evidence: query.hasEvidence,
+        stale_only: query.staleOnly ? true : undefined,
+        limit: query.limit,
+      }),
+    ),
+  reviewBatch: (
+    workspaceId: string,
+    body: {
+      edge_ids: string[];
+      status?: 'confirmed' | 'unverified' | 'hypothesis' | 'rejected';
+      action?: 'confirm' | 'reject' | 'comment';
+      comment?: string;
+    },
+  ) =>
+    request<ReviewBatchResponse>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/edges/review-batch`,
+      jsonBody(body),
+    ),
+  edgeReviewHistory: (edgeId: string) =>
+    request<{ edge_id: string; workspace_id: string | null; events: EdgeReviewEvent[] }>(
+      `/api/edges/${encodeURIComponent(edgeId)}/review-history`,
+    ),
+  metrics: () =>
+    request<{ generated_at: string; metrics: SystemInfo['metrics']; notes: string }>('/api/metrics'),
 
   notes: (workspaceId: string) => request<Note[]>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`),
   createNote: (workspaceId: string, body: { body: string; node_id?: string | null }) =>

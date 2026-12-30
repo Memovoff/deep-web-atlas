@@ -1,42 +1,194 @@
-"""Health and capability endpoints (no secrets are exposed)."""
+"""Health, observability and capability endpoints (no secrets are exposed)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from fastapi import APIRouter
-from sqlalchemy import text
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select, text
 
+from ..enums import JobStatus
+from ..models import CrawlJob, CrawlSchedule, utcnow
 from ..services.demo import DEMO_DISCLAIMER, DEMO_WORKSPACE_ID
 from ..services.export import COVERAGE_STATEMENT
+from ..services.graph import iso_utc
+from ..services.heartbeat import (
+    get_worker_heartbeat,
+    heartbeat_is_fresh,
+    worker_heartbeat_age_seconds,
+)
+from ..services.metrics import metrics as global_metrics
 from .deps import AIDep, RedisDep, SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["system"])
 
+ACTIVE_JOB_STATUSES = (
+    JobStatus.QUEUED.value,
+    JobStatus.RUNNING.value,
+    JobStatus.PAUSED.value,
+)
+
+
+async def _health_components(
+    session: SessionDep, settings: SettingsDep, redis: RedisDep
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    now = utcnow()
+    database_status = "healthy"
+    database_error: str | None = None
+    try:
+        await session.execute(text("SELECT 1"))
+    except Exception as exc:  # pragma: no cover - defensive DB failure path
+        database_status = "unavailable"
+        database_error = type(exc).__name__
+
+    if not settings.redis_enabled:
+        redis_status = "disabled"
+        redis_connected = False
+        redis_error: str | None = None
+    elif redis is None:
+        redis_status = "unavailable"
+        redis_connected = False
+        redis_error = "not_configured"
+    else:
+        if settings.crawler_mode == "redis" and redis.connected:
+            redis_connected = await redis.ping()
+        else:
+            redis_connected = bool(redis.connected)
+        redis_status = "healthy" if redis_connected else "unavailable"
+        redis_error = None if redis_connected else "unreachable"
+    queue_length = 0
+    processing_length = 0
+    if redis is not None and redis.connected:
+        queue_length = await redis.queue_length()
+        processing_length = await redis.processing_length()
+
+    active_jobs = int(
+        await session.scalar(
+            select(func.count()).select_from(CrawlJob).where(CrawlJob.status.in_(ACTIVE_JOB_STATUSES))
+        )
+        or 0
+    )
+    due_schedules = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(CrawlSchedule)
+            .where(CrawlSchedule.enabled.is_(True), CrawlSchedule.next_run_at <= now)
+        )
+        or 0
+    )
+
+    heartbeat_row = await get_worker_heartbeat(session)
+    heartbeat_age = worker_heartbeat_age_seconds(heartbeat_row, now=now)
+    heartbeat_fresh = heartbeat_is_fresh(heartbeat_row, settings, now=now)
+    if settings.crawler_mode == "inline":
+        worker_status = "healthy"
+        worker_detail = "Встроенный обработчик работает в процессе API"
+    elif not redis_connected:
+        worker_status = "unavailable"
+        worker_detail = "Очередь Redis недоступна — отдельный воркер не может получать задания"
+    elif heartbeat_fresh:
+        worker_status = "healthy"
+        worker_detail = "Воркер регулярно отправляет heartbeat"
+    elif heartbeat_row is not None:
+        worker_status = "degraded"
+        worker_detail = "Heartbeat воркера устарел"
+    else:
+        worker_status = "unavailable"
+        worker_detail = "Воркер ещё не регистрировался (heartbeat отсутствует)"
+
+    scheduler_status = "healthy" if settings.scheduler_enabled else "disabled"
+    components = {
+        "backend": {"status": "healthy"},
+        "database": {
+            "status": database_status,
+            "engine": "sqlite" if settings.is_sqlite else "postgresql",
+            **({"error": database_error} if database_error else {}),
+        },
+        "redis": {
+            "status": redis_status,
+            "enabled": settings.redis_enabled,
+            "connected": redis_connected,
+            "queue_length": queue_length,
+            "processing_length": processing_length,
+            "error": redis_error,
+            "optional_in_local_mode": settings.crawler_mode == "inline",
+        },
+        "worker": {
+            "status": worker_status,
+            "mode": settings.crawler_mode,
+            "detail": worker_detail,
+            "last_heartbeat_at": iso_utc(heartbeat_row.last_seen_at) if heartbeat_row else None,
+            "heartbeat_age_s": round(heartbeat_age, 1) if heartbeat_age is not None else None,
+        },
+        "scheduler": {
+            "status": scheduler_status,
+            "enabled": settings.scheduler_enabled,
+            "due": due_schedules,
+        },
+    }
+    if database_status == "unavailable":
+        overall = "unavailable"
+    elif settings.crawler_mode == "redis" and (redis_status != "healthy" or worker_status != "healthy"):
+        overall = "degraded"
+    elif settings.crawler_mode == "inline" and worker_status != "healthy":
+        overall = "degraded"
+    else:
+        overall = "healthy"
+    return overall, components, {"active_jobs": active_jobs, "due_schedules": due_schedules}
+
 
 @router.get("/health")
-async def health(session: SessionDep, settings: SettingsDep, ai: AIDep) -> dict[str, Any]:
-    await session.execute(text("SELECT 1"))
-    return {
-        "status": "ok",
+async def health(session: SessionDep, settings: SettingsDep, ai: AIDep, redis: RedisDep) -> Any:
+    overall, components, counts = await _health_components(session, settings, redis)
+    payload = {
+        "status": overall,
+        "ok": overall == "healthy",
         "name": settings.app_name,
         "version": settings.app_version,
         "database": "sqlite" if settings.is_sqlite else "postgresql",
         "ai_configured": settings.ai_configured,
         "search_configured": settings.search_configured,
+        "components": components,
+        "active_jobs": counts["active_jobs"],
+        "timestamp": iso_utc(utcnow()),
+    }
+    if overall == "unavailable":
+        return JSONResponse(status_code=503, content=payload)
+    return payload
+
+
+@router.get("/metrics")
+async def metrics_endpoint() -> dict[str, Any]:
+    return {
+        "generated_at": iso_utc(utcnow()),
+        "metrics": global_metrics.snapshot(),
+        "notes": "In-process counters for the current API/worker process; durable job state is in the database.",
     }
 
 
 @router.get("/system")
-async def system_info(settings: SettingsDep, ai: AIDep, redis: RedisDep) -> dict[str, Any]:
+async def system_info(
+    session: SessionDep, settings: SettingsDep, ai: AIDep, redis: RedisDep
+) -> dict[str, Any]:
     ai_info = ai.status()
-    redis_connected = bool(redis is not None and redis.connected)
-    queue_length = await redis.queue_length() if redis_connected and redis is not None else 0
+    overall, components, counts = await _health_components(session, settings, redis)
+    redis_connected = bool(components["redis"]["connected"])
+    queue_length = int(components["redis"]["queue_length"])
     return {
         "app_name": settings.app_name,
         "version": settings.app_version,
         "environment": settings.app_env,
         "database": "sqlite" if settings.is_sqlite else "postgresql",
+        "health": {
+            "status": overall,
+            "components": components,
+            "active_jobs": counts["active_jobs"],
+            "due_schedules": counts["due_schedules"],
+        },
+        "worker": components["worker"],
+        "scheduler": components["scheduler"],
+        "metrics": global_metrics.snapshot(),
         "ai": ai_info,
         "search": {
             "configured": settings.search_configured,
@@ -63,6 +215,9 @@ async def system_info(settings: SettingsDep, ai: AIDep, redis: RedisDep) -> dict
             "max_links_per_page": settings.crawler_max_links_per_page,
             "graph_max_nodes": settings.graph_max_nodes,
             "graph_max_edges": settings.graph_max_edges,
+            "scheduler_min_interval_minutes": settings.scheduler_min_interval_minutes,
+            "scheduler_max_interval_minutes": settings.scheduler_max_interval_minutes,
+            "snapshot_text_max_chars": settings.snapshot_text_max_chars,
         },
         "crawler": {
             "user_agent": settings.crawler_user_agent,
@@ -73,6 +228,7 @@ async def system_info(settings: SettingsDep, ai: AIDep, redis: RedisDep) -> dict
                 "enabled": settings.redis_enabled,
                 "connected": redis_connected,
                 "queue_length": queue_length,
+                "processing_length": int(components["redis"]["processing_length"]),
                 "role": "crawl queue + short-lived cache (optional in local mode)",
             },
             "cache_ttl_s": settings.search_cache_ttl_s,

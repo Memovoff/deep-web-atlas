@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress  # noqa: F401
 from pathlib import Path
 from typing import Any
 
@@ -18,17 +19,23 @@ from sqlalchemy import func, select
 from .api import ai as ai_router
 from .api import crawl as crawl_router
 from .api import graph as graph_router
+from .api import history as history_router
+from .api import review as review_router
+from .api import schedules as schedules_router
 from .api import search as search_router
 from .api import system as system_router
 from .api import workspaces as workspaces_router
 from .config import Settings, get_settings
 from .db import create_engine, create_session_factory, init_database
+from .logging_setup import configure_logging
 from .models import Workspace
 from .services.ai import AIService
 from .services.crawler import CrawlManager, recover_interrupted_jobs
 from .services.demo import seed_demo
+from .services.metrics import metrics
 from .services.network import SafeFetcher
 from .services.redis_bridge import RedisBridge
+from .services.scheduler import scheduler_loop
 
 logger = logging.getLogger("atlas")
 
@@ -73,6 +80,8 @@ def create_app(
     redis_bridge: RedisBridge | None = None,
 ) -> FastAPI:
     app_settings = settings or get_settings()
+    configure_logging(app_settings)
+    metrics.reset()
     engine = create_engine(app_settings.database_url)
     session_factory = create_session_factory(engine)
 
@@ -95,16 +104,33 @@ def create_app(
             logger.info("Crawler queue: Redis; background jobs run in the standalone worker process")
         else:
             await recover_interrupted_jobs(session_factory)
+        scheduler_stop = asyncio.Event()
+        scheduler_task: asyncio.Task[None] | None = None
+        if app_settings.scheduler_enabled:
+            scheduler_task = asyncio.create_task(
+                scheduler_loop(app_settings, session_factory, manager, scheduler_stop),
+                name="atlas-scheduler",
+            )
+            app.state.scheduler_task = scheduler_task
         logger.info(
-            "DEEP WEB ATLAS %s started (db=%s, crawler=%s, redis=%s)",
+            "DEEP WEB ATLAS %s started (db=%s, crawler=%s, redis=%s, scheduler=%s)",
             app_settings.app_version,
             "sqlite" if app_settings.is_sqlite else "postgresql",
             app_settings.crawler_mode,
             "connected" if bridge.connected else "off",
+            "on" if scheduler_task else "off",
         )
         try:
             yield
         finally:
+            scheduler_stop.set()
+            if scheduler_task is not None:
+                try:
+                    await asyncio.wait_for(scheduler_task, timeout=3.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    scheduler_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await scheduler_task
             await manager.shutdown()
             await bridge.close()
             await engine.dispose()
@@ -150,6 +176,9 @@ def create_app(
     app.include_router(workspaces_router.router)
     app.include_router(crawl_router.router)
     app.include_router(graph_router.router)
+    app.include_router(history_router.router)
+    app.include_router(review_router.router)
+    app.include_router(schedules_router.router)
     app.include_router(search_router.router)
     app.include_router(ai_router.router)
 
