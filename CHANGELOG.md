@@ -86,9 +86,11 @@
 - Локально: backend **133 passed, 4 skipped** (skip — защищённые реальные PG/Redis тесты), frontend
   typecheck/vitest 45/build/npm audit PASS, ruff/ruff format/bandit/pip-audit PASS, Chrome CDP axe-аудит
   (1440/1024/390 + системный диалог) PASS, `docker compose config` PASS (default и `API_PORT=18080`,
-  `host_ip=127.0.0.1`). CI (GitHub Actions): см. актуальный run на HEAD этого коммита в PR #1; предыдущий
-  run [52817450624](https://github.com/Memovoff/deep-web-atlas/actions/runs/52817450624) на `d9c40be` прошёл
-  все 5 проверок (134 passed ×2, frontend 45, Alembic downgrade `0004`/`0003`, smoke, Docker Compose с рестартом Redis).
+  `host_ip=127.0.0.1`). CI (GitHub Actions)
+  [run 52822900732](https://github.com/Memovoff/deep-web-atlas/actions/runs/52822900732) на `9a98719` прошёл
+  все 5 проверок: backend 3.12/3.13 с PostgreSQL 17 и Redis 8 — **137 passed** в каждом, frontend 45 passed,
+  Alembic downgrade `0004`/`0003`, smoke, Docker Compose (loopback-проверка `127.0.0.1` для default и
+  `API_PORT=18080`, health/worker/Redis, рестарт Redis). Предыдущий run `52817450624` на `d9c40be` — 134 passed ×2.
 
 ## [0.2.1] — 2026-12-30
 

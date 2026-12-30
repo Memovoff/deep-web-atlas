@@ -416,13 +416,15 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
   0 уязвимостей.
 - **Локальный Chrome CDP axe-аудит 0.2.2:** PASS на 1440/1024/390 и в системном диалоге — 0 нарушений,
  0 ошибок консоли, без горизонтального переполнения.
-- **CI 0.2.2 (GitHub Actions):** workflow [run 52817450624](https://github.com/Memovoff/deep-web-atlas/actions/runs/52817450624)
-  на коммите `d9c40be` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
-  Redis 8 — **134 passed** в каждом (включая R-06 edge-isolation и все PG/Redis интеграционные тесты),
-  ruff/bandit/pip-audit, Alembic `upgrade/check → downgrade 0003 → upgrade/check → downgrade 0002/upgrade/check`;
-  frontend Node 22 — 45 passed/typecheck/build/npm audit; smoke (load check + браузерный axe); Docker Compose
-  (PostgreSQL 17 + Redis 8 + app + worker) — health/worker/Redis, `volatile-lru`/`appendonly yes`, маркер в
-  `atlas:crawl:queue` пережил рестарт Redis, стек вернулся в `healthy`.
+- **CI 0.2.2 (GitHub Actions):** workflow [run 52822900732](https://github.com/Memovoff/deep-web-atlas/actions/runs/52822900732)
+  на коммите `9a98719` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
+  Redis 8 — **137 passed** в каждом (включая R-06 edge-isolation, compose-config, leases и все PG/Redis
+  интеграционные тесты), ruff/bandit/pip-audit, Alembic
+  `upgrade/check → downgrade 0003 → upgrade/check → downgrade 0002/upgrade/check`; frontend Node 22 —
+  45 passed/typecheck/build/npm audit; smoke (load check + браузерный axe); Docker Compose (PostgreSQL 17 +
+  Redis 8 + app + worker) — проверка loopback-публикации API (`127.0.0.1`, default/`API_PORT=18080`),
+  health/worker/Redis, `volatile-lru`/`appendonly yes`, маркер в `atlas:crawl:queue` пережил рестарт Redis,
+  стек вернулся в `healthy`. Предыдущий run `52817450624` на `d9c40be` также прошёл 5/5 (134 passed ×2).
 - **CI 0.2.1 (GitHub Actions, история):** workflow [run 52804686948](https://github.com/Memovoff/deep-web-atlas/actions/runs/52804686948)
   на коммите `cbe5088` успешно прошёл все 5 проверок: backend Python 3.12 и 3.13 с реальными PostgreSQL 17 и
   Redis 8 — **132 passed** в каждом (включая новые PG/Redis тесты: гонка резерваций, concurrent claim,
@@ -440,7 +442,7 @@ build, `npm audit`), smoke (собранный SPA на SQLite: `load_check.py` 
 - **PostgreSQL 17, Redis 8 и Docker Compose локально в рантайме — NOT RUN.** Docker daemon на локальной
   машине недоступен (`npipe:////./pipe/dockerDesktopLinuxEngine`, WSL2 не установлен), локальных
   PostgreSQL/Redis нет. Реальные PostgreSQL 17/Redis 8 интеграционные тесты, Compose-стек и рестарт Redis
-  проверены в CI (run 52817450624 на коде `d9c40be`); на локальной машине с Docker рекомендуется повторить
+  проверены в CI (run 52822900732 на коде `9a98719`); на локальной машине с Docker рекомендуется повторить
   `docker compose up --build`.
 - **Живые AI- и веб-поиск-провайдеры (NOT RUN):** ключи не задавались; сценарии проверены с моками
   транспорта. UI-блок AI при выключенной интеграции проверен в браузере.
