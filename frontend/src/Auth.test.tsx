@@ -144,7 +144,7 @@ function createAuthApi() {
     if (method === 'GET' && path === '/api/system') {
       return json({
         app_name: 'DEEP WEB ATLAS',
-        version: '0.3.0',
+        version: '0.3.1',
         environment: 'test',
         database: 'sqlite',
         ai: { configured: false, provider: 'openai_compatible', model: '', api_key_env: 'OPENAI_API_KEY', notice: '' },

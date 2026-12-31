@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DEEP WEB ATLAS"
-    app_version: str = "0.3.0"
+    app_version: str = "0.3.1"
     app_env: str = "development"
     log_level: str = "INFO"
 

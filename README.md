@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Версия 0.3.0" src="https://img.shields.io/badge/version-0.3.0-1e6f63?style=flat-square">
+  <img alt="Версия 0.3.1" src="https://img.shields.io/badge/version-0.3.1-1e6f63?style=flat-square">
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-17212b?style=flat-square">
   <img alt="Node.js 22" src="https://img.shields.io/badge/Node.js-22-3c5870?style=flat-square">
   <img alt="PostgreSQL 17 или SQLite" src="https://img.shields.io/badge/storage-PostgreSQL%2017%20%7C%20SQLite-a47527?style=flat-square">
@@ -21,10 +21,13 @@
 лимиты, приложение аккуратно обходит страницы, сохраняет снимки наблюдений и строит граф, где у каждой связи
 видны первоисточник, цитата, метод обнаружения, дата, уверенность и статус проверки.
 
-> **Текущая версия — 0.3.0 «Security & Multi-user Isolation».** Добавлены локальные аккаунты, серверные
-> cookie-сессии, CSRF-защита, роли `owner` / `admin` / `member` / `viewer` и изоляция исследований между
-> пользователями. Локальный запуск по-прежнему работает без обязательных внешних сервисов: SQLite и встроенный
-> обработчик обхода включены по умолчанию; PostgreSQL, Redis, AI и веб-поиск подключаются по мере необходимости.
+> **Текущая версия — 0.3.1 «Post-Merge Hardening»** (патч к 0.3.0 «Security & Multi-user Isolation»).
+> Уточнён провенанс AI-цитат: цитата привязывается к фактическому источнику (`Page.final_url`/`Source.url`),
+> а описания без проверяемого источника отклоняются. `robots.txt` с HTTP 429 временно запрещает обход
+> (fail-closed, ограниченный `Retry-After`). В 0.3.0 добавлены локальные аккаунты, серверные cookie-сессии,
+> CSRF-защита, роли `owner` / `admin` / `member` / `viewer` и изоляция исследований между пользователями.
+> Локальный запуск по-прежнему работает без обязательных внешних сервисов: SQLite и встроенный обработчик
+> обхода включены по умолчанию; PostgreSQL, Redis, AI и веб-поиск подключаются по мере необходимости.
 
 > **Границы данных.** Это не зеркало интернета и не замена поисковой системе. Атлас показывает только то, что
 > вы сознательно обошли, сохранили и проверили; полнота интернета не заявляется — на карте границы вашего
@@ -44,7 +47,8 @@
 ## Возможности
 
 - **Управляемый обход (краулер).** Только HTTP/HTTPS; проверка `robots.txt` (RFC 9309-совместимый парсер,
-  fail-closed); блокировка localhost, приватных, loopback, link-local, multicast и cloud-metadata адресов
+  fail-closed, включая HTTP 429 с временным запретом и ограниченным `Retry-After`); блокировка localhost,
+  приватных, loopback, link-local, multicast и cloud-metadata адресов
   (IPv4 и IPv6); DNS-проверка до запроса и повторная на каждом редиректе; подключение к проверенному IP с
   сохранением `Host`/TLS SNI (защита от DNS-rebinding); лимиты глубины, страниц, страниц на домен, времени,
   редиректов, размера ответа и `Content-Type`; пауза, продолжение, отмена и журнал событий.
@@ -99,8 +103,10 @@
 - **Демо-набор и опциональные интеграции.** Синтетический граф на доменах `.example` явно помечен как демо,
   общий и доступный только для чтения, исключён из глобального атласа. AI-анализ через любой
   OpenAI-совместимый `/chat/completions` строго валидирует JSON, удаляет неизвестные URL, создаёт только
-  `HYPOTHESIS` с дословной цитатой; внешний веб-поиск (`brave` / `tavily`) возвращает подсказки для стартовых
-  URL. Без ключей обе функции выключены, базовые возможности работают полностью.
+  `HYPOTHESIS` с дословной цитатой и провенансом фактического источника (`Page.final_url` / `Source.url`);
+  описания без проверяемого источника и неизвестные цитаты отклоняются, URL выбранного узла не подменяет
+  источник кандидата. Внешний веб-поиск (`brave` / `tavily`) возвращает подсказки для стартовых URL. Без
+  ключей обе функции выключены, базовые возможности работают полностью.
 
 ## Стек
 
@@ -237,6 +243,14 @@ reverse-proxy с HTTPS и установите `SESSION_COOKIE_SECURE=true`. В�
 | 0.2.0 → 0.2.1 | `0004_reliability_hardening` | Lease/queue-поля заданий и таблица резерваций `crawl_reservations` |
 | 0.2.1 → 0.2.2 | не требуется | Контракт Edge API требует `?workspace_id=<id>` |
 | 0.2.2 → 0.3.0 | `0005_security_multiuser_isolation` | Пользователи, сессии, участники, `instance_state`, инициаторы заданий |
+| 0.3.0 → 0.3.1 | не требуется | Провенанс AI-цитат и fail-closed `robots.txt` HTTP 429; схема не меняется |
+
+### 0.3.0 → 0.3.1
+
+Новая миграция **не требуется**: схема остаётся на `0005_security_multiuser_isolation`. Патч исправляет
+атрибуцию цитат AI-гипотез (источник и URL определяются по `Page`/`Source` выбранного workspace) и обработку
+HTTP 429 при загрузке `robots.txt` (fail-closed с коротким временным кэшем и ограниченным `Retry-After`).
+После обновления пересоберите frontend (`npm run build`) и перезапустите backend.
 
 ### 0.2.2 → 0.3.0
 
@@ -462,6 +476,21 @@ Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускае
 Локально без Docker проверяются SQLite-режим, inline-воркер и миграции SQLite; реальные PostgreSQL 17, Redis 8
 и Compose проверяются в CI на машине с Docker.
 
+#### Рекомендуемая защита ветки `main` (настраивается вручную)
+
+На момент 0.3.1 ветка `main` не защищена (`protected=false`). Настройки GitHub из репозитория не меняются;
+владельцу репозитория рекомендуется включить Ruleset или Branch Protection rule для `main`:
+
+- требовать изменения только через pull request (запрет прямого push в `main`);
+- требовать, чтобы ветка была актуальна относительно `main` перед merge (Require branches to be up to date);
+- требовать успешного прохождения всех пяти CI-проверок (status checks), привязанных к приложению GitHub Actions:
+  - `Backend · Python 3.12 · PostgreSQL 17 + Redis 8`
+  - `Backend · Python 3.13 · PostgreSQL 17 + Redis 8`
+  - `Frontend · Node 22`
+  - `Smoke · load check + browser accessibility (axe)`
+  - `Docker Compose · PostgreSQL 17 + Redis 8 + app + worker`
+- запретить force push и удаление ветки `main`; не включать bypass для администраторов (или минимизировать его).
+
 ## Безопасность и ограничения
 
 - **Аутентификация и сессии.** Пароли хранятся только как Argon2id-хеши; сессионные токены — как SHA-256-хеши.
@@ -502,9 +531,10 @@ Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускае
 
 ## О проекте
 
-**DEEP WEB ATLAS 0.3.0 — Security & Multi-user Isolation** — локальный исследовательский инструмент для
-контролируемого изучения публичного веба. Проект развивается как модульный монолит: FastAPI и React SPA,
-SQLite для локального запуска без настройки, PostgreSQL 17 и Redis 8 для Docker Compose. Исходный код:
+**DEEP WEB ATLAS — локальный исследовательский атлас публичного веба: управляемый обход, граф связей с
+провенансом и интерактивная карта.** Текущая версия — 0.3.1 «Post-Merge Hardening» (база 0.3.0 «Security &
+Multi-user Isolation»). Проект развивается как модульный монолит: FastAPI и React SPA, SQLite для локального
+запуска без настройки, PostgreSQL 17 и Redis 8 для Docker Compose. Исходный код:
 <https://github.com/Memovoff/deep-web-atlas> (ветка по умолчанию `main`, тег MVP `v0.1.0-mvp`).
 
 ```powershell

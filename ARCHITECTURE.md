@@ -1,6 +1,6 @@
 # Архитектура DEEP WEB ATLAS
 
-Версия: `0.3.0` — Security & Multi-user Isolation (база 0.2.0–0.2.2; ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
+Версия: `0.3.1` — Post-Merge Hardening (база 0.3.0 Security & Multi-user Isolation; ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
 (API + сервисы) и один frontend (SPA), с возможностью вынести обработчик обхода в отдельный процесс через
 Redis-очередь. Микросервисы не используются: для локального исследовательского инструмента их
 эксплуатационная цена выше пользы.
@@ -380,10 +380,13 @@ workspace, read-only запросы не пишут, а `GET /auth/me` обно�
   ошибки классифицируются в `FetchError` с кодом.
 - `RobotsCache` (`services/robots.py`): загрузка `/robots.txt` через `SafeFetcher` с TTL 1 ч, парсер правил
   (User-agent, Allow/Disallow, Crawl-delay, wildcards `*`/`$`), выбор группы по токену продукта
-  `DeepWebAtlasBot`, fallback на `*`; правила без группы `*` не разрешают обход (RFC 9309); 401/403/5xx и
-  сетевые ошибки → запрет (fail-closed), 404 → разрешено. Временные сбои (`timeout`, `network_error`, HTTP 5xx)
-  кэшируются кратко — 15 с (`TRANSIENT_ROBOTS_TTL_S`), чтобы повторный обход после сетевого сбоя не блокировался
-  на весь час; в событии обхода такие случаи помечаются кодом `robots_unreachable` и понятным сообщением.
+  `DeepWebAtlasBot`, fallback на `*`; правила без группы `*` не разрешают обход (RFC 9309); 401/403/429/5xx и
+  сетевые ошибки → запрет (fail-closed), 404/410 → разрешено. Временные сбои (`timeout`, `network_error`,
+  HTTP 429/5xx) кэшируются кратко — 15 с (`TRANSIENT_ROBOTS_TTL_S`), чтобы повторный обход после сбоя или
+  rate-limit не блокировался на весь час; `Retry-After` (delta-seconds/HTTP-date) учитывается в пределах
+  1–15 с. HTTP 429 сохраняется с reason `robots_http_429`; в событии обхода `robots_unreachable` и понятным
+  сообщением (HTTP 429/5xx/timeout), без ложного `removed`/`pages_removed`. После истечения TTL `robots.txt`
+  запрашивается повторно.
 
 ### 2.8 Парсер (`app/services/parser.py`)
 
@@ -420,14 +423,21 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   валидирует Pydantic-схемой, вырезает URL, которых нет в исходном тексте (`_remove_unknown_urls`), обрезает
   списки; при `save_note=true` сохраняет черновик как `Note` (запрещено для демо-набора — 409). Возвращает
   `disclaimer`.
-- `POST /api/ai/relations` (`apply`): передаёт модели выбранный узел и до 20 кандидатов **той же рабочей
-  области** с их локальными заголовками/описаниями; модель возвращает `suggestions` с `candidate_index`,
-  `relation_type` (без `LINKS_TO`), `rationale`, `evidence_quote`, `confidence`. Сервер принимает только
-  кандидатов из списка, проверяет, что цитата (нормализованные пробелы, ≥ 8 символов) дословно входит в
-  локальный текст выбранного узла или описание кандидата, отбрасывает дубли и всё сверх 5 предложений;
-  `rejected_count` возвращается. При `apply=true` (запрещено в демо — 409) создаёт/переиспользует связи
-  `HYPOTHESIS` в текущем `workspace_id` с `detection_method="ai_analysis"`, `confidence` 0.05–0.45,
-  `meta={ai_rationale, ai_evidence_quote, ai_suggested_type, requires_verification: true}`.
+- `POST /api/ai/relations` (`apply`): передаёт модели выбранный узел (описание и текст страницы до 6000
+  символов) и до 20 кандидатов **той же рабочей области** с их локальными заголовками/описаниями (до 400
+  символов) и фрагментами текста страниц (до 2000 символов); модель возвращает `suggestions` с
+  `candidate_index`, `relation_type` (без `LINKS_TO`/`SAME_DOMAIN`), `rationale`, `evidence_quote`,
+  `confidence`. Сервер принимает только кандидатов из списка и проверяет, что цитата (нормализованные
+  пробелы, ≥ 8 символов) дословно входит в текст страницы выбранного узла, текст страницы кандидата или
+  сохранённое описание узла, для которого есть `Page.final_url` либо workspace-scoped `Source.url`. Цитата из
+  описания без проверяемого источника и неизвестная цитата отклоняются; `evidence_url` всегда равен URL
+  фактического источника цитаты (`Page.final_url`/`Source.url`) и не подменяется URL выбранного узла.
+  Возвращаются `evidence_url_source`, `evidence_source_node_id`, `evidence_source_role`,
+  `evidence_source_kind`; дубли и всё сверх 5 предложений отбрасываются, `rejected_count` возвращается. При
+  `apply=true` (запрещено в демо — 409) создаёт/переиспользует связи `HYPOTHESIS` в текущем `workspace_id` с
+  `detection_method="ai_analysis"`, `confidence` 0.05–0.45, `meta={ai, model, suggested_type, rationale,
+  requires_verification: true, evidence_source_node_id, evidence_source_role, evidence_source_kind,
+  evidence_url_source}`.
 
 ### 2.11 Демо-набор (`app/services/demo.py`)
 

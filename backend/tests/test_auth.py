@@ -405,5 +405,5 @@ async def test_auth_logs_never_contain_passwords_tokens_or_csrf(tmp_path: Path, 
             hash_session_token(second_cookie),
         ):
             assert secret not in combined
-        assert app.state.settings.app_version == "0.3.0"
+        assert app.state.settings.app_version == "0.3.1"
         assert (await client.get("/api/health")).status_code == 200

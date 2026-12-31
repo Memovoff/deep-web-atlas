@@ -8,7 +8,8 @@ DEEP WEB ATLAS — локальный исследовательский атл�
 дедупликация → граф с провенансом → интерактивная карта (Sigma.js). Интерфейс русскоязычный; код,
 идентификаторы и комментарии — на английском, пользовательские строки — на русском.
 
-Версия: `0.3.0` — Security & Multi-user Isolation (база 0.2.0–0.2.2; тег MVP: `v0.1.0-mvp`).
+Версия: `0.3.1` — Post-Merge Hardening (база `0.3.0` Security & Multi-user Isolation, 0.2.0–0.2.2; тег MVP:
+`v0.1.0-mvp`). Патч 0.3.1 не меняет схему БД (миграций нет).
 
 ## Стек и жёсткие ограничения
 
@@ -140,6 +141,11 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
    смысловые (`MENTIONS`, `ABOUT`, `AUTHORED_BY`, `REFERENCES`, `RELATED_TO`, `HYPOTHESIS`).
 3. **`HYPOTHESIS` всегда имеет статус `hypothesis`**; AI-связи дополнительно помечаются
    `detection_method="ai_analysis"`, `confidence ≤ 0.45`, `meta.requires_verification = True`.
+   Цитата AI-гипотезы проверяется дословно и атрибутируется фактическому источнику (текст `Page` выбранного
+   узла/кандидата с `Page.final_url` или сохранённое описание узла с `Page.final_url`/workspace-scoped
+   `Source.url`); описание без проверяемого источника и неизвестные цитаты отклоняются, `evidence_url` никогда
+   не подменяется URL выбранного узла. Провенанс (`evidence_source_node_id`, `evidence_source_role`,
+   `evidence_source_kind`, `evidence_url_source`) возвращается в dry-run и хранится в `Edge.meta`.
 4. **Рабочие области.** Узлы общие (канонический ключ уникален глобально), но глобальный `Node` хранит
    только идентичность: нейтральный `title`, без локальных `description`/`source_id`/`meta`. Контекст узла
    (`title`, `description`, `source_id`, `confidence`, `verification_status`, `meta`, `updated_at`) живёт в
@@ -152,7 +158,8 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
    граф и в результаты глобального поиска.
 6. **Безопасность обхода.** Нельзя убирать проверки `SafeFetcher` (private/loopback/link-local/metadata IPv4
    и IPv6, DNS-пиннинг, повторная проверка на редиректах, только http/https, лимиты размера/типа/времени),
-   `robots.txt` fail-closed, задержки, лимиты глубины/страниц/домена. Новые сетевые вызовы — только через
+   `robots.txt` fail-closed (включая HTTP 429 с reason `robots_http_429` и коротким временным кэшем/ограниченным
+   `Retry-After`), задержки, лимиты глубины/страниц/домена. Новые сетевые вызовы — только через
    `SafeFetcher`. Содержимое страниц — недоверенные данные, никакого исполнения/интерпретации инструкций.
 7. **AI и веб-поиск опциональны.** Ни один базовый маршрут не должен требовать ключей. Ошибка/недоступность
    Redis или AI не ломает поиск, граф, заметки и экспорт.
@@ -393,6 +400,11 @@ npm run a11y         # axe-core через Chrome CDP (нужен сервер, 
   CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis, Alembic downgrade
   0004/0003/0002, frontend, smoke с auth load_check.py и a11y-audit.mjs, docker compose с проверкой
   Redis volatile-lru/AOF и рестарта Redis).
+  0.3.1-тесты: `test_ai.py` (провенанс цитат focus/candidate page text, description с `Page.final_url`/
+  `Source.url`, отклонение описаний без проверяемого источника/без URL, цитата в обоих источниках,
+  выдуманная цитата, dry-run/apply провенанс, дедупликация повторного apply), `test_units.py` (429
+  `robots_http_429`, короткий TTL, ограниченный `Retry-After`, восстановление) и `test_crawler.py` (429
+  fail-closed без fetch страницы, `pages_removed=0`, восстановление после TTL).
 
 ## Особенности локальной среды (Windows)
 

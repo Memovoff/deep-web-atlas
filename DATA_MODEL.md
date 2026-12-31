@@ -1,8 +1,8 @@
 # Модель данных DEEP WEB ATLAS
 
-Версия схемы: **0.3.0** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
-`0003_reliability_history_review` → `0004_reliability_hardening` → `0005_security_multiuser_isolation`;
-исторические `0001`–`0004` не изменяются).
+Версия схемы: **0.3.0** (патч 0.3.1 схему не меняет; миграции Alembic `0001_initial_schema` →
+`0002_workspace_isolated_pages` → `0003_reliability_history_review` → `0004_reliability_hardening` →
+`0005_security_multiuser_isolation`; исторические `0001`–`0004` не изменяются).
 СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2
 (`backend/app/models.py`). Все идентификаторы — UUID-строки (36 символов), кроме автоинкрементного
 `crawl_events.id`. Даты — naive UTC в БД, в API — ISO-8601 с суффиксом `Z`.
