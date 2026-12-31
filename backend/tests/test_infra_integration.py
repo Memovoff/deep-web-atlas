@@ -748,6 +748,7 @@ async def test_postgres_background_writes_serialize_with_membership_lock(
                 json={
                     "type": "TOPIC",
                     "title": "Кандидат",
+                    "url": f"https://pg-ai-{tag}.test/candidate",
                     "description": "Кандидат: отчёт о качестве воздуха.",
                 },
             )

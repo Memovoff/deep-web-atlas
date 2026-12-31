@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -22,11 +23,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
 from ..enums import EdgeType, VerificationStatus
-from ..models import Node, Note, Page, Workspace, WorkspaceNode, utcnow
+from ..models import Node, Note, Page, Source, Workspace, WorkspaceNode, utcnow
 from .authz import authorize_workspace_actor, lock_workspace_for_authorization
 from .graph import ensure_edge, node_public
 
 MAX_AI_RESPONSE_BYTES = 512_000
+FOCUS_PAGE_TEXT_LIMIT = 6000
+CANDIDATE_PAGE_TEXT_LIMIT = 2000
+_SOURCE_KIND_PRIORITY = {"crawl": 0, "manual_url": 1, "search": 2, "demo": 3, "ai": 4}
 ALLOWED_RELATION_TYPES = {
     EdgeType.MENTIONS.value,
     EdgeType.ABOUT.value,
@@ -70,6 +74,83 @@ class RawRelationSuggestion(BaseModel):
     rationale: str = Field(min_length=3, max_length=600)
     evidence_quote: str = Field(min_length=3, max_length=500)
     confidence: float = 0.3
+
+
+@dataclass(frozen=True)
+class _EvidenceSource:
+    node_id: str
+    role: str
+    kind: str
+    url: str
+    url_source: str
+    text_norm: str
+
+
+def _collapse_text(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
+def _page_evidence_url(page: Page | None) -> tuple[str | None, str | None]:
+    """Return the actual stored URL of a current Page row and its origin field."""
+    if page is None:
+        return None, None
+    final_url = (page.final_url or "").strip()
+    if final_url:
+        return final_url, "page.final_url"
+    requested_url = (page.requested_url or "").strip()
+    if requested_url:
+        return requested_url, "page.requested_url"
+    return None, None
+
+
+async def _load_source_urls(
+    session: AsyncSession,
+    workspace_id: str,
+    node_ids: list[str],
+    memberships: dict[str, WorkspaceNode],
+) -> dict[str, tuple[str, str]]:
+    """Resolve workspace-scoped Source URLs for nodes that have no current Page."""
+    if not node_ids:
+        return {}
+    rows = (
+        await session.scalars(
+            select(Source).where(
+                Source.workspace_id == workspace_id,
+                Source.node_id.in_(node_ids),
+            )
+        )
+    ).all()
+    grouped: dict[str, list[Source]] = {}
+    for source in rows:
+        if (source.url or "").strip():
+            grouped.setdefault(source.node_id or "", []).append(source)
+    resolved: dict[str, tuple[str, str]] = {}
+    for node_id in node_ids:
+        candidates = grouped.get(node_id, [])
+        if not candidates:
+            continue
+        membership = memberships.get(node_id)
+        chosen: Source | None = None
+        if membership is not None and membership.source_id:
+            chosen = next((item for item in candidates if item.id == membership.source_id), None)
+        if chosen is None:
+            chosen = min(
+                candidates,
+                key=lambda item: (_SOURCE_KIND_PRIORITY.get(item.kind, 9), item.id),
+            )
+        resolved[node_id] = (chosen.url.strip(), "source.url")
+    return resolved
+
+
+def _description_url(
+    page_url: tuple[str | None, str | None],
+    source_url: tuple[str, str] | None,
+) -> tuple[str | None, str | None]:
+    if page_url[0]:
+        return page_url
+    if source_url is not None:
+        return source_url
+    return None, None
 
 
 def _trim_list(items: list[str], *, limit: int, max_len: int) -> list[str]:
@@ -204,7 +285,7 @@ class AIService:
 
     async def _load_node_context(
         self, session: AsyncSession, workspace_id: str, node_id: str
-    ) -> tuple[Workspace, Node, dict[str, Any], str]:
+    ) -> tuple[Workspace, Node, WorkspaceNode, Page | None, dict[str, Any], str]:
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise AIError("workspace_not_found", "Исследование не найдено", status_code=404)
@@ -224,11 +305,11 @@ class AIService:
         )
         page_text = ""
         if page is not None and page.text_excerpt:
-            page_text = page.text_excerpt[:6000]
+            page_text = page.text_excerpt[:FOCUS_PAGE_TEXT_LIMIT]
         # Only this workspace's overlay/page is used; no global mutable Node
         # fields or another workspace's page can enter the model context.
         view = node_public(node, ws_node=membership, page=page, local=True)
-        return workspace, node, view, page_text
+        return workspace, node, membership, page, view, page_text
 
     # ------------------------------------------------------------- node summary
     async def analyze_node(
@@ -241,7 +322,9 @@ class AIService:
         save_note: bool = False,
     ) -> dict[str, Any]:
         self._ensure_configured()
-        workspace, node, node_view, page_text = await self._load_node_context(session, workspace_id, node_id)
+        workspace, node, _membership, _page, node_view, page_text = await self._load_node_context(
+            session, workspace_id, node_id
+        )
         focus_id = node.id
         node_title = str(node_view["title"])
         node_url = node_view.get("url")
@@ -322,7 +405,7 @@ class AIService:
         max_candidates: int = 20,
     ) -> dict[str, Any]:
         self._ensure_configured()
-        workspace, focus, focus_view, page_text = await self._load_node_context(
+        workspace, focus, focus_membership, focus_page, focus_view, page_text = await self._load_node_context(
             session, workspace_id, node_id
         )
         focus_id = focus.id
@@ -354,17 +437,42 @@ class AIService:
                 "disclaimer": "Предложения AI являются гипотезами и требуют проверки.",
             }
 
+        memberships: dict[str, WorkspaceNode] = {focus.id: focus_membership}
+        for _node, membership, _page in rows:
+            memberships[membership.node_id] = membership
+        source_urls = await _load_source_urls(
+            session,
+            workspace_id,
+            [focus.id, *(candidate.id for candidate in candidates)],
+            memberships,
+        )
+        focus_page_url = _page_evidence_url(focus_page)
+        focus_description_url = _description_url(focus_page_url, source_urls.get(focus.id))
+        candidate_page_urls: list[tuple[str | None, str | None]] = []
+        candidate_page_texts: list[str] = []
+        candidate_description_urls: list[tuple[str | None, str | None]] = []
+        for node, _membership, page in rows:
+            page_url = _page_evidence_url(page)
+            candidate_page_urls.append(page_url)
+            candidate_page_texts.append(
+                (page.text_excerpt or "")[:CANDIDATE_PAGE_TEXT_LIMIT] if page is not None else ""
+            )
+            candidate_description_urls.append(_description_url(page_url, source_urls.get(node.id)))
+
         focus_title = str(focus_view["title"])
         focus_url = focus_view.get("url")
-        focus_description = focus_view.get("description")
-        focus_text = "\n".join(part for part in (focus_description, page_text) if part)
+        focus_description = str(focus_view.get("description") or "")
         candidate_lines: list[str] = []
         for index, candidate_view in enumerate(candidate_views, start=1):
-            candidate_lines.append(
+            line = (
                 f"[{index}] ({candidate_view['type']}) {candidate_view['title']} | "
                 f"URL: {candidate_view.get('url') or 'нет'} | "
                 f"Описание: {(candidate_view.get('description') or 'нет')[:400]}"
             )
+            page_excerpt = candidate_page_texts[index - 1]
+            if page_excerpt.strip():
+                line += f"\n    Текст страницы (фрагмент): {page_excerpt}"
+            candidate_lines.append(line)
         system_prompt = (
             "Ты помогаешь исследователю заметить возможные смысловые связи между узлами. "
             "Верни строго JSON-объект вида "
@@ -373,12 +481,15 @@ class AIService:
             '"rationale": string, "evidence_quote": string, "confidence": number}]}. '
             "Правила: используй ТОЛЬКО кандидатов из списка (candidate_index — их номер); "
             "relation_type LINKS_TO запрещён; evidence_quote должен быть ДОСЛОВНОЙ подстрокой "
-            "из описания или текста выбранного узла либо описания кандидата; не придумывай URL, "
-            "источники и факты; сомнительные связи помечай HYPOTHESIS; верни не более 5 предложений. "
+            "текста страницы выбранного узла, текста страницы кандидата или сохранённого описания "
+            "узла, для которого есть URL источника; не цитируй описание без URL источника и не "
+            "приписывай цитату кандидата выбранному узлу; не придумывай URL, источники и факты; "
+            "сомнительные связи помечай HYPOTHESIS; верни не более 5 предложений. "
             "Пиши rationale по-русски."
         )
         user_prompt = (
-            f"Текст выбранного узла (для дословных цитат):\n{focus_text[:4000] or '(нет текста)'}\n\n"
+            f"Текст выбранной страницы (фрагмент, для дословных цитат):\n{page_text or '(нет текста)'}\n\n"
+            f"Описание выбранного узла:\n{focus_description or '(нет описания)'}\n\n"
             f"Выбранный узел: {focus_title} ({focus.type}), URL: {focus_url or 'нет'}\n\n"
             "Кандидаты:\n" + "\n".join(candidate_lines)
         )
@@ -387,11 +498,12 @@ class AIService:
         if not isinstance(raw_suggestions, list):
             raise AIError("ai_schema_error", "AI вернул ответ без списка suggestions")
 
-        focus_norm = " ".join(focus_text.split()).casefold()
-        candidate_norms = [
-            " ".join(str(view.get("description") or "").split()).casefold() for view in candidate_views
+        focus_page_norm = _collapse_text(page_text)
+        focus_description_norm = _collapse_text(focus_description)
+        candidate_page_norms = [_collapse_text(text) for text in candidate_page_texts]
+        candidate_description_norms = [
+            _collapse_text(str(view.get("description") or "")) for view in candidate_views
         ]
-        allowed_evidence_url = focus_url
         rejected = 0
         accepted: list[dict[str, Any]] = []
         seen_pairs: set[tuple[int, str]] = set()
@@ -419,17 +531,70 @@ class AIService:
                 rejected += 1
                 continue
             quote = " ".join(suggestion.evidence_quote.split()).strip()
-            quote_norm = quote.casefold()
-            in_focus = len(quote_norm) >= 8 and quote_norm in focus_norm
-            in_candidate = len(quote_norm) >= 8 and quote_norm in candidate_norms[idx - 1]
-            if not (in_focus or in_candidate):
+            quote_norm = _collapse_text(quote)
+            if len(quote_norm) < 8:
+                rejected += 1
+                continue
+            # Match the quote against the exact node/text kind that can be
+            # attributed to a verifiable stored URL. Page text wins over saved
+            # descriptions, and focus wins over the candidate when both
+            # contain the same quote. A description without Page/Source URL is
+            # never attributed to the focus URL or any other node.
+            evidence_sources: list[_EvidenceSource] = []
+            if focus_page_url[0] and focus_page_norm:
+                evidence_sources.append(
+                    _EvidenceSource(
+                        node_id=focus.id,
+                        role="focus",
+                        kind="page_text",
+                        url=focus_page_url[0],
+                        url_source=focus_page_url[1] or "page.final_url",
+                        text_norm=focus_page_norm,
+                    )
+                )
+            candidate_page_url = candidate_page_urls[idx - 1]
+            if candidate_page_url[0] and candidate_page_norms[idx - 1]:
+                evidence_sources.append(
+                    _EvidenceSource(
+                        node_id=candidate.id,
+                        role="candidate",
+                        kind="page_text",
+                        url=candidate_page_url[0],
+                        url_source=candidate_page_url[1] or "page.final_url",
+                        text_norm=candidate_page_norms[idx - 1],
+                    )
+                )
+            if focus_description_url[0] and focus_description_norm:
+                evidence_sources.append(
+                    _EvidenceSource(
+                        node_id=focus.id,
+                        role="focus",
+                        kind="description",
+                        url=focus_description_url[0],
+                        url_source=focus_description_url[1] or "source.url",
+                        text_norm=focus_description_norm,
+                    )
+                )
+            candidate_description_url = candidate_description_urls[idx - 1]
+            if candidate_description_url[0] and candidate_description_norms[idx - 1]:
+                evidence_sources.append(
+                    _EvidenceSource(
+                        node_id=candidate.id,
+                        role="candidate",
+                        kind="description",
+                        url=candidate_description_url[0],
+                        url_source=candidate_description_url[1] or "source.url",
+                        text_norm=candidate_description_norms[idx - 1],
+                    )
+                )
+            matched = next(
+                (source for source in evidence_sources if quote_norm in source.text_norm),
+                None,
+            )
+            if matched is None:
                 rejected += 1
                 continue
             candidate_url = candidate_view.get("url")
-            evidence_url = allowed_evidence_url or candidate_url
-            if not evidence_url:
-                rejected += 1
-                continue
             confidence = max(0.05, min(round(float(suggestion.confidence), 2), 0.45))
             rationale = " ".join(suggestion.rationale.split())
             seen_pairs.add((idx, relation_type))
@@ -443,7 +608,11 @@ class AIService:
                     "proposed_edge_type": EdgeType.HYPOTHESIS.value,
                     "rationale": rationale[:600],
                     "evidence_quote": quote[:500],
-                    "evidence_url": evidence_url,
+                    "evidence_url": matched.url,
+                    "evidence_url_source": matched.url_source,
+                    "evidence_source_node_id": matched.node_id,
+                    "evidence_source_role": matched.role,
+                    "evidence_source_kind": matched.kind,
                     "confidence": confidence,
                     "verification_status": VerificationStatus.HYPOTHESIS.value,
                 }
@@ -479,6 +648,10 @@ class AIService:
                         "suggested_type": item["relation_type"],
                         "rationale": item["rationale"],
                         "requires_verification": True,
+                        "evidence_source_node_id": item["evidence_source_node_id"],
+                        "evidence_source_role": item["evidence_source_role"],
+                        "evidence_source_kind": item["evidence_source_kind"],
+                        "evidence_url_source": item["evidence_url_source"],
                     },
                 )
                 if edge_created:
