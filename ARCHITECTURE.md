@@ -427,17 +427,19 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   символов) и до 20 кандидатов **той же рабочей области** с их локальными заголовками/описаниями (до 400
   символов) и фрагментами текста страниц (до 2000 символов); модель возвращает `suggestions` с
   `candidate_index`, `relation_type` (без `LINKS_TO`/`SAME_DOMAIN`), `rationale`, `evidence_quote`,
-  `confidence`. Сервер принимает только кандидатов из списка и проверяет, что цитата (нормализованные
-  пробелы, ≥ 8 символов) дословно входит в текст страницы выбранного узла, текст страницы кандидата или
-  сохранённое описание узла, для которого есть `Page.final_url` либо workspace-scoped `Source.url`. Цитата из
-  описания без проверяемого источника и неизвестная цитата отклоняются; `evidence_url` всегда равен URL
-  фактического источника цитаты (`Page.final_url`/`Source.url`) и не подменяется URL выбранного узла.
-  Возвращаются `evidence_url_source`, `evidence_source_node_id`, `evidence_source_role`,
-  `evidence_source_kind`; дубли и всё сверх 5 предложений отбрасываются, `rejected_count` возвращается. При
-  `apply=true` (запрещено в демо — 409) создаёт/переиспользует связи `HYPOTHESIS` в текущем `workspace_id` с
-  `detection_method="ai_analysis"`, `confidence` 0.05–0.45, `meta={ai, model, suggested_type, rationale,
-  requires_verification: true, evidence_source_node_id, evidence_source_role, evidence_source_kind,
-  evidence_url_source}`.
+  `confidence`. Сервер принимает только кандидатов из списка и проверяет цитату (нормализованные пробелы,
+  ≥ 8 символов) по фактическому полю-источнику: `Page.text_excerpt` или сырое `Page.description`
+  (URL = `Page.final_url`) либо `WorkspaceNode.description` только при отсутствии текущей `Page` и явной
+  ссылке `WorkspaceNode.source_id` на workspace-scoped `Source` того же `node_id` с непустым URL. Наличие
+  `Page`/`Source` само по себе или fallback описания через `node_public()` происхождение не доказывает; ручное
+  описание при существующей `Page` (включая `Page.description = None`) и неизвестная цитата отклоняются.
+  `evidence_url` всегда равен URL фактического источника (`Page.final_url`/`Source.url`) и не подменяется
+  URL выбранного узла. Возвращаются `evidence_url_source`, `evidence_source_node_id`,
+  `evidence_source_role`, `evidence_source_kind`, `evidence_source_field`; дубли и всё сверх 5 предложений
+  отбрасываются, `rejected_count` возвращается. При `apply=true` (запрещено в демо — 409) создаёт/переиспользует
+  связи `HYPOTHESIS` в текущем `workspace_id` с `detection_method="ai_analysis"`, `confidence` 0.05–0.45,
+  `meta={ai, model, suggested_type, rationale, requires_verification: true, evidence_source_node_id,
+  evidence_source_role, evidence_source_kind, evidence_source_field, evidence_url_source}`.
 
 ### 2.11 Демо-набор (`app/services/demo.py`)
 

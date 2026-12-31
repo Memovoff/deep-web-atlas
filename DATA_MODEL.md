@@ -319,8 +319,13 @@ CASCADE, UNIQUE), `created_at`. Одна строка на workspace гаран�
    вложенное поле `page` (если в этом исследовании есть страница); названия в заметках/коллекциях/рёбрах
    берутся из локального контекста.
 5. **AI:** `_load_node_context` читает `WorkspaceNode` + `Page` только текущего `workspace_id`; кандидаты
-   для связей — только узлы этой рабочей области с их локальными описаниями; текст демо берётся из
-   `Page.text_excerpt`, а не из глобального `Node.meta`.
+   для связей — только узлы этой рабочей области; текст демо берётся из `Page.text_excerpt`, а не из
+   глобального `Node.meta`. Происхождение цитаты проверяется по фактическому полю: `Page.text_excerpt` и
+   сырое `Page.description` подтверждаются `Page.final_url`; `WorkspaceNode.description` допустимо только
+   без текущей `Page` и при явной ссылке `WorkspaceNode.source_id` на `Source` того же workspace и `node_id`.
+   Наличие `Page`/`Source` или fallback описания через `node_public()` не доказывает происхождение ручного
+   описания; недоказуемая цитата отклоняется. Провенанс хранится в `Edge.meta` (`evidence_source_*`,
+   `evidence_url_source`).
 6. **Краулер:** результат пишется в `Page(workspace_id, node_id)`, `WorkspaceNode` и `Source` workspace
    задания; глобальный `Node` создаётся нейтральным и не мутируется повторным обходом. Дедупликация
    `content_hash` ограничена `workspace_id`. Ошибки/пустые страницы не перезаписывают чужие и прежние

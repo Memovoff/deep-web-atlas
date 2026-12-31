@@ -11,20 +11,25 @@
 
 ### Исправлено
 
-- **Провенанс AI-цитат.** `suggest_relations` больше не подменяет URL источника цитаты URL выбранного узла.
-  Каждая цитата проверяется и атрибутируется фактическому источнику: текст страницы выбранного узла
-  (`Page.final_url`), текст страницы кандидата (`Page.final_url`) или сохранённое описание узла с проверяемым
-  `Page.final_url`/workspace-scoped `Source.url` (приоритет: focus page text → candidate page text → focus
-  description → candidate description). Цитаты из описания без проверяемого источника (включая кандидата без
-  URL или с URL без `Page`/`Source`) и выдуманные/неизвестные цитаты отклоняются; `rejected_count` учитывает их.
-  В dry-run возвращаются `evidence_url_source`, `evidence_source_node_id`, `evidence_source_role`,
-  `evidence_source_kind`, которые также сохраняются в `Edge.meta`. Сохранены ограничения: только `HYPOTHESIS`,
-  `detection_method="ai_analysis"`, `confidence` 0.05–0.45, `requires_verification=true`, событие
-  `created_ai_hypothesis`, запрет `LINKS_TO`/`SAME_DOMAIN`, дедупликация повторного apply. Переписан
-  `test_ai_relations_quotes_hypotheses_and_apply` (focus page text, candidate page text, description с
-  `Page.final_url`/`Source.url`, описание без источника, кандидат без URL, разные URL focus/candidate, цитата
-  в обоих источниках, выдуманная цитата, dry-run/apply провенанс, повторный apply без дублей); обновлены
-  AI lock/revocation и PostgreSQL-тесты, где описание кандидата теперь имеет проверяемый URL.
+- **Провенанс AI-цитат.** `suggest_relations` больше не подменяет URL источника цитаты URL выбранного узла и
+  проверяет происхождение по фактическому полю. `Page.text_excerpt` и сырое `Page.description` атрибутируются
+  `Page.final_url`; fallback `WorkspaceNode.description` через `node_public()` больше не считается описанием
+  страницы. `WorkspaceNode.description` допустимо только при отсутствии текущей `Page` и явной ссылке
+  `WorkspaceNode.source_id` на workspace-scoped `Source` того же `node_id` с непустым URL (URL =
+  `Source.url`). Ручное описание при существующей `Page` (включая сценарий `Page.description = None`), наличие
+  `Source` без явной привязки/ссылка на чужой workspace или узел, а также выдуманные/неизвестные цитаты
+  отклоняются; `rejected_count` учитывает их. Приоритет при совпадении: focus page text → candidate page
+  text → focus `Page.description` → candidate `Page.description` → focus linked description → candidate
+  linked description. В dry-run возвращаются `evidence_url_source`, `evidence_source_node_id`,
+  `evidence_source_role`, `evidence_source_kind`, `evidence_source_field`, которые также сохраняются в
+  `Edge.meta`. Сохранены ограничения: только `HYPOTHESIS`, `detection_method="ai_analysis"`, `confidence`
+  0.05–0.45, `requires_verification=true`, событие `created_ai_hypothesis`, запрет `LINKS_TO`/`SAME_DOMAIN`,
+  дедупликация повторного apply. Переписан `test_ai_relations_quotes_hypotheses_and_apply` и добавлены
+  регрессионные тесты A–H на реальном API-пути: ручные описания focus/candidate при существующей `Page`
+  (`Page.description = None`), подтверждённые `Page.description`/`Page.text_excerpt`, явный `Source` без
+  `Page`, `Source` без явной ссылки, отсутствие источника, выдуманная цитата, разные URL focus/candidate,
+  изоляция описаний/Page/Source между workspace, dry-run/apply провенанс и отсутствие дублей при повторном
+  apply; обновлены AI lock/revocation и PostgreSQL-тесты, где описание кандидата имеет проверяемый URL.
 - **`robots.txt` HTTP 429.** Ранее 429 попадал в общий 4xx-allow; теперь он fail-closed с reason
   `robots_http_429` и коротким временным deny-кэшем (`TRANSIENT_ROBOTS_TTL_S=15 с`). `Retry-After`
   (delta-seconds или HTTP-date) учитывается безопасно в пределах 1–15 с; некорректное/неположительное
@@ -38,11 +43,11 @@
 ### Изменено
 
 - **Дорожная карта и документация.** `ROADMAP.md` выровнен: `0.3.1 — Post-Merge Hardening`, `0.4.0 — Content
-  Intelligence`, `0.5.0 — Knowledge Graph`; раздел «Публикация и совместная работа» перенесён в будущие
-  направления без номера версии. `README.md`, `SECURITY.md`, `ARCHITECTURE.md`, `PRODUCT_SPEC.md`, `AGENTS.md`
-  синхронизированы с поведением 0.3.1 и версией; README «О проекте» приведён к смысловому baseline
-  «локальный исследовательский атлас публичного веба: управляемый обход, граф связей с провенансом и
-  интерактивная карта».
+  Intelligence`, `0.5.0 — Knowledge Graph`, `1.0.0 — полноценная исследовательская платформа`; раздел
+  «Публикация и совместная работа» перенесён в будущие направления без номера версии. `README.md`,
+  `SECURITY.md`, `ARCHITECTURE.md`, `PRODUCT_SPEC.md`, `DATA_MODEL.md`, `AGENTS.md` синхронизированы с
+  поведением 0.3.1 и версией; README «О проекте» приведён к смысловому baseline «локальный исследовательский
+  атлас публичного веба: управляемый обход, граф связей с провенансом и интерактивная карта».
 - **Версия `0.3.1`.** backend `Settings.app_version`/`pyproject.toml`, `.env.example`, frontend
   `package.json`/`package-lock.json`, тестовые ожидания версии; миграций нет.
 - **Защита `main` (ручная рекомендация).** Live-проверка GitHub: `main.protected=false`, protection/rulesets
@@ -51,18 +56,22 @@
 
 ### Проверено локально (0.3.1)
 
-- Backend: `pytest -q` — **176 passed, 8 skipped** (skip — реальные PostgreSQL/Redis тесты: `TEST_DATABASE_URL`/
+- Backend: `pytest -q` — **179 passed, 8 skipped** (skip — реальные PostgreSQL/Redis тесты: `TEST_DATABASE_URL`/
   `TEST_REDIS_URL` не заданы, локальный Docker daemon недоступен); `ruff check`, `ruff format --check`, `bandit`,
   `pip-audit` — без замечаний; SQLite Alembic `upgrade head` / `check` / `downgrade 0004` / `upgrade` /
-  `downgrade 0003` / `upgrade` / `downgrade 0002` / `upgrade` / `check` — PASS (схема `0005`).
+  `check` — PASS (схема `0005`, миграций в 0.3.1 нет); `docker compose config -q` — PASS.
 - Frontend: `npm run typecheck`, `vitest` — **61 passed** (6 файлов), `npm run build`, `npm audit --audit-level=high`
   — 0 уязвимостей; UI-код не менялся.
-- Smoke: `load_check.py` — 80 запросов, 0 ошибок, p95 127.06 мс, write-check create/read/delete PASS; Chrome CDP
-  axe-аудит под аутентификацией (1440/1024/390 + системный диалог) — 0 нарушений/ошибок консоли; `docker compose
-  config` — loopback-only публикация API PASS. Реальные PostgreSQL 17/Redis 8/Docker Compose проверяются в CI
-  после push ветки (локальный Docker daemon отсутствует).
-- Новые регрессионные тесты проверены на базовом `main` (`027390c`) с подменёнными тест-файлами: 4 падения
-  (AI provenance, два unit-теста `robots_http_429`, crawler-тест 429), на исправлении — PASS.
+- Smoke (текущее дерево): `load_check.py` — 80 запросов, 0 ошибок, p95 88.79 мс, write-check create/read/delete
+  PASS; Chrome CDP axe-аудит под аутентификацией (1440/1024/390 + системный диалог) — 0 нарушений/ошибок консоли.
+  Реальные PostgreSQL 17/Redis 8/Docker Compose проверяются в CI workflow после push ветки (локальный Docker
+  daemon отсутствует).
+- Регрессионные тесты проверены на базовом `main` (`027390c`) с подменёнными тест-файлами: 4 падения (AI
+  provenance, два unit-теста `robots_http_429`, crawler-тест 429), на исправлении — PASS. Тесты повторного
+  аудита провенанса на предыдущем HEAD ветки (`8131f10`): 2 падения
+  (`test_ai_relation_provenance_rejects_unconfirmed_manual_descriptions`,
+  `test_ai_relation_provenance_accepts_page_description_and_explicit_source`), на текущем исправлении все
+  `test_ai.py` — PASS.
 
 ## [0.3.0] — 2026-12-30
 

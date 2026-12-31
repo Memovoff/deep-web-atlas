@@ -65,9 +65,9 @@ rate limiting (см. «Остаточные риски»).
   Временные сбои (таймаут, сетевая ошибка, HTTP 429/5xx) кэшируются только на 15 с (`TRANSIENT_ROBOTS_TTL_S`),
   чтобы не блокировать повторный обход на весь TTL; для 429/5xx учитывается `Retry-After` (delta-seconds или
   HTTP-date), безопасно ограниченный диапазоном 1–15 с. HTTP 429 получает reason `robots_http_429` и после
-  истечения короткого TTL `robots.txt` запрашивается заново; 429/5xx/таймаут не приводят к `removed` и не
-  увеличивают `pages_removed`. Постоянные запреты (401/403, непубличный адрес, некорректные правила) — на полный
-  TTL (1 ч).
+  истечения короткого TTL `robots.txt` запрашивается заново (fail-closed для 429 — консервативная политика
+  проекта, не требование RFC 9309); 429/5xx/таймаут не приводят к `removed` и не увеличивают `pages_removed`.
+  Постоянные запреты (401/403, непубличный адрес, некорректные правила) — на полный TTL (1 ч).
 - Кэш правил — TTL 1 ч на процесс; троттлинг по хосту — не чаще задержки; глобальная параллельность запросов — 2
   (`CRAWLER_GLOBAL_CONCURRENCY`).
 - Жёсткие лимиты запуска (валидируются и в API, и в Pydantic): глубина ≤ 3, страниц ≤ 50, страниц на домен ≤ 20,
@@ -103,21 +103,28 @@ rate limiting (см. «Остаточные риски»).
 - **Связи только из существующих узлов:** кандидаты — только узлы той же рабочей области (до 20); ответ
   сопоставляется по `candidate_index` (1..N), тип связи ограничен `MENTIONS|ABOUT|REFERENCES|RELATED_TO|
   HYPOTHESIS` (`LINKS_TO` и `SAME_DOMAIN` запрещены); `evidence_quote` должен быть дословной подстрокой
-  (нормализованные пробелы, ≥ 8 символов) одного из проверяемых источников выбранного workspace: текста
-  страницы выбранного узла (`Page.text_excerpt`, URL = `Page.final_url`), текста страницы кандидата
-  (URL = `Page.final_url`) или сохранённого описания узла, для которого есть `Page.final_url` либо
-  workspace-scoped `Source.url`. Цитата только из описания без проверяемого источника, неизвестная или
-  выдуманная цитата отклоняются; `evidence_url` никогда не подменяется URL выбранного узла ради сохранения
-  гипотезы. При совпадении в нескольких источниках приоритет детерминированный: текст страницы выбранного
-  узла → текст страницы кандидата → описание выбранного узла → описание кандидата. В dry-run возвращается
-  провенанс (`evidence_source_node_id`, `evidence_source_role`, `evidence_source_kind`, `evidence_url_source`),
-  дубли и лишние предложения отбрасываются, `rejected_count` возвращается пользователю.
+  (нормализованные пробелы, ≥ 8 символов) поля с установленным происхождением в выбранном workspace:
+  1) `Page.text_excerpt` — URL = `Page.final_url` (или `Page.requested_url` при пустом `final_url`);
+  2) сырое `Page.description` — только сам `Page.description`, не fallback из `WorkspaceNode`, URL =
+     `Page.final_url`;
+  3) `WorkspaceNode.description` — только если у узла нет текущей `Page` и `WorkspaceNode.source_id` явно
+     ссылается на `Source` того же workspace и того же `node_id` с непустым URL; URL = `Source.url`.
+  Наличие `Page` само по себе не подтверждает ручное описание (сценарий `Page` с `Page.description = None` и
+  ручным `WorkspaceNode.description` отклоняется); наличие `Source` без явной ссылки, ссылка на чужой
+  workspace/узел и неизвестная/выдуманная цитата отклоняются. `evidence_url` никогда не подменяется URL
+  выбранного узла ради сохранения гипотезы. При совпадении в нескольких источниках приоритет
+  детерминированный: focus page text → candidate page text → focus `Page.description` → candidate
+  `Page.description` → focus linked description → candidate linked description. В dry-run возвращается
+  провенанс (`evidence_source_node_id`, `evidence_source_role`, `evidence_source_kind`,
+  `evidence_source_field`, `evidence_url_source`), дубли и лишние предложения отбрасываются,
+  `rejected_count` возвращается пользователю.
 - **Только гипотезы:** сохраняемые AI-связи — `HYPOTHESIS`, `verification_status="hypothesis"`,
   `detection_method="ai_analysis"`, `confidence` 0.05–0.45, `meta.requires_verification=true`,
   `meta.ai=true`, `meta.model`, `meta.suggested_type`, `meta.rationale`, а также провенанс источника цитаты
   (`meta.evidence_source_node_id`, `meta.evidence_source_role`, `meta.evidence_source_kind`,
-  `meta.evidence_url_source`); сам URL и цитата хранятся в `Edge.evidence_url`/`Edge.evidence_snippet`. Они
-  никогда не выдаются за подтверждённые; пользователь может изменить статус вручную (с записью в историю).
+  `meta.evidence_source_field`, `meta.evidence_url_source`); сам URL и цитата хранятся в
+  `Edge.evidence_url`/`Edge.evidence_snippet`. Они никогда не выдаются за подтверждённые; пользователь может
+  изменить статус вручную (с записью в историю).
 - **Демо-набор:** сохранение заметок и применение гипотез запрещены (409); сам анализ без сохранения доступен
   (только чтение).
 - Ключ AI хранится только в переменной окружения; в API/UI передаётся лишь имя переменной и факт настройки.
