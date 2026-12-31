@@ -9,9 +9,12 @@ uses first-match-wins semantics and would mis-handle `Allow` exceptions.)
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 
 from ..config import Settings
@@ -19,11 +22,15 @@ from .network import ROBOTS_CONTENT_TYPES, FetchError, SafeFetcher
 
 _PATH_SAFE = "/*$?&=:@!$'()*+,;-._~%"
 
-# A transient network failure (timeout, connection error, 5xx) must fail closed
-# for the current request, but caching that failure for the full robots TTL
-# (1 hour by default) would lock a site out after a short network blip. Keep
-# such negative results only briefly so an explicit retry can succeed.
+# A transient failure (timeout, connection error, HTTP 429/5xx) must fail
+# closed for the current request, but caching that failure for the full robots
+# TTL (1 hour by default) would lock a site out after a short network blip or
+# rate-limit window. Keep such negative results only briefly so an explicit
+# retry can succeed. Retry-After can shorten the wait but is safely bounded:
+# a hostile/huge header must not poison the cache or trigger a tight retry loop.
 TRANSIENT_ROBOTS_TTL_S = 15.0
+ROBOTS_RETRY_AFTER_MIN_S = 1.0
+ROBOTS_RETRY_AFTER_MAX_S = TRANSIENT_ROBOTS_TTL_S
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,38 @@ def parse_robots(text: str) -> _RobotsRules:
     return _RobotsRules(groups=groups)
 
 
+def _retry_after_seconds(headers: dict[str, str]) -> float | None:
+    """Parse a bounded Retry-After header (delta-seconds or HTTP-date).
+
+    Returns ``None`` for a missing, malformed or non-positive value so the
+    caller falls back to the default short transient TTL. Valid values are
+    clamped into [ROBOTS_RETRY_AFTER_MIN_S, ROBOTS_RETRY_AFTER_MAX_S].
+    """
+    raw: str | None = None
+    for key, value in headers.items():
+        if str(key).lower() == "retry-after":
+            raw = str(value)
+            break
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            target = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if target is None:
+            return None
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        seconds = (target - datetime.now(UTC)).total_seconds()
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return max(ROBOTS_RETRY_AFTER_MIN_S, min(seconds, ROBOTS_RETRY_AFTER_MAX_S))
+
+
 @dataclass
 class _CachedPolicy:
     expires_at: float
@@ -222,6 +261,16 @@ class RobotsCache:
             except Exception:  # malformed robots.txt: fail closed
                 return self._store(origin, deny_all=True, reason="robots_malformed")
             return self._store(origin, rules=rules, reason="robots_parsed")
+        if status == 429:
+            # Rate limiting is a temporary failure, not 4xx "unavailable":
+            # fail closed and retry after a short bounded delay.
+            retry_ttl = _retry_after_seconds(result.headers) or TRANSIENT_ROBOTS_TTL_S
+            return self._store(
+                origin,
+                deny_all=True,
+                reason="robots_http_429",
+                ttl_s=retry_ttl,
+            )
         if status in (401, 403):
             return self._store(origin, deny_all=True, reason=f"robots_http_{status}")
         if 400 <= status < 500:
@@ -229,11 +278,12 @@ class RobotsCache:
             return self._store(origin, allow_all=True, reason=f"robots_http_{status}")
         # 5xx and other unexpected statuses: fail closed now, but retry soon —
         # the origin may simply be restarting or rate-limiting briefly.
+        retry_ttl = _retry_after_seconds(result.headers) or TRANSIENT_ROBOTS_TTL_S
         return self._store(
             origin,
             deny_all=True,
             reason=f"robots_http_{status}",
-            ttl_s=TRANSIENT_ROBOTS_TTL_S,
+            ttl_s=retry_ttl,
         )
 
     async def check(self, url: str) -> RobotsDecision:

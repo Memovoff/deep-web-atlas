@@ -3,15 +3,19 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import Settings
+from app.models import Page
+from app.services import robots as robots_service
 from app.services.crawler import CrawlManager
 from app.services.network import FetchError, FetchResult, is_forbidden_hostname, is_forbidden_ip
 from app.services.redis_bridge import RedisBridge
+from app.services.robots import TRANSIENT_ROBOTS_TTL_S
 from app.worker import run_worker
 from tests.conftest import create_workspace, make_settings, running_client
 
@@ -47,18 +51,21 @@ class FakeCrawlerFetcher:
         robots: dict[str, str] | None = None,
         *,
         robots_errors: dict[str, Exception] | None = None,
+        robots_responses: dict[str, tuple[int, str, dict[str, str]]] | None = None,
         on_fetch: Any | None = None,
         blocked_hosts: set[str] | None = None,
     ) -> None:
         self.pages = pages or {}
         self.robots = robots or {}
         self.robots_errors = robots_errors or {}
+        self.robots_responses = robots_responses or {}
         self.on_fetch = on_fetch
         self.blocked_hosts = set(blocked_hosts or set())
         self.calls: list[str] = []
         self.fetch_attempts: list[str] = []
         self.resolve_calls: list[tuple[str, int]] = []
         self.conditionals: list[tuple[str, str | None, str | None]] = []
+        self.robots_requests: list[str] = []
 
     async def resolve_public(self, host: str, port: int) -> list[str]:
         self.resolve_calls.append((host, port))
@@ -86,9 +93,14 @@ class FakeCrawlerFetcher:
     ) -> FetchResult:
         if url.endswith("/robots.txt"):
             origin = url[: -len("/robots.txt")]
+            self.robots_requests.append(origin)
             error = self.robots_errors.get(origin)
             if error is not None:
                 raise error
+            response = self.robots_responses.get(origin)
+            if response is not None:
+                status, text, headers = response
+                return FetchResult(url, status, dict(headers), text.encode("utf-8"), text, "text/plain")
             text = self.robots.get(origin)
             if text is None:
                 return FetchResult(url, 404, {}, b"", "", "text/plain")
@@ -365,6 +377,103 @@ async def test_crawl_unreachable_robots_fails_closed_with_clear_message(tmp_path
         assert "Не удалось получить robots.txt (timeout)" in message
         assert "fail-closed" in message
         assert "Страница запрещена robots.txt" not in message
+
+
+async def test_crawl_robots_429_fails_closed_recovers_and_never_removes_pages(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(robots_service, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    url = "https://limited.test/page"
+    fetcher = FakeCrawlerFetcher(
+        pages={url: {"html": html_page("Страница", [FILLER_A])}},
+        robots={"https://limited.test": "User-agent: *\nAllow: /\n"},
+    )
+    directory = tmp_path / "crawl-robots-429"
+    directory.mkdir()
+    settings = make_settings(directory, scheduler_enabled=False)
+    async with running_client(settings, fetcher=fetcher) as (client, app):
+        ws = await create_workspace(client, "Robots 429")
+        ws_id = ws["id"]
+
+        async def run_crawl() -> dict[str, Any]:
+            started = await client.post(
+                f"/api/workspaces/{ws_id}/crawl",
+                json={
+                    "url": url,
+                    "max_depth": 0,
+                    "max_pages": 1,
+                    "max_pages_per_domain": 1,
+                    "follow_external": False,
+                    "request_delay_ms": 250,
+                },
+            )
+            assert started.status_code == 201, started.text
+            return await wait_for_job(
+                client, started.json()["id"], lambda item: item["status"] in {"completed", "failed"}
+            )
+
+        first = await run_crawl()
+        assert first["status"] == "completed"
+        assert first["pages_fetched"] == 1
+        assert first["pages_removed"] == 0
+        graph = (await client.get("/api/graph", params={"mode": "local", "workspace_id": ws_id})).json()
+        node = next(node for node in graph["nodes"] if node["type"] == "PAGE" and node["url"] == url)
+        async with app.state.session_factory() as session:
+            page = await session.get(Page, {"workspace_id": ws_id, "node_id": node["id"]})
+            assert page is not None
+            original_hash = page.content_hash
+            original_title = page.title
+            assert original_hash is not None
+        page_fetches_before = fetcher.fetch_attempts.count(url)
+        robots_requests_before = len(fetcher.robots_requests)
+
+        # robots.txt now rate-limits (429): fail closed, skip the page, never fetch it.
+        fetcher.robots_responses["https://limited.test"] = (429, "too many requests", {})
+        app.state.crawl_manager.robots.clear()
+        skipped_job = await run_crawl()
+        assert skipped_job["status"] == "completed"
+        assert skipped_job["pages_fetched"] == 0
+        assert skipped_job["pages_skipped"] == 1
+        assert skipped_job["pages_failed"] == 0
+        assert skipped_job["pages_removed"] == 0
+        assert fetcher.fetch_attempts.count(url) == page_fetches_before
+        events = [event for event in skipped_job["events"] if event["event_type"] == "page_skipped"]
+        assert len(events) == 1
+        assert events[0]["data"]["reason"] == "robots_unreachable"
+        assert "HTTP 429" in events[0]["message"]
+        assert "fail-closed" in events[0]["message"]
+        async with app.state.session_factory() as session:
+            page_after = await session.get(Page, {"workspace_id": ws_id, "node_id": node["id"]})
+            assert page_after is not None
+            assert page_after.title == original_title
+            assert page_after.content_hash == original_hash
+            assert page_after.availability_status == "temporary_error"
+            assert page_after.freshness_status == "stale"
+            assert page_after.last_error_code == "robots_unreachable"
+
+        # After the short negative-cache TTL the same cache refetches robots.txt and recovers.
+        clock[0] += TRANSIENT_ROBOTS_TTL_S + 1.0
+        fetcher.robots_responses["https://limited.test"] = (
+            200,
+            "User-agent: *\nAllow: /\n",
+            {},
+        )
+        recovered = await run_crawl()
+        assert recovered["status"] == "completed"
+        assert recovered["pages_fetched"] == 1
+        assert recovered["pages_skipped"] == 0
+        assert recovered["pages_failed"] == 0
+        assert recovered["pages_removed"] == 0
+        assert fetcher.fetch_attempts.count(url) == page_fetches_before + 1
+        assert len(fetcher.robots_requests) == robots_requests_before + 2
+        async with app.state.session_factory() as session:
+            page_recovered = await session.get(Page, {"workspace_id": ws_id, "node_id": node["id"]})
+            assert page_recovered is not None
+            assert page_recovered.content_hash == original_hash
+            assert page_recovered.availability_status == "available"
+            assert page_recovered.freshness_status == "current"
+            assert page_recovered.last_error_code is None
 
 
 async def test_crawl_pause_and_resume(tmp_path: Path) -> None:

@@ -482,11 +482,15 @@ class _FakeRobotsFetcher:
             return FetchResult(
                 url=url, status_code=404, headers={}, content=b"", text="", content_type="text/plain"
             )
-        status, text = value  # type: ignore[misc]
+        headers: dict[str, str] = {}
+        if isinstance(value, tuple) and len(value) == 3:
+            status, text, headers = value  # type: ignore[misc]
+        else:
+            status, text = value  # type: ignore[misc]
         return FetchResult(
             url=url,
             status_code=status,
-            headers={},
+            headers=headers,
             content=text.encode(),
             text=text,
             content_type="text/plain",
@@ -576,6 +580,67 @@ async def test_robots_transient_failures_are_cached_briefly(tmp_path, monkeypatc
     clock[0] += TRANSIENT_ROBOTS_TTL_S + 1.0
     assert (await cache_5xx.check("https://restarting.test/page")).allowed is True
     assert len(fake_5xx.calls) == 2
+
+
+async def test_robots_429_fails_closed_and_recovers_after_short_ttl(tmp_path, monkeypatch) -> None:
+    """HTTP 429 is a temporary failure, not a 4xx allow; retry soon after the short TTL."""
+    clock = [1000.0]
+    monkeypatch.setattr("app.services.robots.time.monotonic", lambda: clock[0])
+
+    fake = _FakeRobotsFetcher({"https://limited.test/robots.txt": (429, "too many requests")})
+    cache = RobotsCache(fake, _robots_settings(tmp_path))  # type: ignore[arg-type]
+
+    denied = await cache.check("https://limited.test/page")
+    assert denied.allowed is False
+    assert denied.reason == "robots_http_429"
+    assert fake.calls == ["https://limited.test/robots.txt"]
+
+    # Same origin recovers, but the short negative cache still applies first.
+    fake.responses["https://limited.test/robots.txt"] = (200, "User-agent: *\nAllow: /\n")
+    clock[0] += TRANSIENT_ROBOTS_TTL_S - 1.0
+    still = await cache.check("https://limited.test/page")
+    assert still.allowed is False
+    assert still.reason == "robots_http_429"
+    assert len(fake.calls) == 1
+
+    clock[0] += 2.0
+    recovered = await cache.check("https://limited.test/page")
+    assert recovered.allowed is True
+    assert recovered.reason == "robots_parsed"
+    assert len(fake.calls) == 2
+
+
+async def test_robots_429_retry_after_is_bounded(tmp_path, monkeypatch) -> None:
+    clock = [2000.0]
+    monkeypatch.setattr("app.services.robots.time.monotonic", lambda: clock[0])
+
+    fake = _FakeRobotsFetcher({"https://hint.test/robots.txt": (429, "busy", {"retry-after": "4"})})
+    cache = RobotsCache(fake, _robots_settings(tmp_path))  # type: ignore[arg-type]
+    denied = await cache.check("https://hint.test/page")
+    assert denied.allowed is False
+    assert denied.reason == "robots_http_429"
+    fake.responses["https://hint.test/robots.txt"] = (200, "User-agent: *\nAllow: /\n")
+
+    clock[0] += 3.9
+    assert (await cache.check("https://hint.test/page")).allowed is False
+    assert len(fake.calls) == 1
+    clock[0] += 0.2
+    assert (await cache.check("https://hint.test/page")).allowed is True
+    assert len(fake.calls) == 2
+
+    # A hostile/huge Retry-After must not poison the cache beyond the short bound.
+    fake_big = _FakeRobotsFetcher({"https://huge.test/robots.txt": (429, "busy", {"Retry-After": "999999"})})
+    cache_big = RobotsCache(fake_big, _robots_settings(tmp_path))  # type: ignore[arg-type]
+    huge_denied = await cache_big.check("https://huge.test/page")
+    assert huge_denied.allowed is False
+    assert huge_denied.reason == "robots_http_429"
+    fake_big.responses["https://huge.test/robots.txt"] = (200, "User-agent: *\nAllow: /\n")
+    clock[0] += TRANSIENT_ROBOTS_TTL_S - 0.1
+    assert (await cache_big.check("https://huge.test/page")).allowed is False
+    assert len(fake_big.calls) == 1
+    clock[0] += 0.2
+    assert (await cache_big.check("https://huge.test/page")).allowed is True
+    assert len(fake_big.calls) == 2
 
 
 async def test_robots_403_denies_and_specific_agent_wins(tmp_path) -> None:
