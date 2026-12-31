@@ -30,7 +30,6 @@ from .graph import ensure_edge, node_public
 MAX_AI_RESPONSE_BYTES = 512_000
 FOCUS_PAGE_TEXT_LIMIT = 6000
 CANDIDATE_PAGE_TEXT_LIMIT = 2000
-_SOURCE_KIND_PRIORITY = {"crawl": 0, "manual_url": 1, "search": 2, "demo": 3, "ai": 4}
 ALLOWED_RELATION_TYPES = {
     EdgeType.MENTIONS.value,
     EdgeType.ABOUT.value,
@@ -81,9 +80,17 @@ class _EvidenceSource:
     node_id: str
     role: str
     kind: str
+    field: str
     url: str
     url_source: str
     text_norm: str
+
+
+@dataclass(frozen=True)
+class _NodeEvidenceSources:
+    page_text: _EvidenceSource | None = None
+    page_description: _EvidenceSource | None = None
+    linked_description: _EvidenceSource | None = None
 
 
 def _collapse_text(value: str) -> str:
@@ -103,54 +110,102 @@ def _page_evidence_url(page: Page | None) -> tuple[str | None, str | None]:
     return None, None
 
 
-async def _load_source_urls(
+async def _load_linked_source_urls(
     session: AsyncSession,
     workspace_id: str,
-    node_ids: list[str],
     memberships: dict[str, WorkspaceNode],
 ) -> dict[str, tuple[str, str]]:
-    """Resolve workspace-scoped Source URLs for nodes that have no current Page."""
-    if not node_ids:
+    """Resolve only explicit WorkspaceNode.source_id links in this workspace.
+
+    A Source row merely existing for a node is not enough: the membership must
+    explicitly reference it, and the referenced Source must belong to the same
+    workspace and node with a non-empty URL.
+    """
+    source_ids = {membership.source_id for membership in memberships.values() if membership.source_id}
+    if not source_ids:
         return {}
     rows = (
         await session.scalars(
             select(Source).where(
                 Source.workspace_id == workspace_id,
-                Source.node_id.in_(node_ids),
+                Source.id.in_(sorted(source_ids)),
             )
         )
     ).all()
-    grouped: dict[str, list[Source]] = {}
-    for source in rows:
-        if (source.url or "").strip():
-            grouped.setdefault(source.node_id or "", []).append(source)
+    by_id = {source.id: source for source in rows}
     resolved: dict[str, tuple[str, str]] = {}
-    for node_id in node_ids:
-        candidates = grouped.get(node_id, [])
-        if not candidates:
+    for node_id, membership in memberships.items():
+        if not membership.source_id:
             continue
-        membership = memberships.get(node_id)
-        chosen: Source | None = None
-        if membership is not None and membership.source_id:
-            chosen = next((item for item in candidates if item.id == membership.source_id), None)
-        if chosen is None:
-            chosen = min(
-                candidates,
-                key=lambda item: (_SOURCE_KIND_PRIORITY.get(item.kind, 9), item.id),
-            )
-        resolved[node_id] = (chosen.url.strip(), "source.url")
+        source = by_id.get(membership.source_id)
+        if source is None or source.node_id != node_id:
+            continue
+        url = (source.url or "").strip()
+        if url:
+            resolved[node_id] = (url, "source.url")
     return resolved
 
 
-def _description_url(
-    page_url: tuple[str | None, str | None],
-    source_url: tuple[str, str] | None,
-) -> tuple[str | None, str | None]:
-    if page_url[0]:
-        return page_url
-    if source_url is not None:
-        return source_url
-    return None, None
+def _build_node_evidence_sources(
+    *,
+    node_id: str,
+    role: str,
+    membership: WorkspaceNode,
+    page: Page | None,
+    page_text_limit: int,
+    linked_source_url: tuple[str, str] | None,
+) -> _NodeEvidenceSources:
+    page_url = _page_evidence_url(page)
+    page_text: _EvidenceSource | None = None
+    page_description: _EvidenceSource | None = None
+    linked_description: _EvidenceSource | None = None
+    if page is not None and page_url[0]:
+        excerpt_norm = _collapse_text((page.text_excerpt or "")[:page_text_limit])
+        if excerpt_norm:
+            page_text = _EvidenceSource(
+                node_id=node_id,
+                role=role,
+                kind="page_text",
+                field="page.text_excerpt",
+                url=page_url[0],
+                url_source=page_url[1] or "page.final_url",
+                text_norm=excerpt_norm,
+            )
+        # Only the raw Page.description field is page-origin metadata. A
+        # WorkspaceNode.description fallback is never treated as page text.
+        page_description_norm = _collapse_text(page.description or "")
+        if page_description_norm:
+            page_description = _EvidenceSource(
+                node_id=node_id,
+                role=role,
+                kind="description",
+                field="page.description",
+                url=page_url[0],
+                url_source=page_url[1] or "page.final_url",
+                text_norm=page_description_norm,
+            )
+    # A WorkspaceNode.description may be cited only when the node has no
+    # current Page row and the membership explicitly links a valid workspace
+    # Source via source_id. When a Page exists, its description/text fields
+    # are the only confirmed page-origin evidence; a node description fallback
+    # there could be manual and must not borrow the Page/Source URL.
+    if linked_source_url is not None and page is None:
+        linked_norm = _collapse_text(membership.description or "")
+        if linked_norm:
+            linked_description = _EvidenceSource(
+                node_id=node_id,
+                role=role,
+                kind="description",
+                field="workspace_node.description",
+                url=linked_source_url[0],
+                url_source=linked_source_url[1],
+                text_norm=linked_norm,
+            )
+    return _NodeEvidenceSources(
+        page_text=page_text,
+        page_description=page_description,
+        linked_description=linked_description,
+    )
 
 
 def _trim_list(items: list[str], *, limit: int, max_len: int) -> list[str]:
@@ -440,24 +495,31 @@ class AIService:
         memberships: dict[str, WorkspaceNode] = {focus.id: focus_membership}
         for _node, membership, _page in rows:
             memberships[membership.node_id] = membership
-        source_urls = await _load_source_urls(
-            session,
-            workspace_id,
-            [focus.id, *(candidate.id for candidate in candidates)],
-            memberships,
+        linked_source_urls = await _load_linked_source_urls(session, workspace_id, memberships)
+        focus_sources = _build_node_evidence_sources(
+            node_id=focus.id,
+            role="focus",
+            membership=focus_membership,
+            page=focus_page,
+            page_text_limit=FOCUS_PAGE_TEXT_LIMIT,
+            linked_source_url=linked_source_urls.get(focus.id),
         )
-        focus_page_url = _page_evidence_url(focus_page)
-        focus_description_url = _description_url(focus_page_url, source_urls.get(focus.id))
-        candidate_page_urls: list[tuple[str | None, str | None]] = []
+        candidate_sources: list[_NodeEvidenceSources] = []
         candidate_page_texts: list[str] = []
-        candidate_description_urls: list[tuple[str | None, str | None]] = []
-        for node, _membership, page in rows:
-            page_url = _page_evidence_url(page)
-            candidate_page_urls.append(page_url)
+        for node, membership, page in rows:
+            candidate_sources.append(
+                _build_node_evidence_sources(
+                    node_id=node.id,
+                    role="candidate",
+                    membership=membership,
+                    page=page,
+                    page_text_limit=CANDIDATE_PAGE_TEXT_LIMIT,
+                    linked_source_url=linked_source_urls.get(node.id),
+                )
+            )
             candidate_page_texts.append(
                 (page.text_excerpt or "")[:CANDIDATE_PAGE_TEXT_LIMIT] if page is not None else ""
             )
-            candidate_description_urls.append(_description_url(page_url, source_urls.get(node.id)))
 
         focus_title = str(focus_view["title"])
         focus_url = focus_view.get("url")
@@ -481,10 +543,11 @@ class AIService:
             '"rationale": string, "evidence_quote": string, "confidence": number}]}. '
             "Правила: используй ТОЛЬКО кандидатов из списка (candidate_index — их номер); "
             "relation_type LINKS_TO запрещён; evidence_quote должен быть ДОСЛОВНОЙ подстрокой "
-            "текста страницы выбранного узла, текста страницы кандидата или сохранённого описания "
-            "узла, для которого есть URL источника; не цитируй описание без URL источника и не "
-            "приписывай цитату кандидата выбранному узлу; не придумывай URL, источники и факты; "
-            "сомнительные связи помечай HYPOTHESIS; верни не более 5 предложений. "
+            "текста страницы выбранного узла, текста страницы кандидата, описания страницы "
+            "(Page.description) или описания узла, явно привязанного к источнику "
+            "(WorkspaceNode.source_id); не цитируй ручное описание без подтверждённого источника "
+            "и не приписывай цитату кандидата выбранному узлу; не придумывай URL, источники и "
+            "факты; сомнительные связи помечай HYPOTHESIS; верни не более 5 предложений. "
             "Пиши rationale по-русски."
         )
         user_prompt = (
@@ -498,12 +561,6 @@ class AIService:
         if not isinstance(raw_suggestions, list):
             raise AIError("ai_schema_error", "AI вернул ответ без списка suggestions")
 
-        focus_page_norm = _collapse_text(page_text)
-        focus_description_norm = _collapse_text(focus_description)
-        candidate_page_norms = [_collapse_text(text) for text in candidate_page_texts]
-        candidate_description_norms = [
-            _collapse_text(str(view.get("description") or "")) for view in candidate_views
-        ]
         rejected = 0
         accepted: list[dict[str, Any]] = []
         seen_pairs: set[tuple[int, str]] = set()
@@ -535,60 +592,26 @@ class AIService:
             if len(quote_norm) < 8:
                 rejected += 1
                 continue
-            # Match the quote against the exact node/text kind that can be
-            # attributed to a verifiable stored URL. Page text wins over saved
-            # descriptions, and focus wins over the candidate when both
-            # contain the same quote. A description without Page/Source URL is
-            # never attributed to the focus URL or any other node.
-            evidence_sources: list[_EvidenceSource] = []
-            if focus_page_url[0] and focus_page_norm:
-                evidence_sources.append(
-                    _EvidenceSource(
-                        node_id=focus.id,
-                        role="focus",
-                        kind="page_text",
-                        url=focus_page_url[0],
-                        url_source=focus_page_url[1] or "page.final_url",
-                        text_norm=focus_page_norm,
-                    )
-                )
-            candidate_page_url = candidate_page_urls[idx - 1]
-            if candidate_page_url[0] and candidate_page_norms[idx - 1]:
-                evidence_sources.append(
-                    _EvidenceSource(
-                        node_id=candidate.id,
-                        role="candidate",
-                        kind="page_text",
-                        url=candidate_page_url[0],
-                        url_source=candidate_page_url[1] or "page.final_url",
-                        text_norm=candidate_page_norms[idx - 1],
-                    )
-                )
-            if focus_description_url[0] and focus_description_norm:
-                evidence_sources.append(
-                    _EvidenceSource(
-                        node_id=focus.id,
-                        role="focus",
-                        kind="description",
-                        url=focus_description_url[0],
-                        url_source=focus_description_url[1] or "source.url",
-                        text_norm=focus_description_norm,
-                    )
-                )
-            candidate_description_url = candidate_description_urls[idx - 1]
-            if candidate_description_url[0] and candidate_description_norms[idx - 1]:
-                evidence_sources.append(
-                    _EvidenceSource(
-                        node_id=candidate.id,
-                        role="candidate",
-                        kind="description",
-                        url=candidate_description_url[0],
-                        url_source=candidate_description_url[1] or "source.url",
-                        text_norm=candidate_description_norms[idx - 1],
-                    )
-                )
+            # Match only against texts whose provenance is actually known:
+            # verified Page.text_excerpt, raw Page.description, or a
+            # WorkspaceNode.description explicitly linked via
+            # WorkspaceNode.source_id to a same-workspace Source. A manual
+            # node description never borrows Page.final_url.
+            candidate_evidence = candidate_sources[idx - 1]
+            ordered_sources = (
+                focus_sources.page_text,
+                candidate_evidence.page_text,
+                focus_sources.page_description,
+                candidate_evidence.page_description,
+                focus_sources.linked_description,
+                candidate_evidence.linked_description,
+            )
             matched = next(
-                (source for source in evidence_sources if quote_norm in source.text_norm),
+                (
+                    source
+                    for source in ordered_sources
+                    if source is not None and quote_norm in source.text_norm
+                ),
                 None,
             )
             if matched is None:
@@ -613,6 +636,7 @@ class AIService:
                     "evidence_source_node_id": matched.node_id,
                     "evidence_source_role": matched.role,
                     "evidence_source_kind": matched.kind,
+                    "evidence_source_field": matched.field,
                     "confidence": confidence,
                     "verification_status": VerificationStatus.HYPOTHESIS.value,
                 }
@@ -651,6 +675,7 @@ class AIService:
                         "evidence_source_node_id": item["evidence_source_node_id"],
                         "evidence_source_role": item["evidence_source_role"],
                         "evidence_source_kind": item["evidence_source_kind"],
+                        "evidence_source_field": item["evidence_source_field"],
                         "evidence_url_source": item["evidence_url_source"],
                     },
                 )

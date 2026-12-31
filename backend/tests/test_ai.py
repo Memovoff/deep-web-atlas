@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.api import workspaces as workspaces_api
-from app.models import Edge, Node, Note, Page
+from app.models import Edge, Node, Note, Page, Source, WorkspaceNode
 from app.services import ai as ai_service
 from app.services import authz as authz_service
 from app.services.demo import DEMO_WORKSPACE_ID
@@ -158,6 +158,13 @@ async def _insert_page(
             )
         )
         await session.commit()
+
+
+def _candidate_index(prompt: str, title: str) -> int:
+    for line in prompt.splitlines():
+        if line.startswith("[") and "]" in line and title in line:
+            return int(line[1 : line.index("]")])
+    raise AssertionError(f"candidate {title!r} not found in prompt")
 
 
 async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypatch: Any) -> None:
@@ -393,6 +400,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert candidate_text["evidence_source_node_id"] == candidate_page["id"]
         assert candidate_text["evidence_source_role"] == "candidate"
         assert candidate_text["evidence_source_kind"] == "page_text"
+        assert candidate_text["evidence_source_field"] == "page.text_excerpt"
 
         candidate_description = suggestions[1]
         assert candidate_description["candidate_id"] == candidate_page["id"]
@@ -403,6 +411,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert candidate_description["evidence_source_node_id"] == candidate_page["id"]
         assert candidate_description["evidence_source_role"] == "candidate"
         assert candidate_description["evidence_source_kind"] == "description"
+        assert candidate_description["evidence_source_field"] == "page.description"
 
         manual_description = suggestions[2]
         assert manual_description["candidate_id"] == topic["id"]
@@ -413,6 +422,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert manual_description["evidence_source_node_id"] == topic["id"]
         assert manual_description["evidence_source_role"] == "candidate"
         assert manual_description["evidence_source_kind"] == "description"
+        assert manual_description["evidence_source_field"] == "workspace_node.description"
 
         focus_page_text = suggestions[3]
         assert focus_page_text["relation_type"] == "MENTIONS"
@@ -422,6 +432,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert focus_page_text["evidence_source_node_id"] == focus["id"]
         assert focus_page_text["evidence_source_role"] == "focus"
         assert focus_page_text["evidence_source_kind"] == "page_text"
+        assert focus_page_text["evidence_source_field"] == "page.text_excerpt"
 
         both_sources = suggestions[4]
         assert both_sources["relation_type"] == "RELATED_TO"
@@ -432,6 +443,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert both_sources["evidence_source_node_id"] == focus["id"]
         assert both_sources["evidence_source_role"] == "focus"
         assert both_sources["evidence_source_kind"] == "page_text"
+        assert both_sources["evidence_source_field"] == "page.text_excerpt"
         assert "Текст страницы (фрагмент):" in prompts[0]
         assert "методику измерений" in prompts[0]
         assert "гипотезами" in preview_data["disclaimer"].lower()
@@ -472,6 +484,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert page_edge["meta"]["evidence_source_node_id"] == candidate_page["id"]
         assert page_edge["meta"]["evidence_source_role"] == "candidate"
         assert page_edge["meta"]["evidence_source_kind"] == "page_text"
+        assert page_edge["meta"]["evidence_source_field"] == "page.text_excerpt"
         assert page_edge["meta"]["evidence_url_source"] == "page.final_url"
         ai_history = (
             await client.get(
@@ -489,6 +502,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert topic_edge["evidence_url"] == "https://manual.example/topic"
         assert topic_edge["meta"]["evidence_source_node_id"] == topic["id"]
         assert topic_edge["meta"]["evidence_source_kind"] == "description"
+        assert topic_edge["meta"]["evidence_source_field"] == "workspace_node.description"
         assert topic_edge["meta"]["evidence_url_source"] == "source.url"
         assert topic_edge["confidence"] == 0.2
 
@@ -497,6 +511,7 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         assert focus_edge["meta"]["evidence_source_node_id"] == focus["id"]
         assert focus_edge["meta"]["evidence_source_role"] == "focus"
         assert focus_edge["meta"]["evidence_source_kind"] == "page_text"
+        assert focus_edge["meta"]["evidence_source_field"] == "page.text_excerpt"
         assert focus_edge["meta"]["evidence_url_source"] == "page.final_url"
         assert focus_edge["evidence_snippet"] == "сравнивать наблюдения станций"
         # Unverifiable description-only quotes and forbidden link types never became edges.
@@ -514,6 +529,525 @@ async def test_ai_relations_quotes_hypotheses_and_apply(tmp_path: Path, monkeypa
         graph_again = (await client.get("/api/graph", params={"mode": "local", "workspace_id": ws_id})).json()
         assert len(graph_again["edges"]) == 3
         assert len(calls) == 3
+
+
+async def test_ai_relation_provenance_rejects_unconfirmed_manual_descriptions(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    directory = tmp_path / "ai-provenance-reject"
+    directory.mkdir()
+    specs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        prompt = payload["messages"][1]["content"]
+        suggestions = []
+        for spec in specs:
+            item = {key: value for key, value in spec.items() if key != "title"}
+            item["candidate_index"] = _candidate_index(prompt, spec["title"])
+            suggestions.append(item)
+        return _chat({"suggestions": suggestions})
+
+    settings = _ai_settings(directory, monkeypatch)
+    async with running_client(settings, ai_transport=httpx.MockTransport(handler)) as (client, app):
+        ws = await create_workspace(client, "AI provenance reject")
+        ws_id = ws["id"]
+        focus = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Фокус с ручным описанием",
+                    "url": "https://focus-manual.test/start",
+                    "description": "РУЧНОЕ_ФОКУС: секретная фраза фокуса для проверки.",
+                },
+            )
+        ).json()["node"]
+        await _insert_page(
+            app,
+            ws_id,
+            focus["id"],
+            requested_url="https://focus-manual.test/start",
+            final_url="https://focus-manual.test/final",
+            description=None,
+            text_excerpt="Текст страницы фокуса: только подтверждённые данные страницы.",
+        )
+        candidate_manual = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Кандидат с ручным описанием",
+                    "url": "https://candidate-manual.test/start",
+                    "description": "РУЧНОЕ_КАНДИДАТ: секретная фраза кандидата для проверки.",
+                },
+            )
+        ).json()["node"]
+        await _insert_page(
+            app,
+            ws_id,
+            candidate_manual["id"],
+            requested_url="https://candidate-manual.test/start",
+            final_url="https://candidate-manual.test/final",
+            description=None,
+            text_excerpt="Текст страницы кандидата: только подтверждённые данные страницы.",
+        )
+        unlinked_topic = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "TOPIC",
+                    "title": "Тема без явной связи источника",
+                    "url": "https://unlinked-source.test/node",
+                    "description": "БЕЗ_ССЫЛКИ: описание без явной связи с источником.",
+                },
+            )
+        ).json()["node"]
+        no_source_person = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "PERSON",
+                    "title": "Персона без источника",
+                    "description": "БЕЗ_ИСТОЧНИКА: описание без подтверждённого источника.",
+                },
+            )
+        ).json()["node"]
+        async with app.state.session_factory() as session:
+            # Source exists in the workspace, but the membership does not link it.
+            membership = await session.get(
+                WorkspaceNode, {"workspace_id": ws_id, "node_id": unlinked_topic["id"]}
+            )
+            assert membership is not None
+            membership.source_id = None
+            await session.commit()
+            sources = (
+                await session.scalars(
+                    select(Source).where(Source.workspace_id == ws_id, Source.node_id == unlinked_topic["id"])
+                )
+            ).all()
+            assert len(sources) == 1 and sources[0].url == "https://unlinked-source.test/node"
+
+        specs.extend(
+            [
+                {
+                    "title": "Кандидат с ручным описанием",
+                    "relation_type": "ABOUT",
+                    "rationale": "Ручное описание фокуса не должно становиться доказательством.",
+                    "evidence_quote": "секретная фраза фокуса",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Кандидат с ручным описанием",
+                    "relation_type": "HYPOTHESIS",
+                    "rationale": "Ручное описание кандидата не должно приписываться Page.",
+                    "evidence_quote": "секретная фраза кандидата",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Тема без явной связи источника",
+                    "relation_type": "MENTIONS",
+                    "rationale": "Наличие Source без явной ссылки недостаточно.",
+                    "evidence_quote": "описание без явной связи",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Персона без источника",
+                    "relation_type": "RELATED_TO",
+                    "rationale": "У описания нет подтверждённого источника.",
+                    "evidence_quote": "описание без подтверждённого источника",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Кандидат с ручным описанием",
+                    "relation_type": "REFERENCES",
+                    "rationale": "Выдуманная цитата должна быть отклонена.",
+                    "evidence_quote": "выдуманная фраза которой нет в источниках",
+                    "confidence": 0.3,
+                },
+            ]
+        )
+
+        preview = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": ws_id, "node_id": focus["id"], "apply": False},
+        )
+        assert preview.status_code == 200, preview.text
+        preview_data = preview.json()
+        assert preview_data["suggestions"] == []
+        assert preview_data["rejected_count"] == 5
+
+        applied = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": ws_id, "node_id": focus["id"], "apply": True},
+        )
+        assert applied.status_code == 200, applied.text
+        applied_data = applied.json()
+        assert applied_data["suggestions"] == []
+        assert applied_data["created_count"] == 0
+        graph = (await client.get("/api/graph", params={"mode": "local", "workspace_id": ws_id})).json()
+        assert graph["edges"] == []
+        assert candidate_manual["id"] != focus["id"]
+        assert no_source_person["id"] != focus["id"]
+
+
+async def test_ai_relation_provenance_accepts_page_description_and_explicit_source(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    directory = tmp_path / "ai-provenance-confirmed"
+    directory.mkdir()
+    specs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        prompt = payload["messages"][1]["content"]
+        suggestions = []
+        for spec in specs:
+            item = {key: value for key, value in spec.items() if key != "title"}
+            item["candidate_index"] = _candidate_index(prompt, spec["title"])
+            suggestions.append(item)
+        return _chat({"suggestions": suggestions})
+
+    settings = _ai_settings(directory, monkeypatch)
+    async with running_client(settings, ai_transport=httpx.MockTransport(handler)) as (client, app):
+        ws = await create_workspace(client, "AI provenance confirmed")
+        ws_id = ws["id"]
+        focus = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Фокус подтверждённого сравнения",
+                    "url": "https://prov-focus.test/start",
+                    "description": "Фокус без целевых цитат.",
+                },
+            )
+        ).json()["node"]
+        await _insert_page(
+            app,
+            ws_id,
+            focus["id"],
+            requested_url="https://prov-focus.test/start",
+            final_url="https://prov-focus.test/final",
+            description="Описание страницы фокуса без целевых цитат.",
+            text_excerpt="Текст страницы фокуса без целевых цитат.",
+        )
+        candidate_page = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Кандидат с подтверждённой страницей",
+                    "url": "https://prov-candidate.test/start",
+                    "description": "Ручное описание кандидата без цитаты.",
+                },
+            )
+        ).json()["node"]
+        await _insert_page(
+            app,
+            ws_id,
+            candidate_page["id"],
+            requested_url="https://prov-candidate.test/start",
+            final_url="https://prov-candidate.test/final",
+            description="Подтверждённое описание страницы кандидата: цитата описания страницы.",
+            text_excerpt="Текст страницы кандидата: цитата текста страницы.",
+        )
+        linked_topic = (
+            await client.post(
+                f"/api/workspaces/{ws_id}/nodes",
+                json={
+                    "type": "TOPIC",
+                    "title": "Тема с явным источником",
+                    "url": "https://prov-linked.test/source",
+                    "description": "Подтверждённый источник: цитата связанного источника.",
+                },
+            )
+        ).json()["node"]
+        async with app.state.session_factory() as session:
+            membership = await session.get(
+                WorkspaceNode, {"workspace_id": ws_id, "node_id": linked_topic["id"]}
+            )
+            assert membership is not None and membership.source_id
+            source = await session.get(Source, membership.source_id)
+            assert (
+                source is not None and source.workspace_id == ws_id and source.node_id == linked_topic["id"]
+            )
+            assert source.url == "https://prov-linked.test/source"
+
+        specs.extend(
+            [
+                {
+                    "title": "Кандидат с подтверждённой страницей",
+                    "relation_type": "ABOUT",
+                    "rationale": "Цитата из подтверждённого описания страницы.",
+                    "evidence_quote": "цитата описания страницы",
+                    "confidence": 0.9,
+                },
+                {
+                    "title": "Кандидат с подтверждённой страницей",
+                    "relation_type": "MENTIONS",
+                    "rationale": "Цитата из текста страницы.",
+                    "evidence_quote": "цитата текста страницы",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Тема с явным источником",
+                    "relation_type": "HYPOTHESIS",
+                    "rationale": "Описание явно связано с Source.",
+                    "evidence_quote": "цитата связанного источника",
+                    "confidence": 0.2,
+                },
+                {
+                    "title": "Кандидат с подтверждённой страницей",
+                    "relation_type": "REFERENCES",
+                    "rationale": "Ручное описание не должно подменять Page.description.",
+                    "evidence_quote": "Ручное описание кандидата",
+                    "confidence": 0.2,
+                },
+                {
+                    "title": "Кандидат с подтверждённой страницей",
+                    "relation_type": "RELATED_TO",
+                    "rationale": "Такой цитаты нет в разрешённых источниках.",
+                    "evidence_quote": "цитата которой нет в разрешённых источниках",
+                    "confidence": 0.2,
+                },
+            ]
+        )
+
+        preview = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": ws_id, "node_id": focus["id"], "apply": False},
+        )
+        assert preview.status_code == 200, preview.text
+        preview_data = preview.json()
+        assert preview_data["rejected_count"] == 2
+        suggestions = preview_data["suggestions"]
+        assert len(suggestions) == 3
+
+        page_description = suggestions[0]
+        assert page_description["candidate_id"] == candidate_page["id"]
+        assert page_description["candidate_url"] == "https://prov-candidate.test/start"
+        assert page_description["evidence_url"] == "https://prov-candidate.test/final"
+        assert page_description["evidence_url_source"] == "page.final_url"
+        assert page_description["evidence_source_node_id"] == candidate_page["id"]
+        assert page_description["evidence_source_role"] == "candidate"
+        assert page_description["evidence_source_kind"] == "description"
+        assert page_description["evidence_source_field"] == "page.description"
+        assert page_description["confidence"] == 0.45
+
+        page_text = suggestions[1]
+        assert page_text["candidate_id"] == candidate_page["id"]
+        assert page_text["relation_type"] == "MENTIONS"
+        assert page_text["evidence_url"] == "https://prov-candidate.test/final"
+        assert page_text["evidence_source_kind"] == "page_text"
+        assert page_text["evidence_source_field"] == "page.text_excerpt"
+
+        linked_source = suggestions[2]
+        assert linked_source["candidate_id"] == linked_topic["id"]
+        assert linked_source["relation_type"] == "HYPOTHESIS"
+        assert linked_source["evidence_url"] == "https://prov-linked.test/source"
+        assert linked_source["evidence_url_source"] == "source.url"
+        assert linked_source["evidence_source_node_id"] == linked_topic["id"]
+        assert linked_source["evidence_source_role"] == "candidate"
+        assert linked_source["evidence_source_kind"] == "description"
+        assert linked_source["evidence_source_field"] == "workspace_node.description"
+        assert linked_source["confidence"] == 0.2
+
+        applied = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": ws_id, "node_id": focus["id"], "apply": True},
+        )
+        assert applied.status_code == 200, applied.text
+        applied_data = applied.json()
+        assert applied_data["applied_count"] == 2
+        assert applied_data["created_count"] == 2
+        graph = (await client.get("/api/graph", params={"mode": "local", "workspace_id": ws_id})).json()
+        assert len(graph["edges"]) == 2
+        by_target = {edge["to_node_id"]: edge for edge in graph["edges"]}
+        page_edge = by_target[candidate_page["id"]]
+        assert page_edge["type"] == "HYPOTHESIS"
+        assert page_edge["detection_method"] == "ai_analysis"
+        assert page_edge["verification_status"] == "hypothesis"
+        assert page_edge["confidence"] <= 0.45
+        assert page_edge["evidence_url"] == "https://prov-candidate.test/final"
+        assert page_edge["evidence_snippet"] == "цитата описания страницы"
+        assert page_edge["meta"]["requires_verification"] is True
+        assert page_edge["meta"]["evidence_source_kind"] == "description"
+        assert page_edge["meta"]["evidence_source_field"] == "page.description"
+        assert page_edge["meta"]["evidence_url_source"] == "page.final_url"
+        source_edge = by_target[linked_topic["id"]]
+        assert source_edge["evidence_url"] == "https://prov-linked.test/source"
+        assert source_edge["meta"]["evidence_source_kind"] == "description"
+        assert source_edge["meta"]["evidence_source_field"] == "workspace_node.description"
+        assert source_edge["meta"]["evidence_url_source"] == "source.url"
+        assert source_edge["meta"]["evidence_source_node_id"] == linked_topic["id"]
+
+        again = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": ws_id, "node_id": focus["id"], "apply": True},
+        )
+        assert again.status_code == 200
+        assert again.json()["created_count"] == 0
+        assert again.json()["applied_count"] == 2
+
+
+async def test_ai_relation_provenance_does_not_leak_across_workspaces(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    directory = tmp_path / "ai-provenance-isolation"
+    directory.mkdir()
+    specs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        prompt = payload["messages"][1]["content"]
+        suggestions = []
+        for spec in specs:
+            item = {key: value for key, value in spec.items() if key != "title"}
+            item["candidate_index"] = _candidate_index(prompt, spec["title"])
+            suggestions.append(item)
+        return _chat({"suggestions": suggestions})
+
+    settings = _ai_settings(directory, monkeypatch)
+    async with running_client(settings, ai_transport=httpx.MockTransport(handler)) as (client, app):
+        ws_a = await create_workspace(client, "AI isolation A")
+        ws_b = await create_workspace(client, "AI isolation B")
+        a_id, b_id = ws_a["id"], ws_b["id"]
+        focus_a = (
+            await client.post(
+                f"/api/workspaces/{a_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Фокус A",
+                    "url": "https://iso-focus-a.test/start",
+                    "description": "Фокус A без секретных цитат.",
+                },
+            )
+        ).json()["node"]
+        await _insert_page(
+            app,
+            a_id,
+            focus_a["id"],
+            requested_url="https://iso-focus-a.test/start",
+            final_url="https://iso-focus-a.test/final",
+            description="Описание фокуса A без секретов.",
+            text_excerpt="Текст фокуса A без секретов.",
+        )
+        shared_a = (
+            await client.post(
+                f"/api/workspaces/{a_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Общий кандидат",
+                    "url": "https://iso-shared.test/page",
+                    "description": "Описание A без секретной цитаты.",
+                },
+            )
+        ).json()["node"]
+        isolated_topic = (
+            await client.post(
+                f"/api/workspaces/{a_id}/nodes",
+                json={
+                    "type": "TOPIC",
+                    "title": "Тема с чужим источником",
+                    "description": "Описание A: cross workspace source quote.",
+                },
+            )
+        ).json()["node"]
+        shared_b = (
+            await client.post(
+                f"/api/workspaces/{b_id}/nodes",
+                json={
+                    "type": "PAGE",
+                    "title": "Общий кандидат",
+                    "url": "https://iso-shared.test/page",
+                    "description": "Описание B: workspace B description quote.",
+                },
+            )
+        ).json()["node"]
+        assert shared_b["id"] == shared_a["id"]  # same global entity in two workspaces
+        await _insert_page(
+            app,
+            b_id,
+            shared_b["id"],
+            requested_url="https://iso-shared.test/page",
+            final_url="https://iso-shared.test/final-b",
+            description="Страница B: workspace B page description quote.",
+            text_excerpt="Текст B: workspace B page text quote.",
+        )
+        await client.post(
+            f"/api/workspaces/{b_id}/nodes",
+            json={
+                "type": "TOPIC",
+                "title": "Источник B",
+                "url": "https://iso-source-b.test/source",
+                "description": "Описание источника B.",
+            },
+        )
+        async with app.state.session_factory() as session:
+            source_b = await session.scalar(
+                select(Source).where(
+                    Source.workspace_id == b_id, Source.url == "https://iso-source-b.test/source"
+                )
+            )
+            assert source_b is not None
+            membership_a = await session.get(
+                WorkspaceNode, {"workspace_id": a_id, "node_id": isolated_topic["id"]}
+            )
+            assert membership_a is not None
+            membership_a.source_id = source_b.id
+            await session.commit()
+
+        specs.extend(
+            [
+                {
+                    "title": "Общий кандидат",
+                    "relation_type": "ABOUT",
+                    "rationale": "Page.description из другого workspace не должен использоваться.",
+                    "evidence_quote": "workspace B page description quote",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Общий кандидат",
+                    "relation_type": "MENTIONS",
+                    "rationale": "Page.text_excerpt из другого workspace не должен использоваться.",
+                    "evidence_quote": "workspace B page text quote",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Общий кандидат",
+                    "relation_type": "RELATED_TO",
+                    "rationale": "WorkspaceNode.description из другого workspace не должен использоваться.",
+                    "evidence_quote": "workspace B description quote",
+                    "confidence": 0.3,
+                },
+                {
+                    "title": "Тема с чужим источником",
+                    "relation_type": "HYPOTHESIS",
+                    "rationale": "Source из другого workspace не должен подтверждать цитату.",
+                    "evidence_quote": "cross workspace source quote",
+                    "confidence": 0.3,
+                },
+            ]
+        )
+
+        preview = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": a_id, "node_id": focus_a["id"], "apply": False},
+        )
+        assert preview.status_code == 200, preview.text
+        preview_data = preview.json()
+        assert preview_data["suggestions"] == []
+        assert preview_data["rejected_count"] == 4
+
+        applied = await client.post(
+            "/api/ai/relations",
+            json={"workspace_id": a_id, "node_id": focus_a["id"], "apply": True},
+        )
+        assert applied.status_code == 200, applied.text
+        assert applied.json()["created_count"] == 0
+        graph = (await client.get("/api/graph", params={"mode": "local", "workspace_id": a_id})).json()
+        assert graph["edges"] == []
 
 
 async def test_ai_provider_errors_are_safe(tmp_path: Path, monkeypatch: Any) -> None:
