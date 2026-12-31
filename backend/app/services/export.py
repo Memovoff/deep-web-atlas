@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..enums import EdgeType
@@ -126,6 +126,13 @@ async def build_export(session: AsyncSession, workspace_id: str) -> dict[str, An
             await session.execute(
                 select(CollectionItem, Node)
                 .join(Node, Node.id == CollectionItem.node_id)
+                .join(
+                    WorkspaceNode,
+                    and_(
+                        WorkspaceNode.node_id == CollectionItem.node_id,
+                        WorkspaceNode.workspace_id == workspace_id,
+                    ),
+                )
                 .where(CollectionItem.collection_id == collection.id)
                 .order_by(CollectionItem.added_at.asc())
             )

@@ -12,11 +12,15 @@ from sqlalchemy import func, or_, select
 from ..enums import EdgeType, VerificationStatus
 from ..models import Edge, EdgeReviewEvent, Node, PageSnapshot, utcnow
 from ..schemas import EdgeBatchReviewRequest
+from ..services.authz import (
+    lock_workspace_for_authorization,
+    require_workspace_read,
+    require_workspace_write,
+)
 from ..services.graph import edge_public, iso_utc, load_node_contexts, node_public
 from ..services.review import apply_edge_review, review_event_public
-from .deps import SessionDep
+from .deps import CurrentUserDep, SessionDep
 from .graph import VALID_EDGE_TYPES
-from .workspaces import _reject_demo, get_workspace_or_404
 
 router = APIRouter(prefix="/api", tags=["review"])
 
@@ -70,6 +74,7 @@ def _evidence_quality(edge: Edge) -> str:
 async def review_queue(
     workspace_id: str,
     session: SessionDep,
+    user: CurrentUserDep,
     status: str | None = None,
     type: str | None = None,
     method: str | None = None,
@@ -81,7 +86,7 @@ async def review_queue(
     stale_only: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
+    workspace, _role = await require_workspace_read(session, workspace_id, user)
     statuses = _parse_statuses(status)
     edge_type = type.strip().upper() if type else None
     if edge_type and edge_type not in VALID_EDGE_TYPES:
@@ -246,10 +251,13 @@ async def review_queue(
 
 @router.post("/workspaces/{workspace_id}/edges/review-batch")
 async def review_edges_batch(
-    workspace_id: str, body: EdgeBatchReviewRequest, session: SessionDep
+    workspace_id: str,
+    body: EdgeBatchReviewRequest,
+    session: SessionDep,
+    user: CurrentUserDep,
 ) -> dict[str, Any]:
-    workspace = await get_workspace_or_404(session, workspace_id)
-    _reject_demo(workspace)
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+    workspace, _role = await require_workspace_write(session, workspace_id, user)
 
     mapped_action: str | None = None
     if body.action in {"confirm", "reject"}:

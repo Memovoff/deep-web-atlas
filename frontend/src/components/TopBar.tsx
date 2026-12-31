@@ -1,4 +1,7 @@
+import { useCallback, useRef, useState } from 'react';
 import {
+  LoaderCircle,
+  LogOut,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -6,15 +9,50 @@ import {
   PanelRightOpen,
   Plus,
   Sun,
+  UserRound,
 } from 'lucide-react';
 import { useAtlas } from '../state/AtlasContext';
 import { BrandMark } from './BrandMark';
 import { ScopeSwitch } from './ScopeSwitch';
 import { SearchBox } from './SearchBox';
+import { AccountDialog } from './AccountDialog';
 
 export function TopBar() {
-  const { openGlobal, openLeftTab, leftOpen, rightOpen, toggleLeft, toggleRight, theme, toggleTheme } =
-    useAtlas();
+  const {
+    user,
+    logout,
+    notify,
+    openGlobal,
+    openLeftTab,
+    leftOpen,
+    rightOpen,
+    toggleLeft,
+    toggleRight,
+    theme,
+    toggleTheme,
+  } = useAtlas();
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [logoutPending, setLogoutPending] = useState(false);
+  const logoutPendingRef = useRef(false);
+  const closeAccount = useCallback(() => setAccountOpen(false), []);
+
+  const handleQuickLogout = useCallback(async () => {
+    if (logoutPendingRef.current) return;
+    logoutPendingRef.current = true;
+    setLogoutPending(true);
+    try {
+      const result = await logout();
+      if (result.status === 'failed') {
+        notify(
+          result.message ?? 'Не удалось подтвердить выход на сервере. Сессия не отозвана.',
+          'error',
+        );
+      }
+    } finally {
+      logoutPendingRef.current = false;
+      setLogoutPending(false);
+    }
+  }, [logout, notify]);
 
   const focusNewWorkspace = () => {
     openLeftTab('research');
@@ -62,6 +100,35 @@ export function TopBar() {
           <span className="btn__label">Новое исследование</span>
         </button>
         <span className="topbar__divider" aria-hidden="true" />
+        {user && (
+          <>
+            <button
+              type="button"
+              className="accountbtn"
+              onClick={() => setAccountOpen(true)}
+              aria-label={`Аккаунт: ${user.display_name}`}
+              title={`${user.display_name} · ${user.email}`}
+            >
+              <UserRound size={15} aria-hidden="true" />
+              <span className="accountbtn__name">{user.display_name}</span>
+            </button>
+            <button
+              type="button"
+              className="iconbtn account-quick-logout"
+              onClick={() => void handleQuickLogout()}
+              disabled={logoutPending}
+              aria-busy={logoutPending}
+              aria-label={logoutPending ? 'Выходим…' : 'Выйти из аккаунта'}
+              title={logoutPending ? 'Выходим…' : 'Выйти'}
+            >
+              {logoutPending ? (
+                <LoaderCircle size={17} className="spin" aria-hidden="true" />
+              ) : (
+                <LogOut size={17} aria-hidden="true" />
+              )}
+            </button>
+          </>
+        )}
         <button
           type="button"
           className={`iconbtn ${leftOpen ? 'is-active' : ''}`}
@@ -100,6 +167,7 @@ export function TopBar() {
           {theme === 'day' ? <Moon size={17} aria-hidden="true" /> : <Sun size={17} aria-hidden="true" />}
         </button>
       </div>
+      <AccountDialog open={accountOpen} onClose={closeAccount} />
     </header>
   );
 }

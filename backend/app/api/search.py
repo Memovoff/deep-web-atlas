@@ -6,14 +6,14 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from ..models import Workspace
+from ..services.authz import accessible_workspace_ids, require_workspace_read
 from ..services.search import (
     SearchNotConfigured,
     SearchProviderError,
     search_nodes,
     web_search,
 )
-from .deps import RedisDep, SessionDep, SettingsDep
+from .deps import CurrentUserDep, RedisDep, SessionDep, SettingsDep
 from .graph import VALID_NODE_TYPES, _parse_types
 
 router = APIRouter(prefix="/api", tags=["search"])
@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api", tags=["search"])
 @router.get("/search")
 async def search_atlas(
     session: SessionDep,
+    user: CurrentUserDep,
     q: str = "",
     mode: str = "global",
     workspace_id: str | None = None,
@@ -30,13 +31,13 @@ async def search_atlas(
 ) -> dict[str, Any]:
     if mode not in {"global", "local"}:
         raise HTTPException(status_code=422, detail="Режим должен быть global или local")
-    workspace: Workspace | None = None
+    workspace_ids: list[str] | None = None
     if mode == "local":
         if not workspace_id:
             raise HTTPException(status_code=422, detail="Для локального поиска нужен workspace_id")
-        workspace = await session.get(Workspace, workspace_id)
-        if workspace is None:
-            raise HTTPException(status_code=404, detail="Исследование не найдено")
+        await require_workspace_read(session, workspace_id, user)
+    else:
+        workspace_ids = await accessible_workspace_ids(session, user, include_demo=False)
     node_types = _parse_types(types, VALID_NODE_TYPES, "types")
     query = q.strip()
     if not query:
@@ -54,6 +55,7 @@ async def search_atlas(
         query,
         mode=mode,
         workspace_id=workspace_id if mode == "local" else None,
+        workspace_ids=workspace_ids,
         node_types=sorted(node_types) if node_types else None,
         limit=limit_value,
     )
@@ -73,8 +75,13 @@ async def search_atlas(
 
 @router.get("/search/web")
 async def search_web_suggestions(
-    settings: SettingsDep, redis: RedisDep, q: str = "", limit: int = 8
+    settings: SettingsDep,
+    redis: RedisDep,
+    user: CurrentUserDep,
+    q: str = "",
+    limit: int = 8,
 ) -> dict[str, Any]:
+    del user  # authenticated, no workspace data involved
     query = q.strip()
     if not query:
         raise HTTPException(status_code=422, detail="Введите поисковый запрос")

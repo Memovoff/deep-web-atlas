@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, api } from './client';
+import {
+  ApiError,
+  api,
+  setCsrfToken,
+  setUnauthorizedHandler,
+} from './client';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -10,6 +15,8 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 describe('edge API workspace context', () => {
   afterEach(() => {
+    setCsrfToken(null);
+    setUnauthorizedHandler(null);
     vi.unstubAllGlobals();
   });
 
@@ -53,5 +60,58 @@ describe('edge API workspace context', () => {
       status: 422,
       message: 'Для связи нужен workspace_id',
     });
+  });
+});
+
+describe('authentication API client', () => {
+  afterEach(() => {
+    setCsrfToken(null);
+    setUnauthorizedHandler(null);
+    vi.unstubAllGlobals();
+  });
+
+  it('sends cookies, adds X-CSRF-Token on mutations and keeps GET free of it', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse({ user: { id: 'u1' }, csrf_token: 'token-2' }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    setCsrfToken('token-1');
+
+    await api.workspaces();
+    await api.login({ email: 'a@example.test', password: 'password123' });
+    await api.createWorkspace({ title: 'Secure' });
+    await api.logout();
+
+    const getInit = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(getInit.credentials).toBe('include');
+    expect((getInit.headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined();
+    const loginInit = fetchMock.mock.calls[1][1] as RequestInit;
+    expect((loginInit.headers as Record<string, string>)['X-CSRF-Token']).toBe('token-1');
+    const createInit = fetchMock.mock.calls[2][1] as RequestInit;
+    expect(createInit.method).toBe('POST');
+    expect((createInit.headers as Record<string, string>)['X-CSRF-Token']).toBe('token-1');
+    const logoutInit = fetchMock.mock.calls[3][1] as RequestInit;
+    expect(logoutInit.method).toBe('POST');
+  });
+
+  it('calls the unauthorized handler only for protected endpoints', async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Неверный email или пароль' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Требуется вход' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Требуется вход' }, 401));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(api.login({ email: 'a@example.test', password: 'badpassword' })).rejects.toBeInstanceOf(
+      ApiError,
+    );
+    expect(handler).not.toHaveBeenCalled();
+    await expect(api.workspaces()).rejects.toMatchObject({ status: 401 });
+    expect(handler).toHaveBeenCalledTimes(1);
+    await expect(api.authMe()).rejects.toMatchObject({ status: 401 });
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 });

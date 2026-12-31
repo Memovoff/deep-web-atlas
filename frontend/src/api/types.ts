@@ -115,6 +115,40 @@ export interface WorkspaceStats {
   collections: number;
 }
 
+export type WorkspaceRole = 'viewer' | 'member' | 'admin' | 'owner';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  display_name: string;
+  created_at: string | null;
+  last_login_at: string | null;
+}
+
+export interface AuthSessionResponse {
+  user: AuthUser;
+  csrf_token: string;
+  session_expires_at: string | null;
+  registration_enabled: boolean;
+}
+
+export interface AuthSessionInfo {
+  id: string;
+  created_at: string | null;
+  last_seen_at: string | null;
+  expires_at: string | null;
+  current: boolean;
+}
+
+export interface WorkspaceMember {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: WorkspaceRole;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
 export interface Workspace {
   id: string;
   title: string;
@@ -123,6 +157,7 @@ export interface Workspace {
   seed_url: string | null;
   status: string;
   is_demo: boolean;
+  role: WorkspaceRole;
   tags: string[];
   created_at: string | null;
   updated_at: string | null;

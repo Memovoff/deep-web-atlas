@@ -48,6 +48,7 @@ from ..models import (
     WorkspaceNode,
     utcnow,
 )
+from .authz import authorize_job_execution, lock_workspace_for_authorization
 from .graph import (
     ensure_edge,
     ensure_node,
@@ -578,6 +579,13 @@ class CrawlManager:
     async def _prepare_worker(self, job_id: str) -> str:
         """Claim job ownership with a lease. Returns claimed/paused/terminal/busy."""
         async with self.session_factory() as session:
+            workspace_id = await session.scalar(select(CrawlJob.workspace_id).where(CrawlJob.id == job_id))
+            if workspace_id is None:
+                await session.rollback()
+                return "terminal"
+            # Shared workspace -> job/child lock order: a concurrent membership
+            # revocation is serialized with the authorization check and claim.
+            await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
             snapshot = await session.get(CrawlJob, job_id)
             if snapshot is None or snapshot.status in TERMINAL_JOB_STATUSES:
                 return "terminal"
@@ -594,6 +602,10 @@ class CrawlManager:
                 if latest.status == JobStatus.PAUSED.value:
                     return "paused"
                 return "busy"
+            allowed, reason = await authorize_job_execution(session, claimed)
+            if not allowed:
+                await self._deny_unauthorized_job(session, claimed, reason)
+                return "unauthorized"
             # A new owner (or restart after crash) requeues a task that was RUNNING
             # when the previous lease was lost; committed outcomes are untouched.
             await session.execute(
@@ -614,17 +626,72 @@ class CrawlManager:
             await session.commit()
             return "claimed"
 
+    async def _deny_unauthorized_job(self, session: AsyncSession, job: CrawlJob, reason: str) -> None:
+        """Stop a job whose initiating user lost write access to the workspace."""
+        now = utcnow()
+        apply_job_status(
+            job,
+            JobStatus.FAILED.value,
+            now=now,
+            error="Доступ к исследованию отозван: выполнение обхода остановлено.",
+        )
+        job.finished_at = now
+        await session.execute(
+            update(CrawlTask)
+            .where(
+                CrawlTask.job_id == job.id,
+                CrawlTask.status.in_([TaskStatus.QUEUED.value, TaskStatus.RUNNING.value]),
+            )
+            .values(
+                status=TaskStatus.SKIPPED.value,
+                error="authorization_revoked",
+                processed_at=now,
+            )
+        )
+        await session.execute(delete(CrawlReservation).where(CrawlReservation.job_id == job.id))
+        add_event(
+            session,
+            job.id,
+            "job_authorization_revoked",
+            "Обход остановлен: у инициатора больше нет прав на изменение исследования.",
+            level="warning",
+            data={"reason": reason},
+        )
+        metrics.inc("crawls_finished_total")
+        await session.commit()
+        log_event(
+            logger,
+            "crawl_job_authorization_revoked",
+            level=logging.WARNING,
+            service="crawler",
+            crawl_job_id=job.id,
+            workspace_id=job.workspace_id,
+            result="denied",
+            reason=reason,
+        )
+
     async def _claim_next(self, job_id: str) -> TaskSnapshot | object | None:
         async with self.session_factory() as session:
-            # The conditional UPDATE is the first statement in the transaction:
-            # it renews our lease or (for resume/recovery) claims an unowned/expired
-            # job, while failing atomically if another worker owns a live lease.
+            workspace_id = await session.scalar(select(CrawlJob.workspace_id).where(CrawlJob.id == job_id))
+            if workspace_id is None:
+                await session.rollback()
+                return None
+            # Acquire the workspace authorization lock before the job lease
+            # update so revocation and task claiming cannot interleave.
+            await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+            # The conditional UPDATE renews our lease or (for resume/recovery)
+            # claims an unowned/expired job, while failing atomically if another
+            # worker owns a live lease.
             job = await claim_job_lease(session, job_id, self.worker_id, ttl_s=self.lease_ttl_s)
             if job is None:
                 await session.rollback()
                 latest = await session.get(CrawlJob, job_id)
                 if latest is not None and latest.status == JobStatus.PAUSED.value:
                     return _PAUSED
+                return None
+            allowed, reason = await authorize_job_execution(session, job)
+            if not allowed:
+                await self._deny_unauthorized_job(session, job, reason)
                 return None
             # We now own the job again/continuously: any task left RUNNING from
             # a rejected stale outcome or pre-lease crash must be retried.
@@ -1234,9 +1301,22 @@ class CrawlManager:
         return availability, freshness
 
     async def _apply_outcome(self, job_id: str, task_id: str, outcome: FetchOutcome) -> bool:
-        """Persist a fetched outcome only while this worker still owns the lease."""
+        """Persist a fetched outcome under the workspace authorization lock.
+
+        The workspace row lock is acquired before the lease guard and held until
+        commit, so a concurrent membership revocation either commits completely
+        before this transaction (the outcome is denied) or waits until after it
+        (the outcome was authorized before the revocation).
+        """
         try:
             async with self.session_factory() as session:
+                workspace_id = await session.scalar(
+                    select(CrawlJob.workspace_id).where(CrawlJob.id == job_id)
+                )
+                if workspace_id is None:
+                    await session.rollback()
+                    return False
+                await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
                 job = await guard_owned_lease(
                     session,
                     job_id,
@@ -1246,6 +1326,10 @@ class CrawlManager:
                 )
                 if job is None:
                     await session.rollback()
+                    return False
+                allowed, reason = await authorize_job_execution(session, job)
+                if not allowed:
+                    await self._deny_unauthorized_job(session, job, reason)
                     return False
                 await self._apply_outcome_in_session(session, job_id, task_id, outcome, job=job)
                 await session.commit()
@@ -1262,6 +1346,13 @@ class CrawlManager:
                 error_code=type(exc).__name__,
             )
             async with self.session_factory() as session:
+                workspace_id = await session.scalar(
+                    select(CrawlJob.workspace_id).where(CrawlJob.id == job_id)
+                )
+                if workspace_id is None:
+                    await session.rollback()
+                    return False
+                await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
                 job = await guard_owned_lease(
                     session,
                     job_id,
@@ -1271,6 +1362,10 @@ class CrawlManager:
                 )
                 if job is None:
                     await session.rollback()
+                    return False
+                allowed, reason = await authorize_job_execution(session, job)
+                if not allowed:
+                    await self._deny_unauthorized_job(session, job, reason)
                     return False
                 task = await session.get(CrawlTask, task_id)
                 if task is not None and job.status in {
@@ -1943,6 +2038,7 @@ async def create_crawl_job(
     max_pages_per_domain: int,
     follow_external: bool,
     request_delay_ms: int,
+    created_by_user_id: str | None = None,
 ) -> tuple[CrawlJob, CrawlTask]:
     normalized = normalize_url(url)
     site = safe_site(normalized)
@@ -1958,6 +2054,7 @@ async def create_crawl_job(
         max_pages_per_domain=min(max_pages_per_domain, max_pages),
         follow_external=follow_external,
         request_delay_ms=request_delay_ms,
+        created_by_user_id=created_by_user_id,
         config={
             "user_agent": settings.crawler_user_agent,
             "max_redirects": settings.crawler_max_redirects,

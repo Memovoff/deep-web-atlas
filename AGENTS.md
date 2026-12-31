@@ -8,7 +8,7 @@ DEEP WEB ATLAS — локальный исследовательский атл�
 дедупликация → граф с провенансом → интерактивная карта (Sigma.js). Интерфейс русскоязычный; код,
 идентификаторы и комментарии — на английском, пользовательские строки — на русском.
 
-Версия: `0.2.2` — Workspace Scope Finalization (база 0.2.0–0.2.1; тег MVP: `v0.1.0-mvp`).
+Версия: `0.3.0` — Security & Multi-user Isolation (база 0.2.0–0.2.2; тег MVP: `v0.1.0-mvp`).
 
 ## Стек и жёсткие ограничения
 
@@ -37,12 +37,14 @@ backend/app/
   models.py          SQLAlchemy: Workspace, Node, WorkspaceNode, Edge, Source, Page,
                      CrawlJob, CrawlTask, CrawlEvent, Note, Collection, CollectionItem,
                      ProviderConfig, LegacyPage, LegacyNodeSnapshot; 0.2.0: PageSnapshot,
-                     PageSnapshotLink, CrawlSchedule, EdgeReviewEvent, WorkerHeartbeat
+                     PageSnapshotLink, CrawlSchedule, EdgeReviewEvent, WorkerHeartbeat;
+                     0.3.0: User, UserSession, WorkspaceMember, InstanceState
   logging_setup.py   StructuredFormatter + log_event + LogRecordFactory-санитайзер секретов (JSON-строки)
   schemas.py         Pydantic-схемы запросов
-  enums.py           NodeType, EdgeType, VerificationStatus, JobStatus, TaskStatus, роли, методы
+  enums.py           NodeType, EdgeType, VerificationStatus, JobStatus, TaskStatus, WorkspaceRole, методы
   api/               system.py, workspaces.py, crawl.py, graph.py, search.py, ai.py, deps.py;
-                     0.2.0: history.py (снимки/сравнение), review.py (очередь/батч), schedules.py
+                     0.2.0: history.py (снимки/сравнение), review.py (очередь/батч), schedules.py;
+                     0.3.0: auth.py (register/login/logout/me/change-password/sessions), deps AuthDep/CSRF
   services/
     crawler.py       CrawlManager: постановка задач, воркер, пауза/резюм/отмена, персистенция;
                      условный GET, снимки, availability/freshness, метрики/логи
@@ -64,28 +66,35 @@ backend/app/
     leases.py        worker_id/lease_until: claim/guard/renew/recover/release (0.2.1)
     reservations.py  атомарная crawl_reservations + create_reserved_crawl_job (0.2.1)
     queue_recovery.py сверка БД↔Redis, восстановление lease, maintenance_loop (0.2.1)
+    passwords.py     Argon2id PasswordService, политика пароля (0.3.0)
+    auth.py          регистрация, сессии/токены/CSRF, одноразовое принятие legacy workspace (0.3.0)
+    authz.py         роли workspace, матрица прав, резолверы доступа, revalidation фоновых задач (0.3.0)
+    rate_limit.py    in-memory rate limiter auth-эндпоинтов (0.3.0)
   worker.py          python -m app.worker — потребитель Redis-очереди, lease/reconnect/heartbeat/requeue/ack
 backend/alembic/     env.py + versions/0001_initial_schema.py, 0002_workspace_isolated_pages.py,
-                     0003_reliability_history_review.py, 0004_reliability_hardening.py
-                     (исторические 0001–0003 не переписывать; 0004 — миграция 0.2.1; далее только новые)
+                     0003_reliability_history_review.py, 0004_reliability_hardening.py,
+                     0005_security_multiuser_isolation.py
+                     (исторические 0001–0004 не переписывать; 0005 — миграция 0.3.0; далее только новые)
 backend/scripts/     load_check.py — воспроизводимый HTTP load check (stdlib)
 backend/tests/       pytest (asyncio_mode=auto): API, юниты, краулер, AI, БД, reliability,
-                     migration_0002/0003/0004, secret_sanitization, leases_and_state, queue_reliability,
+                     migration_0002/0003/0004/0005, secret_sanitization, leases_and_state, queue_reliability,
                      reservations, scheduler_hardening, snapshot_workspace_isolation,
-                     edge_workspace_isolation (0.2.2), infra_integration (PostgreSQL/Redis по env)
+                     edge_workspace_isolation (0.2.2), auth/membership_roles/multi_user_isolation/
+                     authz_background (0.3.0), infra_integration (PostgreSQL/Redis по env)
 frontend/src/
-  App.tsx, main.tsx  каркас: TopBar, LeftPanel, MapPlate, RightPanel, BottomBar, Toasts
-  api/               client.ts (fetch-обёртка), types.ts
+  App.tsx, main.tsx  каркас: AuthScreen/загрузка сессии, TopBar, LeftPanel, MapPlate, RightPanel,
+                     BottomBar, Toasts; AccountDialog (смена пароля/выход/выход везде)
+  api/               client.ts (fetch-обёртка, credentials include, X-CSRF-Token), types.ts
   state/             AtlasContext.tsx — единое состояние (режим из URL, граф, mapView/mapGraph,
                      сравнение, обходы, расписания, review, заметки)
   lib/               labels.ts, format.ts, keys.ts, viewApi.ts, graphModel.ts (Sigma + FA2),
                      graphViews.ts (агрегация, Louvain, листья, compare overlay, highlight)
-  components/        TopBar, SearchBox, ScopeSwitch, LeftPanel + left/* (Research, Layers,
-                     Review, Compare, Journal), MapPlate, MapViewBar, GraphCanvas,
+  components/        AuthScreen, AccountDialog, TopBar, SearchBox, ScopeSwitch, LeftPanel + left/* (Research,
+                     Layers, Review, Compare, Journal), MapPlate, MapViewBar, GraphCanvas,
                      RightPanel + dossier/* (SnapshotHistory), BottomBar, SystemDialog, Toasts, ui.tsx
-  scripts/           a11y-audit.mjs — axe-core + Chrome CDP (1440/1024/390, overflow, console)
+  scripts/           a11y-audit.mjs — axe-core + Chrome CDP (1440/1024/390, overflow, console; login required)
   styles/            tokens.css, base.css, controls.css, layout.css, panels.css, dossier.css,
-                     graph.css, reliability.css
+                     graph.css, reliability.css, auth.css
 ```
 
 ## Команды
@@ -103,7 +112,7 @@ Backend (из `ATLAS/backend`; в PowerShell для читаемой кирил�
 .\.venv\Scripts\python.exe -m alembic upgrade head
 $env:ALEMBIC_DATABASE_URL="sqlite+aiosqlite:///./data/alembic_check.db"
 .\.venv\Scripts\python.exe -m alembic check
-.\.venv\Scripts\python.exe scripts\load_check.py --base-url http://127.0.0.1:8000 --workspace-id demo-atlas-workspace
+.\.venv\Scripts\python.exe scripts\load_check.py --base-url http://127.0.0.1:8000 --workspace-id demo-atlas-workspace --email smoke@example.test --password <password> --register
 ```
 
 Интеграционные тесты PostgreSQL/Redis (`tests/test_infra_integration.py`) запускаются при заданных
@@ -117,7 +126,7 @@ npm run dev          # Vite :5173, /api → 127.0.0.1:8000
 npm run typecheck    # tsc --noEmit
 npm run test         # vitest run (jsdom 29.1.1 + axe-core)
 npm run build        # tsc --noEmit && vite build → dist/
-npm run a11y         # axe-core через Chrome CDP (нужен собранный сервер и Chrome/CHROME_PATH)
+npm run a11y         # axe-core через Chrome CDP (нужен сервер, Chrome и ATLAS_A11Y_EMAIL/ATLAS_A11Y_PASSWORD)
 ```
 
 ## Инварианты, которые нельзя нарушать
@@ -226,6 +235,54 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
     заголовков; NULL-workspace связи в нём и в локальных edge-маршрутах не показываются. Frontend передаёт
     `workspace_id` в `edgeDetail`/`updateEdge`/`edgeReviewHistory` (локально — из маршрута, глобально — из
     выбранной `GraphEdge`) и сбрасывает досье/историю при смене исследования.
+18. **Аутентификация, сессии и CSRF (0.3.0).** Все `/api/*`, кроме `/api/health` и `/api/auth/register|login`
+    (и идемпотентного logout), требуют действующую cookie-сессию `atlas_session` (HttpOnly, SameSite=Lax,
+    Secure по `SESSION_COOKIE_SECURE`). Пароли — только Argon2id-хеши, сессионные токены — только SHA-256-хеши;
+    login даёт uniform 401 для неверного пароля/неизвестного/неактивного email; logout/logout-all/смена пароля
+    отзывают сессии; смена пароля ротирует cookie. Все небезопасные методы защищённых маршрутов требуют
+    `X-CSRF-Token` (domain-separated SHA-256 от raw session token, constant-time); CORS — только allowlist с
+    credentials, без wildcard (валидатор `Settings` отклоняет `*` и не-HTTP origins). Auth-эндпоинты имеют
+    in-memory rate limit (`429` + `Retry-After`), все `/api/*`
+    ответы — `Cache-Control: no-store`. Не логируйте пароли/токены/CSRF/cookie; санитайзер редактирует их.
+19. **RBAC и multi-user изоляция (0.3.0).** Роли workspace: `owner` (удаление workspace, назначение/снятие
+    владельцев/админов, всё остальное), `admin` (запись, метаданные workspace, управление member/viewer),
+    `member` (запись исследовательских данных), `viewer` (только чтение/экспорт). Централизованные резолверы —
+    `services/authz.py`; каждый workspace/id-маршрут обязан проверять членство и право: не-член → uniform 404,
+    недостаточно прав → 403, demo-мутация → 409 (demo — неявный read-only viewer; удаление/сброс только owner).
+    В workspace всегда ≥1 owner; изменения состава/ролей сериализуются общей блокировкой строки workspace
+    `lock_workspace_for_authorization` (PostgreSQL `SELECT ... FOR UPDATE` / SQLite write lock через `UPDATE
+    workspaces`; `fresh_transaction=True` закрывает предварительную read-транзакцию, чтобы SQLite не апгрейдил
+    старый WAL-снимок) с перепроверкой роли актора и owner_count в той же транзакции.
+    Глобальный граф/поиск/досье/attach видят только доступные пользователю
+    не-демо работы; legacy NULL-workspace строки недоступны; коллекции и экспорт фильтруют узлы по членству.
+    Единый порядок блокировок — workspace → дочерние строки (members; crawl_schedules/reservations/crawl_jobs;
+    crawl_tasks/snapshots/pages; notes/collections/collection_items/edges). `create_reserved_crawl_job` тоже
+    берёт workspace lock первой и под ней перепроверяет `created_by_user_id` (отзыв во время DNS/SSRF
+    `validate_target` → `403` без job/резервации); `PUT /schedule` после `validate_target` берёт lock,
+    перепроверяет право и перечитывает расписание. Все синхронные workspace-scoped write-маршруты
+    (workspace update/delete, demo seed/reset, notes create/update/delete, collections create/delete/items,
+    manual nodes/attach/edges, crawl start/rerun/pause/resume/cancel, schedules put/delete/run-now, review batch,
+    edge PATCH, members add/update/remove, AI save/apply) берут этот lock до финальной проверки/изменения и
+    держат до commit; id-only routes (notes/collections/jobs) сначала читают только `workspace_id` для выбора
+    lock, затем перезагружают ресурс с `populate_existing=True` и повторно проверяют существование,
+    членство, активность пользователя и право. `effective_workspace_role`/`resolve_workspace_access`/
+    `require_resource_workspace`/`authorize_workspace_actor` обновляют Workspace/User из БД, чтобы не
+    использовать stale ORM после `fresh_transaction`. Исключения: auth login/logout/logout-all/change-password/
+    sessions (уровень аккаунта/сессии, не workspace membership); register создаёт аккаунт/сессию, а
+    одноразовое принятие бесхозных workspace делает после `instance_state` claim под workspace lock каждого
+    workspace с повторной проверкой отсутствия участников; `POST /workspaces` (новая работа, отзывать нечего),
+    read-only GET и AI без save/apply; `GET /auth/me` обновляет только `last_seen_at`.
+    Worker перед prepare/claim и каждым task claim, после fetch и в ветке persist-ошибки; планировщик перед
+    перепроверкой/отключением/claim/обновлением ошибки; AI save/apply после ответа провайдера — все берут
+    этот workspace lock до перечитывания `created_by_user_id` (активный пользователь + право записи) и
+    держат его до commit. При отзыве, закоммиченном первым, фоновая/API операция видит новую роль и не пишет
+    пользовательские данные: отозванный job → `failed` + событие `job_authorization_revoked` и удаление
+    резервации без страниц/снимков, расписание → `disabled` без нового job, AI → `403` без note/рёбер,
+    заметки/коллекции/состояние job/расписание не меняются; при persistence-first отзыв ждёт commit. Legacy
+    null-инициатор допустим только в workspace без участников или с активным writer.
+    Первый зарегистрированный пользователь однократно принимает бесхозные workspace 0.2.x (включая demo)
+    через `instance_state`; последующие — только по приглашению. История и старые данные сохраняются,
+    `downgrade 0004` удаляет только auth-таблицы/поля инициаторов.
 
 ## Правила фронтенда
 
@@ -235,6 +292,18 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
   `fetchSnapshot`, `fetchSchedule`, `runComparison`, `fetchReviewQueue`, `submitReviewBatch`); детали/история/
   изменение связи (`edgeDetail`/`edgeReviewHistory`/`updateEdge`) всегда передают `workspace_id` (локально из
   маршрута, глобально из выбранной `GraphEdge.workspace_id`) и сбрасываются при смене scope.
+- Аутентификация (0.3.0): `App.tsx` до подтверждения `/api/auth/me` показывает загрузку, затем `AuthScreen`
+  (вход/регистрация) или приложение. `api/client.ts` передаёт `credentials: 'include'`, добавляет
+  `X-CSRF-Token` из памяти на небезопасные методы, при 401 на защищённом запросе вызывает обработчик контекста;
+  токен не хранится в localStorage. `AtlasContext` хранит `user/authLoading/authNotice/registrationEnabled`,
+  методы `login/registerUser/logout/logoutAll/changePassword`, роли (`workspaceRole`, `canWrite`, `canAdmin`,
+  `canDeleteWorkspace`); `logout`/`logoutAll` возвращают `LogoutResult` (`server_revoked`/`session_expired`/
+  `failed`): только подтверждённый серверный `204` или общий `401`-обработчик истёкшей сессии очищают все данные,
+  refs, sequence-счётчики, `authNotice` и `atlas.lastWorkspace`; при сетевой ошибке/`403` CSRF/`5xx` локальный
+  вход и данные сохраняются, показывается честная ошибка и доступен повтор. `AccountDialog` показывает
+  pending/disabled/`aria-busy`, ошибку `role=alert` и кнопку повтора для выхода и выхода на всех устройствах;
+  `TopBar` показывает pending и error toast. Эффекты данных зависят от `activeUserId`. `AccountDialog` также
+  меняет пароль; UI скрывает удаление/обходы для viewer/не-owner, но серверная проверка всегда обязательна.
 - Вкладки левой панели 0.2.0: «Исследования» (обход + расписание + повтор с параметрами), «Слои»
   (фильтры + доступный список того, что нарисовано на карте), «Проверка» (очередь, фильтры, пакетные
   действия), «Сравнение» (два обхода, группы различий, наложение на карту), «Журнал». На узких экранах
@@ -270,6 +339,11 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
   должны использовать локальный контекст. Легаси-таблицы (`legacy_pages`, `legacy_node_snapshots`) в API не
   отдаются.
 - Ошибки валидации Pydantic переводятся в понятные русские сообщения в `main.py`.
+- Аутентификация/авторизация (0.3.0): новые маршруты обязаны объявлять `CurrentUserDep`/`AuthDep` (кроме
+  публичного health/auth) и проверять workspace через `services/authz.py`; не добавляйте ручных обходов
+  `workspace_members`/demo-правил. Не возвращайте пароли/хеши/токены/CSRF в ответах и логах; для новых
+  auth-действий используйте `RateLimiter` и безопасные русские сообщения. При изменении моделей обновляйте
+  `alembic check`, `tests/test_migration_0005.py` и `SECURITY.md`/`DATA_MODEL.md`.
 - `DATE`/`DateTime`: в БД — naive UTC, в API — ISO-строка с `Z` (`iso_utc`).
 - Долгие операции не блокируют event loop: сеть и парсинг — асинхронно/в потоке; тяжёлый парсинг — см.
   `parser.py`.
@@ -297,8 +371,27 @@ npm run a11y         # axe-core через Chrome CDP (нужен собранн
   `test_snapshot_workspace_isolation.py`, `test_migration_0004.py`, плюс PG/Redis проверки в
   `test_infra_integration.py`. 0.2.2-тесты: `test_edge_workspace_isolation.py` (edge detail/history/PATCH,
   legacy NULL, global graph, batch/demo), регрессия resume-in-flight в `test_leases_and_state.py` и frontend
-  `src/api/client.test.ts`. CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis,
-  Alembic downgrade 0004/0003, frontend, smoke с load_check.py и a11y-audit.mjs, docker compose с проверкой
+  `src/api/client.test.ts`. 0.3.0-тесты: `test_auth.py` (Argon2id, cookie flags, CSRF, logout/смена пароля/
+  отзыв/expire, rate limit, uniform login, отсутствие секретов в логах), `test_membership_roles.py`
+  (owner/admin/member/viewer, последний owner, demo read-only/сброс, конкурентные owner-операции SQLite),
+  `test_multi_user_isolation.py` (A/B на всех маршрутах и id-only, attach, global scope, NULL legacy,
+  коллекции/экспорт), `test_authz_background.py` и Redis-тест в `test_infra_integration.py` (revalidation
+  worker/scheduler, отзыв во время fetch/validate_target, детерминированные lock-race тесты prepare/claim,
+  final persistence, scheduler claim и AI analyze/relations через события/отдельную DB-сессию; проверка
+  повторного `403` при отзыве во время `validate_target` для создания обхода; реальный PostgreSQL-тест
+  конкурентных owner-операций и сериализации фоновых записей с membership lock),
+  `test_api_write_locking.py` + `api_write_race.py` (notes update/delete, collection delete, item add/remove,
+  crawl pause/resume/cancel, schedule delete — revocation-first и mutation-first через события/отдельные DB
+  сессии; release lock после exception; stale ORM activity/workspace refresh; scheduler vs schedule delete;
+  run-now vs delete с rollback), `test_migration_0005.py`, обновлённые `test_security_headers.py`
+  (CORS/credentials/no-store/валидатор CORS), `test_ai.py` (revalidation после ответа провайдера и lock-race
+  analyze/relations). В `test_infra_integration.py` добавлен PostgreSQL-тест всех девяти API write-сценариев
+  (оба порядка) и release lock после exception. Frontend: `Auth.test.tsx` (logout/logout-all success,
+  network/CSRF/5xx error, retry, expired 401, pending states, axe) / `client.test.ts`. Существующие тесты
+  переведены на авто-аутентифицированный fixture с CSRF; добавлен `running_unsigned_client` для негативных
+  проверок.
+  CI: `.github/workflows/ci.yml` (backend 3.12/3.13 с сервисами Postgres/Redis, Alembic downgrade
+  0004/0003/0002, frontend, smoke с auth load_check.py и a11y-audit.mjs, docker compose с проверкой
   Redis volatile-lru/AOF и рестарта Redis).
 
 ## Особенности локальной среды (Windows)

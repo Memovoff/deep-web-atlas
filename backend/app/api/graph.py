@@ -20,11 +20,18 @@ from ..models import (
     Note,
     Page,
     Source,
+    User,
     Workspace,
     WorkspaceNode,
     utcnow,
 )
 from ..schemas import EdgeUpdate
+from ..services.authz import (
+    accessible_workspace_ids,
+    lock_workspace_for_authorization,
+    require_resource_workspace,
+    require_workspace_read,
+)
 from ..services.demo import DEMO_DISCLAIMER, DEMO_WORKSPACE_ID
 from ..services.export import COVERAGE_STATEMENT
 from ..services.graph import (
@@ -37,7 +44,7 @@ from ..services.graph import (
     page_public,
     safe_site,
 )
-from .deps import SessionDep, SettingsDep
+from .deps import CurrentUserDep, SessionDep, SettingsDep
 
 router = APIRouter(prefix="/api", tags=["graph"])
 
@@ -134,6 +141,7 @@ def _upgrade_primary(existing: dict[str, Any], edge: Edge) -> None:
 async def _build_graph(
     session: AsyncSession,
     settings: SettingsDep,
+    user: User,
     *,
     mode: str,
     workspace_id: str | None,
@@ -149,14 +157,13 @@ async def _build_graph(
     node_type_filter = _parse_types(node_types_param, VALID_NODE_TYPES, "node_types")
     edge_type_filter = _parse_types(edge_types_param, VALID_EDGE_TYPES, "edge_types")
     workspace: Workspace | None = None
+    accessible_ids: list[str] | None = None
     # Each scoped item: (public payload, role, tags).
     scoped: list[tuple[dict[str, Any], str | None, list[str]]] = []
     if mode == "local":
         if not workspace_id:
             raise HTTPException(status_code=422, detail="Для локального режима нужен workspace_id")
-        workspace = await session.get(Workspace, workspace_id)
-        if workspace is None:
-            raise HTTPException(status_code=404, detail="Исследование не найдено")
+        workspace, _role = await require_workspace_read(session, workspace_id, user)
         rows = (
             await session.execute(
                 select(Node, WorkspaceNode)
@@ -175,9 +182,22 @@ async def _build_graph(
             )
             scoped.append((payload, membership.role, list(membership.tags or [])))
     else:
-        nodes = (await session.scalars(select(Node).where(Node.is_demo.is_(False)))).all()
-        for node in nodes:
-            scoped.append((node_public(node), None, []))
+        accessible_ids = await accessible_workspace_ids(session, user, include_demo=False)
+        if accessible_ids:
+            nodes = (
+                await session.scalars(
+                    select(Node).where(
+                        Node.is_demo.is_(False),
+                        Node.id.in_(
+                            select(WorkspaceNode.node_id).where(
+                                WorkspaceNode.workspace_id.in_(accessible_ids)
+                            )
+                        ),
+                    )
+                )
+            ).all()
+            for node in nodes:
+                scoped.append((node_public(node), None, []))
 
     tokens = [token.casefold() for token in q.split() if token.strip()]
     filtered: list[tuple[dict[str, Any], str | None, list[str]]] = []
@@ -242,11 +262,13 @@ async def _build_graph(
     )
     if mode == "local" and workspace is not None:
         edge_stmt = edge_stmt.where(Edge.workspace_id == workspace.id)
-    else:
+    elif accessible_ids:
         edge_stmt = edge_stmt.where(
-            Edge.workspace_id.is_not(None),
+            Edge.workspace_id.in_(accessible_ids),
             Edge.workspace_id != DEMO_WORKSPACE_ID,
         )
+    else:
+        edge_stmt = edge_stmt.where(Edge.id.is_(None))
     if edge_type_filter:
         edge_stmt = edge_stmt.where(Edge.type.in_(edge_type_filter))
     if not include_rejected:
@@ -394,12 +416,15 @@ async def _build_graph(
                 CrawlJob.status == "completed",
             )
         )
-    else:
+    elif accessible_ids:
         last_crawl = await session.scalar(
-            select(func.max(CrawlJob.finished_at))
-            .join(Workspace, Workspace.id == CrawlJob.workspace_id)
-            .where(Workspace.is_demo.is_(False), CrawlJob.status == "completed")
+            select(func.max(CrawlJob.finished_at)).where(
+                CrawlJob.workspace_id.in_(accessible_ids),
+                CrawlJob.status == "completed",
+            )
         )
+    else:
+        last_crawl = None
 
     return {
         "mode": mode,
@@ -438,6 +463,7 @@ async def _build_graph(
 async def get_graph(
     session: SessionDep,
     settings: SettingsDep,
+    user: CurrentUserDep,
     mode: str = "global",
     workspace_id: str | None = None,
     node_types: str | None = None,
@@ -450,6 +476,7 @@ async def get_graph(
     return await _build_graph(
         session,
         settings,
+        user,
         mode=mode,
         workspace_id=workspace_id,
         node_types_param=node_types,
@@ -472,6 +499,7 @@ async def _node_summary(session: AsyncSession, node_id: str) -> dict[str, Any] |
 async def get_node_detail(
     node_id: str,
     session: SessionDep,
+    user: CurrentUserDep,
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
     node = await session.get(Node, node_id)
@@ -483,16 +511,33 @@ async def get_node_detail(
     collections: list[dict[str, Any]] = []
     membership: WorkspaceNode | None = None
     page: Page | None = None
+    accessible_ids: list[str] = []
     if workspace_id:
-        workspace = await session.get(Workspace, workspace_id)
-        if workspace is None:
-            raise HTTPException(status_code=404, detail="Исследование не найдено")
+        workspace, _ws_role = await require_workspace_read(
+            session, workspace_id, user, not_found_detail="Узел не найден"
+        )
         membership = await session.scalar(
             select(WorkspaceNode).where(
                 WorkspaceNode.workspace_id == workspace_id,
                 WorkspaceNode.node_id == node.id,
             )
         )
+        if membership is None:
+            accessible_ids = await accessible_workspace_ids(session, user, include_demo=True)
+            visible_elsewhere = (
+                await session.scalar(
+                    select(WorkspaceNode.node_id)
+                    .where(
+                        WorkspaceNode.node_id == node.id,
+                        WorkspaceNode.workspace_id.in_(accessible_ids),
+                    )
+                    .limit(1)
+                )
+                if accessible_ids
+                else None
+            )
+            if visible_elsewhere is None:
+                raise HTTPException(status_code=404, detail="Узел не найден")
         role = membership.role if membership else None
         page = await session.scalar(
             select(Page).where(Page.workspace_id == workspace_id, Page.node_id == node.id)
@@ -528,6 +573,22 @@ async def get_node_detail(
             {"id": collection.id, "name": collection.name, "is_default": collection.is_default}
             for collection in collection_rows
         ]
+    else:
+        accessible_ids = await accessible_workspace_ids(session, user, include_demo=False)
+        visible_anywhere = (
+            await session.scalar(
+                select(WorkspaceNode.node_id)
+                .where(
+                    WorkspaceNode.node_id == node.id,
+                    WorkspaceNode.workspace_id.in_(accessible_ids),
+                )
+                .limit(1)
+            )
+            if accessible_ids
+            else None
+        )
+        if visible_anywhere is None:
+            raise HTTPException(status_code=404, detail="Узел не найден")
 
     page_payload = page_public(page) if page is not None else None
     public_node = node_public(
@@ -537,14 +598,19 @@ async def get_node_detail(
         local=bool(workspace_id),
     )
 
-    source_stmt = select(Source).where(Source.node_id == node.id)
     if workspace_id:
         # Strictly the selected workspace: legacy sources without an owner are
         # not borrowed into a research.
-        source_stmt = source_stmt.where(Source.workspace_id == workspace_id)
+        source_stmt = (
+            select(Source)
+            .where(Source.node_id == node.id, Source.workspace_id == workspace_id)
+            .order_by(Source.retrieved_at.desc())
+        )
+        sources_rows = (await session.scalars(source_stmt)).all()
     else:
-        source_stmt = source_stmt.where(Source.workspace_id.is_(None))
-    sources_rows = (await session.scalars(source_stmt.order_by(Source.retrieved_at.desc()))).all()
+        # Global mode carries only global identity/provenance; workspace-local
+        # sources (and NULL-workspace legacy rows) are never exposed there.
+        sources_rows = []
     sources = [
         {
             "id": source.id,
@@ -582,7 +648,10 @@ async def get_node_detail(
             await session.execute(
                 select(WorkspaceNode, Workspace)
                 .join(Workspace, Workspace.id == WorkspaceNode.workspace_id)
-                .where(WorkspaceNode.node_id == node.id)
+                .where(
+                    WorkspaceNode.node_id == node.id,
+                    Workspace.id.in_(accessible_ids),
+                )
                 .order_by(Workspace.is_demo.asc(), Workspace.title.asc())
             )
         ).all()
@@ -599,10 +668,8 @@ async def get_node_detail(
     edge_stmt = select(Edge).where(or_(Edge.from_node_id == node.id, Edge.to_node_id == node.id))
     if workspace_id:
         edge_stmt = edge_stmt.where(Edge.workspace_id == workspace_id)
-    elif not node.is_demo:
-        edge_stmt = edge_stmt.where(Edge.workspace_id.is_not(None), Edge.workspace_id != DEMO_WORKSPACE_ID)
     else:
-        edge_stmt = edge_stmt.where(Edge.workspace_id.is_not(None))
+        edge_stmt = edge_stmt.where(Edge.workspace_id.in_(accessible_ids))
     edges_raw = (await session.scalars(edge_stmt)).all()
     other_ids = {
         (edge.to_node_id if edge.from_node_id == node.id else edge.from_node_id) for edge in edges_raw
@@ -690,23 +757,22 @@ async def _load_scoped_edge(session: AsyncSession, edge_id: str, workspace_id: s
     return edge
 
 
-async def _load_scoped_workspace_or_404(session: AsyncSession, workspace_id: str) -> Workspace:
-    workspace = await session.get(Workspace, workspace_id)
-    if workspace is None:
-        # Only reachable with corrupted FK data; keep the same 404 as a missing edge.
-        raise HTTPException(status_code=404, detail="Связь не найдена")
-    return workspace
-
-
 @router.get("/edges/{edge_id}")
 async def get_edge_detail(
     edge_id: str,
     session: SessionDep,
+    user: CurrentUserDep,
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
     scope_id = _require_edge_workspace(workspace_id)
+    workspace, _role = await require_resource_workspace(
+        session,
+        scope_id,
+        user,
+        not_found_detail="Связь не найдена",
+        permission="read",
+    )
     edge = await _load_scoped_edge(session, edge_id, scope_id)
-    workspace = await _load_scoped_workspace_or_404(session, scope_id)
     from_node = await session.get(Node, edge.from_node_id)
     to_node = await session.get(Node, edge.to_node_id)
     if from_node is None or to_node is None:
@@ -765,16 +831,21 @@ async def update_edge(
     edge_id: str,
     body: EdgeUpdate,
     session: SessionDep,
+    user: CurrentUserDep,
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
     scope_id = _require_edge_workspace(workspace_id)
+    await lock_workspace_for_authorization(session, scope_id, fresh_transaction=True)
+    workspace, _role = await require_resource_workspace(
+        session,
+        scope_id,
+        user,
+        not_found_detail="Связь не найдена",
+        permission="write",
+        demo_blocked=True,
+        demo_detail="Демо-исследование доступно только для просмотра. Создайте новое исследование.",
+    )
     edge = await _load_scoped_edge(session, edge_id, scope_id)
-    workspace = await _load_scoped_workspace_or_404(session, scope_id)
-    if workspace.is_demo:
-        raise HTTPException(
-            status_code=409,
-            detail="Демо-исследование доступно только для просмотра. Создайте новое исследование.",
-        )
     from ..services.review import apply_edge_review
 
     apply_edge_review(
@@ -794,9 +865,17 @@ async def update_edge(
 async def get_edge_review_history(
     edge_id: str,
     session: SessionDep,
+    user: CurrentUserDep,
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
     scope_id = _require_edge_workspace(workspace_id)
+    await require_resource_workspace(
+        session,
+        scope_id,
+        user,
+        not_found_detail="Связь не найдена",
+        permission="read",
+    )
     edge = await _load_scoped_edge(session, edge_id, scope_id)
     rows = (
         await session.scalars(

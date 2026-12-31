@@ -14,6 +14,10 @@ from .graph import node_public
 from .urls import InvalidURL, normalize_url
 
 
+def _global_nodes_for_workspaces(workspace_ids: list[str]):  # type: ignore[no-untyped-def]
+    return select(WorkspaceNode.node_id).where(WorkspaceNode.workspace_id.in_(workspace_ids))
+
+
 class SearchNotConfigured(Exception):
     pass
 
@@ -28,6 +32,7 @@ async def search_nodes(
     *,
     mode: str,
     workspace_id: str | None = None,
+    workspace_ids: list[str] | None = None,
     node_types: list[str] | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
@@ -65,7 +70,11 @@ async def search_nodes(
             page_text = (page.text_excerpt or "") if page is not None else ""
             entries.append((payload, page_text))
     else:
+        if workspace_ids is not None and not workspace_ids:
+            return []
         stmt = select(Node).where(Node.is_demo.is_(False))
+        if workspace_ids is not None:
+            stmt = stmt.where(Node.id.in_(_global_nodes_for_workspaces(workspace_ids)))
         if node_types:
             stmt = stmt.where(Node.type.in_(node_types))
         stmt = stmt.order_by(Node.updated_at.desc(), Node.id.asc()).limit(3000)

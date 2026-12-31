@@ -1,7 +1,7 @@
 # Модель данных DEEP WEB ATLAS
 
-Версия схемы: **0.2.2** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
-`0003_reliability_history_review` → `0004_reliability_hardening`; 0.2.2 не требует новой миграции;
+Версия схемы: **0.3.0** (миграции Alembic `0001_initial_schema` → `0002_workspace_isolated_pages` →
+`0003_reliability_history_review` → `0004_reliability_hardening` → `0005_security_multiuser_isolation`;
 исторические `0001`–`0004` не изменяются).
 СУБД: PostgreSQL (основной режим) / SQLite (локальный режим и тесты). Схема — SQLAlchemy 2
 (`backend/app/models.py`). Все идентификаторы — UUID-строки (36 символов), кроме автоинкрементного
@@ -10,6 +10,10 @@
 ## 1. Общая картина
 
 ```text
+User 1──* UserSession (token_hash SHA-256, expires_at, revoked_at)
+User 1──* WorkspaceMember *──1 Workspace (role: owner/admin/member/viewer)
+InstanceState (singleton) — однократное принятие бесхозных workspace первым пользователем
+
 Workspace 1──* WorkspaceNode *──1 Node
     │                              ├──* Page (workspace-scoped, PK: workspace_id + node_id)
     │                              ├──* Source (workspace-scoped)
@@ -75,8 +79,8 @@ LegacyPage, LegacyNodeSnapshot — архив записей 0.1.0 без док
 
 ## 3. Таблицы
 
-Всего в метаданных SQLAlchemy **21 таблица**: 19 рабочих/служебных (включая `provider_configs`, 5 новых
-таблиц 0.2.0 и `crawl_reservations` 0.2.1) и 2 legacy-архива.
+Всего в метаданных SQLAlchemy **25 таблиц**: 23 рабочих/служебных (включая `provider_configs`, 5 новых
+таблиц 0.2.0, `crawl_reservations` 0.2.1, 4 таблицы 0.3.0) и 2 legacy-архива.
 
 ### 3.1 `workspaces`
 | Поле | Тип | Примечание |
@@ -186,7 +190,9 @@ availability_status)`. Это отдельные от `verification_status` по
   `error`, `config` (у повторов `trigger=rerun`, `rerun_of`; у расписаний `trigger=schedule|schedule_manual`,
   `schedule_id`), даты; с 0.2.1 — `enqueued_at`/`queue_error` (результат постановки в Redis-очередь; ошибка
   санитизируется), `worker_id`/`lease_until` (владелец и срок lease; индексы `ix_crawl_jobs_status_lease`
-  `(status, lease_until)` и `ix_crawl_jobs_worker_id`). Не более одного активного/приостановленного задания
+  `(status, lease_until)` и `ix_crawl_jobs_worker_id`); с 0.3.0 — `created_by_user_id` (nullable FK →
+  `users.id` SET NULL, индекс `ix_crawl_jobs_created_by_user_id`) для повторной проверки прав инициатора
+  worker'ом. Не более одного активного/приостановленного задания
   на рабочую область обеспечивается атомарной `crawl_reservations` (API, rerun, run-now, планировщик).
 - **`crawl_tasks`**: `job_id` (FK CASCADE), URL/normalized/url_hash/domain/depth/parent_url/status/error,
   даты; уникальность `(job_id, url_hash)`, индексы `(job_id, status)`, `(job_id, domain)`.
@@ -214,6 +220,28 @@ availability_status)`. Это отдельные от `verification_status` по
 
 ### 3.10 `provider_configs`
 Служебная таблица настроек провайдеров (без изменений).
+
+### 3.10.1 `users`, `sessions`, `workspace_members`, `instance_state` (0.3.0)
+
+- **`users`**: `id` String(36) PK, `email` String(320) UNIQUE (`uq_users_email`, хранится в lower-case),
+  `display_name` String(120), `password_hash` String(255) (Argon2id-строка, не пароль), `is_active` Boolean,
+  `created_at`/`updated_at`, `last_login_at`, `password_changed_at`. Пароль никогда не сериализуется в API.
+- **`sessions`**: `id` String(36) PK, `user_id` FK → `users.id` CASCADE (индекс `ix_sessions_user_id`),
+  `token_hash` String(64) UNIQUE (`uq_sessions_token_hash`) — SHA-256 сырого cookie-токена, не сам токен;
+  `created_at`, `last_seen_at`, `expires_at` (индекс `ix_sessions_expires_at`), `revoked_at` (NULL — активна).
+  Сырой токен живёт только в HttpOnly-cookie; CSRF-токен выводится из него domain-separated SHA-256 и в БД не
+  хранится.
+- **`workspace_members`**: составной PK `(workspace_id, user_id)`, FK CASCADE на `workspaces.id`/`users.id`,
+  `role` String(24) (`owner`/`admin`/`member`/`viewer`), `created_at`/`updated_at`, индекс
+  `ix_workspace_members_user_id`. В workspace всегда должен оставаться минимум один `owner` (проверяется
+  сервисом). Явная запись отсутствует только у демо-workspace для не-владельца — неявный `viewer`.
+- **`instance_state`**: singleton `id` Integer PK (строка `id=1`), `legacy_claimed_by_user_id` nullable FK →
+  `users.id` SET NULL, `legacy_claimed_at`, `updated_at`. Атомарный однократный захват первым
+  зарегистрированным пользователем всех workspace без записей `workspace_members` (включая demo) для
+  сохранения данных 0.2.x; `workspace_id = NULL` legacy-строки не затрагиваются.
+
+`crawl_schedules.created_by_user_id` (nullable FK → `users.id` SET NULL, индекс
+`ix_crawl_schedules_created_by_user_id`) хранит инициатора расписания для revalidation планировщиком.
 
 ### 3.11 `page_snapshots` (0.2.0) — неизменяемая история наблюдений
 Снимок принадлежит рабочей области, узлу, заданию обхода и задаче: FK `workspace_id`, `node_id`,
@@ -319,8 +347,18 @@ CASCADE, UNIQUE), `created_at`. Одна строка на workspace гаран�
     одного задания на расписание (условный захват строки).
 12. `edge_review_events.action_type` фиксирует `created_ai_hypothesis` при создании AI-гипотезы; исходный
     `detection_method`/происхождение не перезаписываются проверками.
+13. **Сессии и пароли (0.3.0):** хранятся только Argon2id-хеши паролей и SHA-256-хеши сессионных токенов;
+    удаление пользователя каскадно удаляет его сессии и членство, `created_by_user_id` заданий/расписаний
+    становится NULL. Просроченные/отозванные сессии не проходят аутентификацию.
+14. **Членство и роли (0.3.0):** доступ к workspace/его данным есть только у записи `workspace_members`
+    (роль по матрице `authz.py`, demo — неявный read-only viewer). Удаление последнего `owner`/понижение его
+    роли запрещено (409); `workspace_id = NULL` legacy-коллекции/связи/источники и сиротские узлы не отдаются
+    API. Первый пользователь однократно получает бесхозные workspace через `instance_state`.
+15. **Инициаторы фоновых задач (0.3.0):** `CrawlJob.created_by_user_id`/`CrawlSchedule.created_by_user_id`
+    указывают пользователя для revalidation перед claim/тиком; непривязанные legacy-задачи допустимы только
+    в workspace без участников или с активным writer.
 
-## 6. Миграции 0.1.x → 0.2.2
+## 6. Миграции 0.1.x → 0.3.0
 
 ### 6.1 0.1.0 → 0.1.1 (`0002_workspace_isolated_pages`)
 
@@ -382,6 +420,20 @@ CASCADE, UNIQUE), `created_at`. Одна строка на workspace гаран�
   переписываются и не удаляются.
 - Меняется только контракт API (обязательный `workspace_id` у edge detail/history/PATCH), поэтому
   downgrade/upgrade не требуется.
+
+### 6.5 0.2.2 → 0.3.0 (`0005_security_multiuser_isolation`)
+
+- Создаёт `users`, `sessions` (с индексами/уникальностью), `workspace_members`, `instance_state` (с начальной
+  singleton-строкой `id=1`) и добавляет nullable `created_by_user_id` с FK SET NULL/индексами в `crawl_jobs` и
+  `crawl_schedules` (SQLite — через batch recreate, PostgreSQL — обычный ALTER).
+- Все существующие строки 0.2.x сохраняются; старые задания/расписания получают NULL-инициатора, старые
+  коллекции/связи/источники с `workspace_id = NULL` остаются NULL и недоступны API. Пользователи/членство не
+  создаются миграцией: первый зарегистрированный пользователь однократно принимает workspace без участников
+  (включая demo) через `instance_state`, чтобы сохранить локальные данные.
+- `downgrade 0004` удаляет только auth-таблицы и колонки инициаторов, сохраняя все остальные таблицы/строки;
+  повторный `upgrade head` создаёт схему заново. Проверено `tests/test_migration_0005.py` (SQLite:
+  `0004` с данными → `head` → `check` → приложение/первый-пользователь → `downgrade 0004` → `upgrade head`) и
+  в CI на PostgreSQL 17.
 
 ## 7. Примеры (сокращённо)
 

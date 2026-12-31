@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..config import Settings
 from ..logging_setup import log_event, redact_text
 from ..models import CrawlJob, CrawlSchedule, Workspace, utcnow
+from .authz import authorize_schedule_execution, lock_workspace_for_authorization
 from .crawler import CrawlManager, create_crawl_job
 from .job_state import ACTIVE_JOB_STATUSES
 from .metrics import metrics
@@ -29,6 +30,10 @@ from .reservations import (
 )
 
 logger = logging.getLogger("atlas.scheduler")
+
+_SCHEDULE_AUTH_REVOKED_MESSAGE = (
+    "Расписание отключено: у инициатора больше нет прав на изменение исследования."
+)
 
 
 class ScheduleValidationError(ValueError):
@@ -46,6 +51,27 @@ def validate_timezone(name: str) -> str:
 
 def next_run_at(now: datetime, interval_minutes: int) -> datetime:
     return now + timedelta(minutes=max(1, interval_minutes))
+
+
+async def _lock_schedule_workspace(
+    session: AsyncSession, schedule_id: str, workspace_id: str
+) -> tuple[CrawlSchedule | None, Workspace | None]:
+    """Acquire the workspace authorization lock before reading schedule state.
+
+    All scheduler writes follow the shared workspace -> child-row lock order so
+    membership revocation and scheduler state changes are strictly serialized.
+    """
+    await lock_workspace_for_authorization(session, workspace_id, fresh_transaction=True)
+    schedule = await session.get(CrawlSchedule, schedule_id)
+    workspace = await session.get(Workspace, workspace_id)
+    return schedule, workspace
+
+
+def _mark_schedule_revoked(schedule: CrawlSchedule, moment: datetime) -> None:
+    schedule.enabled = False
+    schedule.status = "disabled"
+    schedule.last_error = _SCHEDULE_AUTH_REVOKED_MESSAGE
+    schedule.updated_at = moment
 
 
 async def run_due_schedules(
@@ -75,6 +101,8 @@ async def run_due_schedules(
     started: list[str] = []
     for schedule_id in due_ids:
         # Validate the target outside the claim transaction (DNS/SSRF checks).
+        denied_reason: str | None = None
+        workspace_id = ""
         async with session_factory() as lookup_session:
             schedule = await lookup_session.get(CrawlSchedule, schedule_id)
             workspace = (
@@ -87,35 +115,79 @@ async def run_due_schedules(
             root_url = schedule.root_url
             workspace_id = schedule.workspace_id
             interval_minutes = schedule.interval_minutes
-            active_job = await lookup_session.scalar(
-                select(CrawlJob.id)
-                .where(
-                    CrawlJob.workspace_id == workspace_id,
-                    CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
-                )
-                .limit(1)
+            allowed, denied_reason_value = await authorize_schedule_execution(
+                lookup_session, schedule, workspace
             )
-            if active_job:
-                # Never overlap crawls in one workspace; leave the schedule due
-                # so it runs after the active job finishes.
-                continue
+            if not allowed:
+                denied_reason = denied_reason_value
+            else:
+                active_job = await lookup_session.scalar(
+                    select(CrawlJob.id)
+                    .where(
+                        CrawlJob.workspace_id == workspace_id,
+                        CrawlJob.status.in_(ACTIVE_JOB_STATUSES),
+                    )
+                    .limit(1)
+                )
+                if active_job:
+                    # Never overlap crawls in one workspace; leave the schedule due
+                    # so it runs after the active job finishes.
+                    continue
+        if denied_reason is not None:
+            async with session_factory() as session:
+                schedule, workspace = await _lock_schedule_workspace(session, schedule_id, workspace_id)
+                if schedule is None or workspace is None or workspace.is_demo or not schedule.enabled:
+                    await session.rollback()
+                    continue
+                allowed_now, reason_now = await authorize_schedule_execution(session, schedule, workspace)
+                if allowed_now:
+                    await session.rollback()
+                    continue
+                _mark_schedule_revoked(schedule, moment)
+                await session.commit()
+                log_event(
+                    logger,
+                    "schedule_authorization_revoked",
+                    level=logging.WARNING,
+                    service="scheduler",
+                    crawl_schedule_id=schedule_id,
+                    workspace_id=workspace_id,
+                    result="disabled",
+                    reason=reason_now,
+                )
+            continue
         try:
             await manager.validate_target(root_url)
         except Exception as exc:  # invalid URL / private target / DNS error
             async with session_factory() as session:
-                await session.execute(
-                    update(CrawlSchedule)
-                    .where(
-                        CrawlSchedule.id == schedule_id,
-                        CrawlSchedule.enabled.is_(True),
-                        CrawlSchedule.next_run_at <= moment,
+                schedule, workspace = await _lock_schedule_workspace(session, schedule_id, workspace_id)
+                if (
+                    schedule is None
+                    or workspace is None
+                    or workspace.is_demo
+                    or not schedule.enabled
+                    or schedule.next_run_at > moment
+                ):
+                    await session.rollback()
+                    continue
+                allowed_now, reason_now = await authorize_schedule_execution(session, schedule, workspace)
+                if not allowed_now:
+                    _mark_schedule_revoked(schedule, moment)
+                    await session.commit()
+                    log_event(
+                        logger,
+                        "schedule_authorization_revoked",
+                        level=logging.WARNING,
+                        service="scheduler",
+                        crawl_schedule_id=schedule_id,
+                        workspace_id=workspace_id,
+                        result="disabled",
+                        reason=reason_now,
                     )
-                    .values(
-                        next_run_at=next_run_at(moment, interval_minutes),
-                        last_error=redact_text(f"Цель расписания отклонена проверкой: {exc}")[:1000],
-                        updated_at=moment,
-                    )
-                )
+                    continue
+                schedule.next_run_at = next_run_at(moment, interval_minutes)
+                schedule.last_error = redact_text(f"Цель расписания отклонена проверкой: {exc}")[:1000]
+                schedule.updated_at = moment
                 await session.commit()
             log_event(
                 logger,
@@ -131,9 +203,30 @@ async def run_due_schedules(
         next_moment = next_run_at(moment, interval_minutes)
         job_id: str | None = None
         async with session_factory() as session:
-            # Start the transaction with the conditional claim itself: this
-            # acquires the SQLite write lock / PostgreSQL row lock before any
-            # read and prevents two schedulers from dispatching the same run.
+            # Shared lock order: workspace authorization row lock first, then
+            # the schedule claim, reservation and CrawlJob in one transaction.
+            schedule, workspace = await _lock_schedule_workspace(session, schedule_id, workspace_id)
+            if schedule is None or workspace is None or workspace.is_demo:
+                await session.rollback()
+                continue
+            if not schedule.enabled or schedule.next_run_at > moment:
+                await session.rollback()
+                continue
+            allowed, denied_reason = await authorize_schedule_execution(session, schedule, workspace)
+            if not allowed:
+                _mark_schedule_revoked(schedule, moment)
+                await session.commit()
+                log_event(
+                    logger,
+                    "schedule_authorization_revoked",
+                    level=logging.WARNING,
+                    service="scheduler",
+                    crawl_schedule_id=schedule_id,
+                    workspace_id=workspace_id,
+                    result="disabled",
+                    reason=denied_reason,
+                )
+                continue
             claim = await session.execute(
                 update(CrawlSchedule)
                 .where(
@@ -152,11 +245,6 @@ async def run_due_schedules(
             if int(claim.rowcount or 0) != 1:
                 await session.rollback()
                 continue
-            schedule = await session.get(CrawlSchedule, schedule_id)
-            workspace = await session.get(Workspace, workspace_id)
-            if schedule is None or workspace is None or workspace.is_demo:
-                await session.rollback()
-                continue
             try:
                 # Shared reservation mechanism with the manual API: unique per
                 # workspace and checked against any legacy active CrawlJob.
@@ -171,6 +259,7 @@ async def run_due_schedules(
                     max_pages_per_domain=min(schedule.max_pages_per_domain, schedule.max_pages),
                     follow_external=schedule.follow_external,
                     request_delay_ms=schedule.request_delay_ms,
+                    created_by_user_id=schedule.created_by_user_id,
                 )
                 reservation.job_id = job.id
             except CrawlConflictError:
@@ -181,16 +270,33 @@ async def run_due_schedules(
             except Exception as exc:
                 await session.rollback()
                 async with session_factory() as error_session:
-                    await error_session.execute(
-                        update(CrawlSchedule)
-                        .where(CrawlSchedule.id == schedule_id)
-                        .values(
-                            next_run_at=next_moment,
-                            last_error=redact_text(f"Не удалось создать обход: {exc}")[:1000],
-                            updated_at=moment,
-                        )
+                    error_schedule, error_workspace = await _lock_schedule_workspace(
+                        error_session, schedule_id, workspace_id
                     )
-                    await error_session.commit()
+                    if error_schedule is None or error_workspace is None or error_workspace.is_demo:
+                        await error_session.rollback()
+                    else:
+                        error_allowed, error_reason = await authorize_schedule_execution(
+                            error_session, error_schedule, error_workspace
+                        )
+                        if not error_allowed:
+                            _mark_schedule_revoked(error_schedule, moment)
+                        else:
+                            error_schedule.next_run_at = next_moment
+                            error_schedule.last_error = redact_text(f"Не удалось создать обход: {exc}")[:1000]
+                            error_schedule.updated_at = moment
+                        await error_session.commit()
+                        if not error_allowed:
+                            log_event(
+                                logger,
+                                "schedule_authorization_revoked",
+                                level=logging.WARNING,
+                                service="scheduler",
+                                crawl_schedule_id=schedule_id,
+                                workspace_id=workspace_id,
+                                result="disabled",
+                                reason=error_reason,
+                            )
                 log_event(
                     logger,
                     "schedule_job_create_failed",

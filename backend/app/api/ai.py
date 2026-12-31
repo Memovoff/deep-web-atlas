@@ -6,10 +6,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from ..models import Workspace
 from ..schemas import AIAnalyzeRequest, AIRelationsRequest
 from ..services.ai import AIError
-from .deps import AIDep, SessionDep
+from ..services.authz import require_workspace_read, require_workspace_write
+from .deps import AIDep, CurrentUserDep, SessionDep
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
@@ -20,23 +20,25 @@ DEMO_AI_BLOCK = (
 
 
 @router.get("/status")
-async def ai_status(ai: AIDep) -> dict[str, Any]:
+async def ai_status(ai: AIDep, user: CurrentUserDep) -> dict[str, Any]:
+    del user
     return ai.status()
 
 
 @router.post("/analyze")
-async def ai_analyze(body: AIAnalyzeRequest, session: SessionDep, ai: AIDep) -> dict[str, Any]:
+async def ai_analyze(
+    body: AIAnalyzeRequest, session: SessionDep, ai: AIDep, user: CurrentUserDep
+) -> dict[str, Any]:
     if body.save_note:
-        workspace = await session.get(Workspace, body.workspace_id)
-        if workspace is None:
-            raise HTTPException(status_code=404, detail="Исследование не найдено")
-        if workspace.is_demo:
-            raise HTTPException(status_code=409, detail=DEMO_AI_BLOCK)
+        await require_workspace_write(session, body.workspace_id, user, demo_detail=DEMO_AI_BLOCK)
+    else:
+        await require_workspace_read(session, body.workspace_id, user)
     try:
         return await ai.analyze_node(
             session,
             body.workspace_id,
             body.node_id,
+            actor_user_id=user.id,
             save_note=body.save_note,
         )
     except AIError as exc:
@@ -44,18 +46,19 @@ async def ai_analyze(body: AIAnalyzeRequest, session: SessionDep, ai: AIDep) -> 
 
 
 @router.post("/relations")
-async def ai_relations(body: AIRelationsRequest, session: SessionDep, ai: AIDep) -> dict[str, Any]:
+async def ai_relations(
+    body: AIRelationsRequest, session: SessionDep, ai: AIDep, user: CurrentUserDep
+) -> dict[str, Any]:
     if body.apply:
-        workspace = await session.get(Workspace, body.workspace_id)
-        if workspace is None:
-            raise HTTPException(status_code=404, detail="Исследование не найдено")
-        if workspace.is_demo:
-            raise HTTPException(status_code=409, detail=DEMO_AI_BLOCK)
+        await require_workspace_write(session, body.workspace_id, user, demo_detail=DEMO_AI_BLOCK)
+    else:
+        await require_workspace_read(session, body.workspace_id, user)
     try:
         return await ai.suggest_relations(
             session,
             body.workspace_id,
             body.node_id,
+            actor_user_id=user.id,
             apply=body.apply,
         )
     except AIError as exc:

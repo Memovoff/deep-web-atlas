@@ -1,6 +1,6 @@
 # Архитектура DEEP WEB ATLAS
 
-Версия: `0.2.2` — Workspace Scope Finalization (база 0.2.0–0.2.1; ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
+Версия: `0.3.0` — Security & Multi-user Isolation (база 0.2.0–0.2.2; ветка `main`; тег MVP `v0.1.0-mvp`). Стиль — **модульный монолит**: один backend-процесс
 (API + сервисы) и один frontend (SPA), с возможностью вынести обработчик обхода в отдельный процесс через
 Redis-очередь. Микросервисы не используются: для локального исследовательского инструмента их
 эксплуатационная цена выше пользы.
@@ -18,13 +18,15 @@ Redis-очередь. Микросервисы не используются: д
 ┌────────────────────────────── FastAPI (app.main:create_app) ─────────────────────────────┐
 │ api/system  api/workspaces  api/crawl  api/graph  api/search  api/ai                     │
 │ api/history (снимки, сравнение)  api/review (очередь, батч)  api/schedules              │
+│ api/auth (register/login/logout/me/password/sessions; cookie-сессии, CSRF) (0.3.0)     │
 │                                                                                          │
 │ services: crawler ──► network (SafeFetcher) ──► robots ──► parser (selectolax/trafilatura)│
 │           graph (ensure_*, провенанс)   search (граф + brave/tavily)   ai (OpenAI-compat) │
 │           demo (синтетический набор)    export (JSON/MD)               redis_bridge      │
 │           review (EdgeReviewEvent)      scheduler (due-тики)           heartbeat/metrics │
 │           leases / reservations / queue_recovery / job_state (0.2.1)                     │
-│           logging_setup (JSON-логи с redaction)                                          │
+│           auth / passwords (Argon2id) / authz (RBAC) / rate_limit (0.3.0)                │
+│           logging_setup (JSON-логи с redaction, включая csrf/session/password)           │
 └───────────┬──────────────────────────────┬───────────────────────────────┬──────────────┘
             │ SQLAlchemy async             │ Redis (опционально)           │ HTTPX (сеть)
             ▼                              ▼                               ▼
@@ -244,6 +246,56 @@ workspace (`409`) и пишет событие с workspace связи; чужа
 связи, в локальном — из маршрута `/w/:workspaceId`; ключ досье включает этот контекст, при смене
 исследования выбор/досье/история сбрасываются.
 
+### 2.4.4 Security & Multi-user Isolation (0.3.0)
+
+**Модель.** `User` → `WorkspaceMember(role)` → данные `Workspace` (`WorkspaceNode`, `Page`, `Source`, `Edge`,
+`Note`, `Collection`, `CrawlJob`, `CrawlSchedule`, `PageSnapshot`, `EdgeReviewEvent`). Роли: `owner` (полный
+контроль, удаление workspace, управление владельцами/админами), `admin` (запись, метаданные, управление
+member/viewer), `member` (запись исследовательских данных), `viewer` (чтение/экспорт). Последний owner не может
+быть понижен/удалён; demo имеет неявного viewer для всех аутентифицированных, сброс/удаление — только owner.
+
+**API аутентификации (`app/api/auth.py`).** `POST /api/auth/register|login|logout|logout-all|change-password`,
+`GET /api/auth/me|sessions`, `DELETE /api/auth/sessions/{id}`. Пароли — Argon2id через
+`services/passwords.py` (плюс dummy-проверка для неизвестного email), сессии — случайный opaque-токен в
+HttpOnly/SameSite=Lax cookie (`atlas_session`), в БД только SHA-256-хеш, срок/отзыв; смена пароля отзывает все
+сессии и выдаёт новую. CSRF-токен = domain-separated SHA-256 raw session token, требуется в `X-CSRF-Token` для
+всех небезопасных методов через `AuthDep`; CORS — allowlist + credentials без wildcard. `RateLimiter`
+(in-memory) ограничивает register/login/change-password; ошибки 401/409/429 безопасны; все `/api/*` ответы
+получают no-store. `services/auth.py` также реализует атомарное одноразовое принятие бесхозных workspace 0.2.x
+первым зарегистрированным пользователем через `instance_state`.
+
+**Авторизация (`services/authz.py`).** Единая матрица прав и резолверы `resolve_workspace_access`,
+`require_workspace_read/write/admin/owner`, `require_resource_workspace`, `accessible_workspaces/ids`,
+`authorize_job_execution`, `authorize_schedule_execution`. Все API-маршруты (кроме health/auth) объявляют
+`CurrentUserDep`; workspace-scoped и id-only маршруты проверяют членство и право до доступа к данным: не-член →
+uniform 404, нехватка прав → 403, demo-мутация → 409. Глобальные граф/поиск/досье строятся только по
+доступным пользователю не-демо workspace; `attach` разрешён только для уже видимого узла; коллекции
+фильтруют узлы по членству; legacy `workspace_id = NULL` не отдаются. `worker.py`/`CrawlManager`
+(`_prepare_worker`, `_claim_next`, `_apply_outcome`) и `scheduler.py` повторно проверяют инициатора
+(`created_by_user_id`) и активного writer; при отзыве job → `failed` + `job_authorization_revoked` + очистка
+резервации, расписание → `disabled`. Redis несёт только job_id и не является источником прав.
+
+**Сериализация прав и записи (0.3.0).** Общий `lock_workspace_for_authorization` берёт строку workspace
+(PostgreSQL `SELECT ... FOR UPDATE`, SQLite write lock через `UPDATE workspaces`) и удерживается до commit;
+порядок блокировок — workspace → дочерние строки. `fresh_transaction=True` закрывает предварительную
+read-транзакцию (важно для SQLite WAL), после чего ресурс перезагружается с `populate_existing=True`, а
+резолверы `authz` обновляют Workspace/User из БД. Все синхронные workspace-scoped write-маршруты
+(workspace update/delete, demo seed/reset, notes create/update/delete, collections create/delete/items,
+manual nodes/attach/edges, crawl start/rerun/pause/resume/cancel, schedules put/delete/run-now, review batch,
+edge PATCH, members add/update/remove, AI save/apply) проходят этот протокол; id-only маршруты сначала
+читают только `workspace_id`, затем берут lock, перезагружают ресурс и повторно авторизуют. Ошибка после
+взятия lock закрывает сессию с rollback. Исключения — `login/logout/logout-all/change-password/sessions`
+(уровень аккаунта/сессий) и `POST /workspaces` (новая работа без существующего членства); `register`
+выполняет одноразовое принятие бесхозных workspace после `instance_state` claim под workspace lock каждого
+workspace, read-only запросы не пишут, а `GET /auth/me` обновляет только `last_seen_at`. `run_schedule_now`
+откатывает создание job, если расписание удалено под блокировкой.
+Подробности и остаточные риски — в [SECURITY.md](SECURITY.md).
+
+**Миграция `0005_security_multiuser_isolation`.** Создаёт `users`, `sessions`, `workspace_members`,
+`instance_state`, добавляет nullable `created_by_user_id` (FK SET NULL) в `crawl_jobs`/`crawl_schedules`;
+данные 0.2.x сохраняются, downgrade 0004 удаляет только auth-таблицы/колонки. Подробности —
+[DATA_MODEL.md](DATA_MODEL.md), [SECURITY.md](SECURITY.md).
+
 ### 2.5 Сервис графа (`app/services/graph.py`)
 
 - `ensure_node` / `ensure_edge` / `ensure_workspace_node` / `ensure_source` — идемпотентные upsert-примитивы
@@ -445,7 +497,14 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   `mapHighlight`, `comparison` (`runComparison`/`clearComparison`), производный `mapGraph`
   (`computeMapGraph(graph, mapView, comparison)`), методы повтора (`rerunCrawl`), расписания
   (`fetchSchedule/saveSchedule/deleteSchedule/runScheduleNow`), проверки (`fetchReviewQueue/submitReviewBatch`),
-  истории (`fetchNodeHistory/fetchSnapshot`). При смене scope/режима карты наложение сравнения сбрасывается;
+  истории (`fetchNodeHistory/fetchSnapshot`). В 0.3.0 добавлены `user/authLoading/authNotice/registrationEnabled`,
+  `login/registerUser/logout/logoutAll/changePassword`, роли/права (`workspaceRole/canWrite/canAdmin/
+  canDeleteWorkspace`), App показывает `AuthScreen` до подтверждения `/api/auth/me`, `api/client.ts` шлёт
+  `credentials: 'include'` и `X-CSRF-Token` из памяти, при 401 очищает пользовательские данные и показывает
+  вход; logout/смена пользователя сбрасывают все коллекции/досье/refs/localStorage `atlas.lastWorkspace`.
+  `TopBar` содержит `AccountDialog` (смена пароля, выход, выход везде) и компактный выход; UI скрывает
+  удаление/обходы для viewer/не-owner, но серверная проверка остаётся единственным источником истины.
+  При смене scope/режима карты наложение сравнения сбрасывается;
   ответы сравнения привязаны к workspace. В 0.2.2 `edgeDetail`/`updateEdge`/`edgeReviewHistory` получают
   `workspace_id` (локально — из маршрута, глобально — из `GraphEdge.workspace_id` выбранной связи), а
   `Selection`/`detailKey` для связи включают этот контекст, поэтому смена исследования не показывает старое
@@ -569,7 +628,7 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
   проверки на машине с Docker; в 0.2.0 добавлены реальные интеграционные тесты PostgreSQL/Redis
   (`tests/test_infra_integration.py`, запускаются в CI с сервисами `postgres:17-alpine` и `redis:8-alpine`).
 - **CI (`.github/workflows/ci.yml`):** backend (Python 3.12/3.13, ruff, bandit, pip-audit, Alembic
-  upgrade/check/downgrade 0002/upgrade на PostgreSQL, pytest с реальными PG/Redis), frontend (Node 22,
+  upgrade/check/downgrade 0004/0003/0002/upgrade на PostgreSQL, pytest с реальными PG/Redis), frontend (Node 22,
   typecheck, vitest+axe, build, npm audit), smoke (собранный SPA + SQLite: `backend/scripts/load_check.py`
   и браузерный `frontend/scripts/a11y-audit.mjs` через Chrome DevTools Protocol + axe-core на 1440/1024/390),
   docker (`docker compose config` с проверкой loopback-привязки `127.0.0.1` для default/`API_PORT`, build,
@@ -598,12 +657,17 @@ word_count, links, meta)`. Извлечение: selectolax (Lexbor) для `<ti
 | Lease-владение заданием + `crawl_reservations` (0.2.1) | один активный обход на workspace и один владелец задания при любом числе воркеров/реплик; восстановление только после истечения lease | lease требует синхронизации часов процессов; при долгом событийном цикле lease может истечь, задание будет переобработано идемпотентно (снимок уникален по job+task) |
 | Redis `volatile-lru` + `PERSIST` + сверка БД↔Redis (0.2.1) | очередь не вытесняется кэшем; потеря Redis не теряет `CrawlJob` | требуется периодическая сверка (интервал `QUEUE_RECONCILE_INTERVAL_S`); простой Redis в Redis-режиме деградирует health и задерживает выдачу, но не теряет задания |
 | Edge API строго по `(edge_id, workspace_id)` (0.2.2) | единый контракт с остальными workspace-API; чужие/неизвестные id неразличимы (404), глобальный граф остаётся merged-представлением без локальных заголовков | legacy-связи с `workspace_id=NULL` не имеют исследования и недоступны в локальных edge-маршрутах/глобальном графе; внешним клиентам нужен `?workspace_id=` |
+| Cookie-сессии + CSRF-header + Argon2id + RBAC (0.3.0) | HttpOnly-cookie защищает токен от JS/XSS-чтения, CSRF-токен выводится из сессии без дополнительного секрета в БД; один authz-слой для всех API | нужен TLS/Secure-cookie вне loopback; нет MFA/email-reset; rate limit в памяти процесса; участники приглашаются только из уже зарегистрированных аккаунтов |
+| Первый пользователь принимает бесхозные workspace 0.2.x (0.3.0) | сохраняет локальные данные при обновлении без ручного SQL; singleton `instance_state` делает принятие атомарным | на общей установке первый зарегистрировавшийся получает все старые работы — регистрируйте первого владельца до открытия доступа |
 
 ## 6. Известные ограничения архитектуры
 
-- Нет аутентификации/авторизации и мультипользовательской изоляции — инструмент локальный. Изоляция
-  `workspace_id` в 0.1.1 — это семантика данных (один API-порт не должен смешивать исследования), а не
-  разграничение прав: любой, кто достучался до API, может выбирать workspace по id.
+- В 0.3.0 добавлены аутентификация, сессии, CSRF, RBAC и multi-user изоляция, однако нет встроенного TLS,
+  подтверждения email/восстановления пароля/MFA, глобального администратора и удаления аккаунта; rate limit
+  auth-эндпоинтов хранится в памяти одного процесса API. Прямой доступ к БД/`.env`/процессу обходит
+  приложение; первый зарегистрированный пользователь получает бесхозные workspace 0.2.x. Demo-workspace
+  намеренно общий read-only для всех аутентифицированных. Для внешнего развёртывания нужны HTTPS reverse-proxy,
+  `SESSION_COOKIE_SECURE=true`, резервное копирование и внешний лимит запросов (см. SECURITY.md).
 - История снимков хранится полностью (ограничение `SNAPSHOT_RETENTION_MAX_PER_PAGE=0` — только задел
   политики, автоочистки нет); откат `Page` к старому снимку не предусмотрен; `PageSnapshot` растёт с каждым
   обходом. Автоматического удаления исторических узлов/рёбер нет.

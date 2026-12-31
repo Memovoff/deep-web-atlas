@@ -59,6 +59,20 @@ services:
       SCHEDULER_POLL_S: "15"
       WORKER_HEARTBEAT_INTERVAL_S: "5"
       WORKER_HEARTBEAT_TIMEOUT_S: "30"
+      # --- 0.3.0 authentication and multi-user isolation ---
+      ALLOW_REGISTRATION: "${ALLOW_REGISTRATION:-true}"
+      SESSION_COOKIE_NAME: "${SESSION_COOKIE_NAME:-atlas_session}"
+      # Default false for plain-HTTP loopback; set true behind HTTPS/TLS.
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-false}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
+      AUTH_RATE_LIMIT_ENABLED: "${AUTH_RATE_LIMIT_ENABLED:-true}"
+      AUTH_RATE_LIMIT_WINDOW_S: "${AUTH_RATE_LIMIT_WINDOW_S:-300}"
+      AUTH_LOGIN_MAX_ATTEMPTS: "${AUTH_LOGIN_MAX_ATTEMPTS:-10}"
+      AUTH_REGISTER_MAX_ATTEMPTS: "${AUTH_REGISTER_MAX_ATTEMPTS:-5}"
+      AUTH_PASSWORD_MAX_ATTEMPTS: "${AUTH_PASSWORD_MAX_ATTEMPTS:-5}"
+      ARGON2_TIME_COST: "${ARGON2_TIME_COST:-2}"
+      ARGON2_MEMORY_COST_KIB: "${ARGON2_MEMORY_COST_KIB:-19456}"
+      ARGON2_PARALLELISM: "${ARGON2_PARALLELISM:-1}"
       # --- Optional integrations (empty = disabled, base product works) ---
       CORS_ORIGINS: ""
       AI_BASE_URL: "${AI_BASE_URL:-https://api.openai.com/v1}"
@@ -67,9 +81,11 @@ services:
       SEARCH_PROVIDER: "${SEARCH_PROVIDER:-}"
       SEARCH_API_KEY: "${SEARCH_API_KEY:-}"
     ports:
-      # Local-only publish: the API has no authentication, so bind to host
-      # loopback by default. Inside the Compose network app still listens on
-      # 0.0.0.0:8000 for the worker, SPA and container healthcheck.
+      # Local-only publish by default (API has authentication/RBAC, but local
+      # plain HTTP does not use Secure cookies). Use an HTTPS reverse proxy and
+      # SESSION_COOKIE_SECURE=true before publishing beyond host loopback.
+      # Inside the Compose network app still listens on 0.0.0.0:8000 for the
+      # worker, SPA and container healthcheck.
       - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
       postgres:

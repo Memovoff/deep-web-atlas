@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func, select
 
 from .api import ai as ai_router
+from .api import auth as auth_router
 from .api import crawl as crawl_router
 from .api import graph as graph_router
 from .api import history as history_router
@@ -34,11 +35,13 @@ from .services.crawler import CrawlManager
 from .services.demo import seed_demo
 from .services.metrics import metrics
 from .services.network import SafeFetcher
+from .services.passwords import PasswordService
 from .services.queue_recovery import (
     maintenance_loop,
     recover_inline_jobs_on_startup,
     recover_worker_queue_state,
 )
+from .services.rate_limit import RateLimiter
 from .services.redis_bridge import RedisBridge
 from .services.scheduler import scheduler_loop
 
@@ -186,13 +189,15 @@ def create_app(
     app.state.crawl_manager = None
     app.state.redis = None
     app.state.ai = AIService(app_settings, transport=ai_transport)
+    app.state.password_service = PasswordService(app_settings)
+    app.state.rate_limiter = RateLimiter()
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=app_settings.cors_origin_list,
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Accept", "Content-Type", "X-CSRF-Token"],
     )
 
     @app.middleware("http")
@@ -202,13 +207,18 @@ def create_app(
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
         path = request.url.path
+        if path.startswith("/api"):
+            response.headers.setdefault("Cache-Control", "no-store")
+            response.headers.setdefault("Pragma", "no-cache")
         # Swagger/ReDoc load their own assets from a CDN; the product UI does not need them.
         if not (path.startswith("/docs") or path.startswith("/redoc") or path == "/openapi.json"):
             response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         return response
 
     app.include_router(system_router.router)
+    app.include_router(auth_router.router)
     app.include_router(workspaces_router.router)
     app.include_router(crawl_router.router)
     app.include_router(graph_router.router)

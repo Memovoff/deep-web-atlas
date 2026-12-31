@@ -10,8 +10,10 @@ import {
   type ReactNode,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ApiError, api } from '../api/client';
+import { ApiError, api, setCsrfToken, setUnauthorizedHandler } from '../api/client';
 import type {
+  AuthSessionResponse,
+  AuthUser,
   Collection,
   CompareResponse,
   CrawlCreate,
@@ -36,6 +38,7 @@ import type {
   SystemInfo,
   Theme,
   Workspace,
+  WorkspaceRole,
 } from '../api/types';
 import { computeMapGraph } from '../lib/graphViews';
 import { edgeKey } from '../lib/keys';
@@ -80,7 +83,53 @@ export interface ToastMessage {
   message: string;
 }
 
+export interface LogoutResult {
+  status: 'server_revoked' | 'session_expired' | 'failed';
+  message?: string;
+}
+
+function logoutFailureMessage(error: unknown, scope: 'current' | 'all'): string {
+  const all = scope === 'all';
+  const unsupported = all
+    ? 'Выход на всех устройствах не выполнен: сервер вернул ошибку'
+    : 'Выход не выполнен: сервер вернул ошибку';
+  const notRevoked = all
+    ? 'Сессии на сервере не отозваны. Повторите попытку.'
+    : 'Сессия на сервере не отозвана. Повторите попытку.';
+  if (error instanceof ApiError) {
+    if (error.status === 0) {
+      return all
+        ? 'Выход на всех устройствах не подтверждён: нет связи с сервером. Сессии на сервере могут оставаться активными. Проверьте соединение и повторите попытку.'
+        : 'Выход не подтверждён: нет связи с сервером. Сессия на сервере может оставаться активной. Проверьте соединение и повторите попытку.';
+    }
+    if (error.status === 403) {
+      return all
+        ? 'Выход на всех устройствах не выполнен: сервер отклонил запрос (CSRF-токен). Сессии на сервере не отозваны. Повторите попытку или обновите страницу.'
+        : 'Выход не выполнен: сервер отклонил запрос (CSRF-токен). Сессия на сервере не отозвана. Повторите попытку или обновите страницу.';
+    }
+    return `${unsupported} ${error.status}. ${notRevoked}`;
+  }
+  return all
+    ? 'Выход на всех устройствах не подтверждён: запрос не доставлен. Сессии на сервере могут оставаться активными. Проверьте соединение и повторите попытку.'
+    : 'Выход не подтверждён: запрос не доставлен. Сессия на сервере может оставаться активной. Проверьте соединение и повторите попытку.';
+}
+
 interface AtlasContextValue {
+  // authentication & session state
+  user: AuthUser | null;
+  authLoading: boolean;
+  authNotice: string | null;
+  registrationEnabled: boolean;
+  login: (input: { email: string; password: string }) => Promise<void>;
+  registerUser: (input: { email: string; display_name: string; password: string }) => Promise<void>;
+  logout: () => Promise<LogoutResult>;
+  logoutAll: () => Promise<LogoutResult>;
+  changePassword: (input: { current_password: string; new_password: string }) => Promise<void>;
+  clearAuthNotice: () => void;
+  workspaceRole: WorkspaceRole | null;
+  canWrite: boolean;
+  canAdmin: boolean;
+  canDeleteWorkspace: boolean;
   // system & navigation
   system: SystemInfo | null;
   systemError: string | null;
@@ -230,6 +279,13 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const mode: Mode = workspaceId ? 'local' : 'global';
   const scopeKey = `${mode}:${workspaceId ?? ''}`;
 
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [registrationEnabled, setRegistrationEnabled] = useState(true);
+  const authSeq = useRef(0);
+  const activeUserId = authUser?.id ?? null;
+
   const [system, setSystem] = useState<SystemInfo | null>(null);
   const [systemError, setSystemError] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -376,11 +432,6 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
     }
   }, [notify]);
 
-  useEffect(() => {
-    void refreshSystem();
-    void refreshWorkspaces();
-  }, [refreshSystem, refreshWorkspaces]);
-
   const refreshGraph = useCallback(() => setGraphVersion((value) => value + 1), []);
 
   const clearComparison = useCallback(() => {
@@ -422,6 +473,11 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
 
   // ------------------------------------------------------------- graph loading
   useEffect(() => {
+    if (!activeUserId) {
+      graphSeq.current += 1;
+      setGraphState({ scopeKey: '', data: null, loading: false, error: null });
+      return;
+    }
     const seq = ++graphSeq.current;
     setGraphState((previous) => ({
       scopeKey,
@@ -457,11 +513,12 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
           error: errorMessage(error, 'Не удалось построить граф'),
         });
       });
-  }, [scopeKey, mode, workspaceId, filters, groupByDomain, graphVersion]);
+  }, [scopeKey, mode, workspaceId, filters, groupByDomain, graphVersion, activeUserId]);
 
   // Reset selection & panels when the research scope changes.
   const previousScope = useRef<string>('');
   useEffect(() => {
+    if (!activeUserId) return;
     if (previousScope.current === scopeKey) return;
     previousScope.current = scopeKey;
     setSelection(null);
@@ -488,11 +545,15 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
         // ignore
       }
     }
-  }, [scopeKey, workspaceId]);
+  }, [scopeKey, workspaceId, activeUserId]);
 
   // ------------------------------------------------------------ workspace data
   const workspaceSeq = useRef(0);
   useEffect(() => {
+    if (!activeUserId) {
+      workspaceSeq.current += 1;
+      return;
+    }
     if (mode !== 'local' || !workspaceId) return;
     const seq = ++workspaceSeq.current;
     (async () => {
@@ -519,15 +580,174 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
         // Workspace may not exist yet (404); the graph error state explains it.
       }
     })();
-  }, [mode, workspaceId, graphVersion]);
+  }, [mode, workspaceId, graphVersion, activeUserId]);
 
   // ------------------------------------------------------------------ crawling
   const finishedJobsHandled = useRef<Set<string>>(new Set());
   const activeJobId =
     activeJob && ACTIVE_JOB_STATUSES.has(activeJob.status) ? activeJob.id : null;
 
+  const resetDataState = useCallback(() => {
+    graphSeq.current += 1;
+    workspaceSeq.current += 1;
+    detailSeq.current += 1;
+    previousScope.current = '';
+    finishedJobsHandled.current.clear();
+    setSystem(null);
+    setSystemError(null);
+    setWorkspaces([]);
+    setWorkspacesLoading(true);
+    setGraphState({ scopeKey: '', data: null, loading: false, error: null });
+    setFilters(DEFAULT_FILTERS);
+    setGroupByDomain(false);
+    setMapViewState('normal');
+    setMapHighlight('');
+    setComparisonState({ workspaceId: '', data: null, loading: false, error: null });
+    setSelection(null);
+    setHistory([]);
+    setDetailState({ key: '', nodeDetail: null, edgeDetail: null, loading: false, error: null });
+    setJobs([]);
+    setActiveJob(null);
+    setNotes([]);
+    setCollections([]);
+    setCrawlPrefill(null);
+    setToasts([]);
+    setLastWorkspaceId(null);
+    try {
+      window.localStorage.removeItem('atlas.lastWorkspace');
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
+
+  const applyAuthSession = useCallback((data: AuthSessionResponse) => {
+    setCsrfToken(data.csrf_token);
+    setRegistrationEnabled(data.registration_enabled);
+    setAuthUser(data.user);
+    setAuthLoading(false);
+    setAuthNotice(null);
+  }, []);
+
   useEffect(() => {
-    if (!activeJobId) return;
+    const seq = ++authSeq.current;
+    api
+      .authMe()
+      .then((data) => {
+        if (seq !== authSeq.current) return;
+        applyAuthSession(data);
+      })
+      .catch((error) => {
+        if (seq !== authSeq.current) return;
+        setCsrfToken(null);
+        setAuthUser(null);
+        setRegistrationEnabled(true);
+        setAuthNotice(
+          error instanceof ApiError && error.status === 401
+            ? null
+            : errorMessage(error, 'Не удалось проверить сессию'),
+        );
+        setAuthLoading(false);
+      });
+  }, [applyAuthSession]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      authSeq.current += 1;
+      setCsrfToken(null);
+      setAuthUser(null);
+      setAuthLoading(false);
+      setAuthNotice('Сессия истекла. Войдите снова.');
+      resetDataState();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [resetDataState]);
+
+  useEffect(() => {
+    if (!activeUserId) return;
+    void refreshSystem();
+    void refreshWorkspaces();
+  }, [activeUserId, refreshSystem, refreshWorkspaces]);
+
+  const finishLogout = useCallback(() => {
+    authSeq.current += 1;
+    setCsrfToken(null);
+    setAuthUser(null);
+    setAuthLoading(false);
+    setAuthNotice(null);
+    resetDataState();
+  }, [resetDataState]);
+
+  const login = useCallback(
+    async (input: { email: string; password: string }) => {
+      const data = await api.login(input);
+      resetDataState();
+      applyAuthSession(data);
+    },
+    [applyAuthSession, resetDataState],
+  );
+
+  const registerUser = useCallback(
+    async (input: { email: string; display_name: string; password: string }) => {
+      const data = await api.register(input);
+      resetDataState();
+      applyAuthSession(data);
+    },
+    [applyAuthSession, resetDataState],
+  );
+
+  const logout = useCallback(async (): Promise<LogoutResult> => {
+    try {
+      await api.logout();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        // The 401 handler already cleared local auth/data and set the expiry notice.
+        return { status: 'session_expired' };
+      }
+      return { status: 'failed', message: logoutFailureMessage(error, 'current') };
+    }
+    finishLogout();
+    return { status: 'server_revoked' };
+  }, [finishLogout]);
+
+  const logoutAll = useCallback(async (): Promise<LogoutResult> => {
+    try {
+      await api.logoutAll();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setAuthNotice(
+          'Текущая сессия уже недействительна. Выход на всех устройствах не подтверждён: войдите снова, чтобы завершить остальные сессии.',
+        );
+        return { status: 'session_expired' };
+      }
+      return { status: 'failed', message: logoutFailureMessage(error, 'all') };
+    }
+    finishLogout();
+    return { status: 'server_revoked' };
+  }, [finishLogout]);
+
+  const changePassword = useCallback(
+    async (input: { current_password: string; new_password: string }) => {
+      const data = await api.changePassword(input);
+      setCsrfToken(data.csrf_token);
+      setAuthUser(data.user);
+      setAuthLoading(false);
+      setAuthNotice(null);
+    },
+    [],
+  );
+
+  const clearAuthNotice = useCallback(() => setAuthNotice(null), []);
+
+  const workspaceRole: WorkspaceRole | null =
+    mode === 'local' && workspace ? workspace.role : null;
+  const canWrite =
+    mode === 'global' ? true : workspace ? workspace.role !== 'viewer' : false;
+  const canAdmin =
+    mode === 'local' && workspace ? workspace.role === 'owner' || workspace.role === 'admin' : false;
+  const canDeleteWorkspace = mode === 'local' && workspace?.role === 'owner';
+
+  useEffect(() => {
+    if (!activeJobId || !activeUserId) return;
     let cancelled = false;
     const poll = async () => {
       try {
@@ -565,7 +785,7 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeJobId, notify, refreshWorkspaces]);
+  }, [activeJobId, activeUserId, notify, refreshWorkspaces]);
 
   const startCrawl = useCallback(
     async (input: CrawlCreate) => {
@@ -822,6 +1042,17 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const reloadDetail = useCallback(() => setDetailVersion((value) => value + 1), []);
 
   useEffect(() => {
+    if (!activeUserId) {
+      detailSeq.current += 1;
+      setDetailState({
+        key: '',
+        nodeDetail: null,
+        edgeDetail: null,
+        loading: false,
+        error: null,
+      });
+      return;
+    }
     if (!selection || selection.kind === 'cluster') {
       detailSeq.current += 1;
       setDetailState({
@@ -879,7 +1110,7 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
         error: errorMessage(error, 'Не удалось загрузить объект'),
       });
     });
-  }, [selection, mode, workspaceId, detailVersion, detailKey]);
+  }, [selection, mode, workspaceId, detailVersion, detailKey, activeUserId]);
 
   // ----------------------------------------------------------------- workspace
   const createWorkspace = useCallback(
@@ -1198,6 +1429,20 @@ export function AtlasProvider({ children }: { children: ReactNode }) {
   const toggleTheme = useCallback(() => setTheme((value) => (value === 'day' ? 'night' : 'day')), []);
 
   const value: AtlasContextValue = {
+    user: authUser,
+    authLoading,
+    authNotice,
+    registrationEnabled,
+    login,
+    registerUser,
+    logout,
+    logoutAll,
+    changePassword,
+    clearAuthNotice,
+    workspaceRole,
+    canWrite,
+    canAdmin,
+    canDeleteWorkspace,
     system,
     systemError,
     workspaces,
